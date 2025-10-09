@@ -8,6 +8,7 @@ package os
 
 import (
 	"errors"
+	"internal/goexperiment"
 	"syscall"
 	"time"
 )
@@ -39,6 +40,14 @@ func (p *Process) pidWait() (*ProcessState, error) {
 	switch p.pidStatus() {
 	case statusReleased:
 		return nil, syscall.EINVAL
+	}
+
+	if goexperiment.Onethread {
+		// A blocking Wait4 would freeze the sole OS thread (blockUntilWaitable
+		// is also a blocking wait, and a no-op on Darwin). Reap cooperatively
+		// instead. Linux normally takes the pidfd path (pidfdWait); this is the
+		// fallback and the Darwin path.
+		return p.onethreadPidWait()
 	}
 
 	// If we can block until Wait4 will succeed immediately, do so.

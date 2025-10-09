@@ -173,7 +173,7 @@ func main() {
 	// Allow newproc to start new Ms.
 	mainStarted = true
 
-	if haveSysmon {
+	if haveSysmon && !goexperiment.Onethread {
 		systemstack(func() {
 			newm(sysmon, nil, -1)
 		})
@@ -185,7 +185,9 @@ func main() {
 	// Those can arrange for main.main to run in the main thread
 	// by calling runtime.LockOSThread during initialization
 	// to preserve the lock.
-	lockOSThread()
+	if !goexperiment.Onethread {
+		lockOSThread()
+	}
 
 	if mp != &m0 {
 		throw("runtime.main not on m0")
@@ -206,7 +208,7 @@ func main() {
 	doInit(runtime_inittasks) // Must be before defer.
 
 	// Defer unlock so that runtime.Goexit during init does the unlock too.
-	needUnlock := true
+	needUnlock := !goexperiment.Onethread
 	defer func() {
 		if needUnlock {
 			unlockOSThread()
@@ -214,7 +216,9 @@ func main() {
 	}()
 
 	gcenable()
-	defaultGOMAXPROCSUpdateEnable() // don't STW before runtime initialized.
+	if !goexperiment.Onethread {
+		defaultGOMAXPROCSUpdateEnable() // don't STW before runtime initialized.
+	}
 
 	// If we encountered a removed GODEBUG during startup we can panic now.
 	if k := invalidGODEBUG.key; k != "" {
@@ -252,13 +256,16 @@ func main() {
 
 		// Start the template thread in case we enter Go from
 		// a C-created thread and need to create a new thread.
-		startTemplateThread()
+		if !goexperiment.Onethread {
+			startTemplateThread()
+		}
 		if goexperiment.RuntimeCgoPurego && cgoNotifyRuntimeInitDone != nil {
 			cgoNotifyRuntimeInitDone()
 		} else {
 			cgocall(_cgo_notify_runtime_init_done, nil)
 		}
 	}
+	onethreadCheckCStack()
 
 	// Run the initializing tasks. Depending on build mode this
 	// list can arrive a few different ways, but it will always
@@ -283,7 +290,9 @@ func main() {
 	close(mainInitDoneChan)
 
 	needUnlock = false
-	unlockOSThread()
+	if !goexperiment.Onethread {
+		unlockOSThread()
+	}
 
 	if isarchive || islibrary {
 		// A program compiled with -buildmode=c-archive or c-shared
@@ -301,6 +310,11 @@ func main() {
 		}
 		return
 	}
+	// Arm the -onethread syscall-stall watchdog if GODEBUG=onethreadwatchdog
+	// is set. Done here, after signals are installed and GODEBUG is parsed,
+	// and before user code runs. No-op otherwise.
+	onethreadArmWatchdog()
+
 	fn := main_main // make an indirect call, as the linker doesn't know the address of the main package when laying down the runtime
 	fn()
 
@@ -564,6 +578,9 @@ func releaseWaitingG(wg *waitingG) {
 	if wg.c.get() != nil {
 		throw("runtime: waitingG with non-nil c")
 	}
+	// A later select can reuse this record for an ordinary channel operation.
+	wg.stickysend, wg.finalsend = false, false
+	wg.stickyrecv, wg.piperecv = false, false
 	wg.typ = waitingGTypeNone
 	gp := getg()
 	if gp.param != nil {
@@ -848,6 +865,31 @@ func getGodebugEarly() (string, bool) {
 	return env, true
 }
 
+// getEnvEarly extracts the value of an environment variable directly
+// from the raw C environ array, before goenvs() has built the Go
+// envs slice and before the heap is fully usable for general env access.
+// It must not allocate. Modeled on getGodebugEarly. Returns "" if not found.
+func getEnvEarly(prefix string) string {
+	// prefix must include the trailing '=', e.g. "GO_DSIM_SEED=".
+	var env string
+	switch GOOS {
+	case "aix", "darwin", "ios", "dragonfly", "freebsd", "netbsd", "openbsd", "illumos", "solaris", "linux":
+		n := int32(0)
+		for argv_index(argv, argc+1+n) != nil {
+			n++
+		}
+		for i := int32(0); i < n; i++ {
+			p := argv_index(argv, argc+1+i)
+			s := unsafe.String(p, findnull(p))
+			if stringslite.HasPrefix(s, prefix) {
+				env = gostringnocopy(p)[len(prefix):]
+				break
+			}
+		}
+	}
+	return env
+}
+
 // The bootstrap sequence is:
 //
 //	call osinit
@@ -888,7 +930,13 @@ func schedinit() {
 		gp.racectx, raceprocctx0 = raceinit()
 	}
 
-	sched.maxmcount = 10000
+	if goexperiment.Onethread {
+		sched.maxmcount = 1
+		numCPUStartup = 1
+		debug.asyncpreemptoff = 1
+	} else {
+		sched.maxmcount = 10000
+	}
 	crashFD.Store(^uintptr(0))
 
 	// The world starts stopped.
@@ -924,6 +972,9 @@ func schedinit() {
 		parseRuntimeDebugVars(gogetenv("GODEBUG"))
 	}
 	finishDebugVarsSetup()
+	if goexperiment.Onethread {
+		debug.asyncpreemptoff = 1
+	}
 	gcinit()
 
 	// Allocate stack space that can be used when crashing due to bad stack
@@ -942,7 +993,9 @@ func schedinit() {
 
 	// mcommoninit runs before parsedebugvars, so init profstacks again.
 	mProfStackInit(gp.m)
-	defaultGOMAXPROCSInit()
+	if !goexperiment.Onethread {
+		defaultGOMAXPROCSInit()
+	}
 	if procmemProfileEnabled() {
 		sysRSSInit()
 	}
@@ -950,7 +1003,10 @@ func schedinit() {
 	lock(&sched.lock)
 	sched.lastpoll.Store(nanotime())
 	var procs int32
-	if n, err := strconv.ParseInt(gogetenv("GOMAXPROCS"), 10, 32); err == nil && n > 0 {
+	if goexperiment.Onethread {
+		procs = 1
+		sched.customGOMAXPROCS = true
+	} else if n, err := strconv.ParseInt(gogetenv("GOMAXPROCS"), 10, 32); err == nil && n > 0 {
 		procs = int32(n)
 		sched.customGOMAXPROCS = true
 	} else {
@@ -2026,7 +2082,7 @@ func mstartm0() {
 	// Create an extra M for callbacks on threads not created by Go.
 	// An extra M is also needed on Windows for callbacks created by
 	// syscall.NewCallback. See issue #6751 for details.
-	if (iscgo || GOOS == "windows") && !cgoHasExtraM {
+	if (iscgo || GOOS == "windows") && !cgoHasExtraM && !goexperiment.Onethread {
 		cgoHasExtraM = true
 		newextram()
 	}
@@ -2478,6 +2534,10 @@ func allocm(pp *p, fn func(), id int64) *m {
 //
 //go:nosplit
 func needm(signal bool) {
+	if goexperiment.Onethread {
+		throw("needm in onethread mode")
+	}
+
 	if (iscgo || GOOS == "windows") && !cgoHasExtraM {
 		// Can happen if C/C++ code calls Go from a global ctor.
 		// Can also happen on Windows if a global ctor uses a
@@ -2581,6 +2641,10 @@ func needAndBindM() {
 // It is called with a working local m, so that it can do things
 // like call schedlock and allocate.
 func newextram() {
+	if goexperiment.Onethread {
+		throw("newextram in onethread mode")
+	}
+
 	c := extraMWaiters.Swap(0)
 	if c > 0 {
 		for i := uint32(0); i < c; i++ {
@@ -2594,6 +2658,10 @@ func newextram() {
 
 // oneNewExtraM allocates an m and puts it on the extra list.
 func oneNewExtraM() {
+	if goexperiment.Onethread {
+		throw("oneNewExtraM in onethread mode")
+	}
+
 	// Create extra goroutine locked to extra m.
 	// The goroutine is the context in which the cgo callback will run.
 	// The sched.pc will never be returned to, but setting it to
@@ -2948,6 +3016,10 @@ var newmHandoff struct {
 //
 //go:nowritebarrierrec
 func newm(fn func(), pp *p, id int64) {
+	if goexperiment.Onethread {
+		throw("newm in onethread mode")
+	}
+
 	// allocm adds a new M to allm, but they do not start until created by
 	// the OS in newm1 or the template thread.
 	//
@@ -2997,6 +3069,10 @@ func newm(fn func(), pp *p, id int64) {
 }
 
 func newm1(mp *m) {
+	if goexperiment.Onethread {
+		throw("newm1 in onethread mode")
+	}
+
 	if iscgo {
 		if goexperiment.RuntimeCgoPurego && cgoThreadStart != nil {
 			execLock.rlock() // Prevent process clone.
@@ -3039,6 +3115,9 @@ func newm1(mp *m) {
 func startTemplateThread() {
 	if GOARCH == "wasm" || GOARCH == "wasm32" { // no threads on WebAssembly yet
 		return
+	}
+	if goexperiment.Onethread {
+		throw("startTemplateThread in onethread mode")
 	}
 
 	// Disable preemption to guarantee that the template thread will be
@@ -3137,6 +3216,10 @@ func mspinning() {
 //
 //go:nowritebarrierrec
 func startm(pp *p, spinning, lockheld bool) {
+	if goexperiment.Onethread {
+		throw("startm in onethread mode")
+	}
+
 	// Disable preemption.
 	//
 	// Every owned P must have an owner that will eventually stop it in the
@@ -3233,6 +3316,10 @@ func startm(pp *p, spinning, lockheld bool) {
 //
 //go:nowritebarrierrec
 func handoffp(pp *p) {
+	if goexperiment.Onethread {
+		throw("handoffp in onethread mode")
+	}
+
 	// handoffp must start an M in any situation where
 	// findRunnable would return a G to run on pp.
 
@@ -3314,6 +3401,10 @@ func handoffp(pp *p) {
 //
 //go:linkname wakep
 func wakep() {
+	if goexperiment.Onethread {
+		return
+	}
+
 	// Be conservative about spinning threads, only start one if none exist
 	// already.
 	if sched.nmspinning.Load() != 0 || !sched.nmspinning.CompareAndSwap(0, 1) {
@@ -3513,6 +3604,16 @@ top:
 	// slice.
 	mp.clearAllpSnapshot()
 
+	// Under -onethread, ready any goroutine whose note was woken (e.g.
+	// signal_recv after a signal). This must run on every scheduling decision,
+	// not just when idling: a goroutine busy-spinning in Gosched (such as
+	// os/signal's signalWaitUntilIdle) never reaches the idle path, and would
+	// otherwise starve the cooperative note waiters forever. See
+	// note_onethread.go.
+	if goexperiment.Onethread {
+		onethreadReadyNotes()
+	}
+
 	pp := mp.p.ptr()
 	if sched.gcwaiting.Load() {
 		gcstopm()
@@ -3554,7 +3655,12 @@ top:
 	// Check the global runnable queue once in a while to ensure fairness.
 	// Otherwise two goroutines can completely occupy the local runqueue
 	// by constantly respawning each other.
-	if pp.schedtick%61 == 0 && !sched.runq.empty() {
+
+	// Check the global runq at fixed intervals
+	// in simulation mode.
+	if (simulationScheduling() && pp.schedtick%10 == 0) ||
+		(!simulationScheduling() && pp.schedtick%61 == 0 && !sched.runq.empty()) {
+
 		lock(&sched.lock)
 		gp := globrunqget()
 		unlock(&sched.lock)
@@ -3843,7 +3949,12 @@ top:
 	// snapshot without a P for the write barrier..
 
 	// Poll network until next timer.
-	if netpollinited() && (netpollAnyWaiters() || pollUntil != 0) && sched.lastpoll.Swap(0) != 0 {
+	//
+	// onethreadHasNoteWaiters keeps the sole thread blocking in
+	// (signal-interruptible) netpoll, rather than parking in notesleep where
+	// signals are ignored, whenever a goroutine is waiting on a note that only
+	// a signal will wake (e.g. signal_recv). See note_onethread.go.
+	if netpollinited() && (netpollAnyWaiters() || pollUntil != 0 || onethreadHasNoteWaiters()) && sched.lastpoll.Swap(0) != 0 {
 		sched.pollUntil.Store(pollUntil)
 		if mp.p != 0 {
 			throw("findRunnable: netpoll with p")
@@ -3948,7 +4059,25 @@ func stealWork(now int64) (gp *g, inheritTime bool, rnow, pollUntil int64, newWo
 	for i := 0; i < stealTries; i++ {
 		stealTimersOrRunNextG := i == stealTries-1
 
-		for enum := stealOrder.start(cheaprand()); !enum.done(); enum.next() {
+		// In simulation mode, use deterministic order instead of random
+		var enum randomEnum
+		if simulationScheduling() {
+			// Use a fixed sequence based on iteration number
+			enum = randomEnum{
+				count: uint32(len(allp)),
+				pos:   uint32(i) % uint32(len(allp)),
+				inc:   1, // Fixed increment of 1 for deterministic order
+			}
+		} else {
+			enum = stealOrder.start(cheaprand())
+		}
+
+		for ; !enum.done(); enum.next() {
+
+			if sched.gcwaiting.Load() {
+				// GC work may be available.
+				return nil, false, now, pollUntil, true
+			}
 			p2 := allp[enum.position()]
 			if pp == p2 {
 				continue
@@ -4448,6 +4577,16 @@ func goschedImpl(gp *g, preempted bool) {
 		// If preempted for STW, keep the G on the local P in runnext
 		// so it can keep running immediately after the STW.
 		runqput(pp, gp, true)
+	} else if goexperiment.Onethread && simulationScheduling() && !preempted {
+		if sched.disable.user && pp.runnext == 0 {
+			// gcStart yields to the dedicated mark worker with user
+			// scheduling disabled. Resume the allocator ahead of other
+			// user work, as if the collection were a synchronous call.
+			pp.runnext.set(gp)
+		} else {
+			// An explicit yield goes behind queued local work.
+			runqput(pp, gp, false)
+		}
 	} else {
 		lock(&sched.lock)
 		globrunqput(gp)
@@ -4638,6 +4777,7 @@ func gdestroy(gp *g) {
 	gp.labels = nil
 	gp.timer = nil
 	gp.bubble = nil
+	gp.bgid = 0
 	gp.fipsOnlyBypass = false
 	gp.secret = 0
 
@@ -4927,6 +5067,10 @@ func entersyscallHandleGCWait(trace traceLocker) {
 //go:linkname entersyscallblock
 //go:nosplit
 func entersyscallblock() {
+	if goexperiment.Onethread {
+		throw("blocking syscall in onethread mode")
+	}
+
 	gp := getg()
 
 	gp.m.locks++ // see comment in entersyscall
@@ -5493,11 +5637,24 @@ func newproc1(fn *funcval, callergp *g, callerpc uintptr, parked bool, waitreaso
 	newg.ancestors = saveAncestors(callergp)
 	newg.startpc = funcValuePC(fn.fn)
 	newg.runningCleanups.Store(false)
+	// A recycled g must never transfer its previous callback ancestry.
+	if goexperiment.Onethread {
+		newg.callbackChild = false
+	}
 	if isSystemGoroutine(newg, false) {
 		sched.ngsys.Add(1)
 	} else {
+		if goexperiment.Onethread {
+			newg.callbackChild = callergp.inSimulationCallback()
+		}
 		// Only user goroutines inherit synctest groups and pprof labels.
-		newg.bubble = callergp.bubble
+		if bubble := callergp.bubble; bubble != nil {
+			newg.bubble = bubble
+			newg.bgid = bubble.newbgid()
+		} else {
+			newg.bubble = nil
+			newg.bgid = 0
+		}
 		if mp.curg != nil {
 			newg.labels = mp.curg.labels
 		}
@@ -5511,9 +5668,14 @@ func newproc1(fn *funcval, callergp *g, callerpc uintptr, parked bool, waitreaso
 		}
 	}
 	// Track initial transition?
-	newg.trackingSeq = uint8(cheaprand())
-	if newg.trackingSeq%gTrackingPeriod == 0 {
-		newg.tracking = true
+	if simulationScheduling() {
+		newg.trackingSeq = uint8(255)
+		newg.tracking = false
+	} else {
+		newg.trackingSeq = uint8(cheaprand())
+		if newg.trackingSeq%gTrackingPeriod == 0 {
+			newg.tracking = true
+		}
 	}
 	gcController.addScannableStack(pp, int64(newg.stack.hi-newg.stack.lo))
 
@@ -5747,6 +5909,17 @@ func dolockOSThread() {
 	if GOARCH == "wasm" || GOARCH == "wasm32" {
 		return // no threads on WebAssembly yet
 	}
+	if goexperiment.Onethread {
+		// There is exactly one OS thread, and every goroutine already runs on
+		// it, so the lock guarantee ("the calling goroutine will always execute
+		// in that thread") holds by construction. Deliberately do not record
+		// the g<->m binding: it would otherwise drive multi-M machinery
+		// (stoplockedm/startlockedm and the locked-thread kill in gdestroy)
+		// that cannot work with a single thread. The lockedExt/lockedInt
+		// counters are still maintained by the callers for UnlockOSThread
+		// balance and coroutine accounting.
+		return
+	}
 	gp := getg()
 	gp.m.lockedg.set(gp)
 	gp.lockedm.set(gp.m)
@@ -5769,7 +5942,10 @@ func dolockOSThread() {
 //
 //go:nosplit
 func LockOSThread() {
-	if atomic.Load(&newmHandoff.haveTemplateThread) == 0 && GOOS != "plan9" {
+	// Under -onethread there is exactly one OS thread and the runtime never
+	// creates more, so the locked goroutine already runs on the only thread
+	// and there is no need for (and no possibility of) a template thread.
+	if !goexperiment.Onethread && atomic.Load(&newmHandoff.haveTemplateThread) == 0 && GOOS != "plan9" {
 		// If we need to start a new thread from the locked
 		// thread, we need the template thread. Start it now
 		// while we're in a known-good state.
@@ -6017,6 +6193,9 @@ func setcpuprofilerate(hz int32) {
 	// Force sane arguments.
 	if hz < 0 {
 		hz = 0
+	}
+	if goexperiment.Onethread && hz > 0 {
+		throw("CPU profiling is unsupported in onethread mode")
 	}
 
 	// Disable preemption, otherwise we can be rescheduled to another thread
@@ -7639,7 +7818,7 @@ func runqempty(pp *p) bool {
 // With the randomness here, as long as the tests pass
 // consistently with -race, they shouldn't have latent scheduling
 // assumptions.
-const randomizeScheduler = raceenabled
+var randomizeScheduler = raceenabled
 
 // runqput tries to put g on the local runnable queue.
 // If next is false, runqput adds g to the tail of the runnable queue.
@@ -7658,8 +7837,12 @@ func runqput(pp *p, gp *g, next bool) {
 		// risk starvation.
 		next = false
 	}
-	if randomizeScheduler && next && randn(2) == 0 {
-		next = false
+	if simulationScheduling() {
+		next = false // (jea add): increases determinism
+	} else {
+		if randomizeScheduler && next && randn(2) == 0 {
+			next = false
+		}
 	}
 
 	if next {
@@ -7681,6 +7864,12 @@ retry:
 	if t-h < uint32(len(pp.runq)) {
 		pp.runq[t%uint32(len(pp.runq))].set(gp)
 		atomic.StoreRel(&pp.runqtail, t+1) // store-release, makes the item available for consumption
+		return
+	}
+	if goexperiment.Onethread && simulationScheduling() {
+		// Spilling half the ring to the global queue lets GC scheduling
+		// change which user G runs next. Keep the FIFO suffix local.
+		pp.simOverflow.pushBack(gp)
 		return
 	}
 	if runqputslow(pp, gp, h, t) {
@@ -7747,7 +7936,10 @@ func runqputbatch(pp *p, q *gQueue) {
 		n++
 	}
 
-	if randomizeScheduler {
+	if goexperiment.Onethread && simulationScheduling() {
+		pp.simOverflow.pushBackAll(*q)
+		*q = gQueue{}
+	} else if randomizeScheduler {
 		off := func(o uint32) uint32 {
 			return (pp.runqtail + o) % uint32(len(pp.runq))
 		}
@@ -7776,6 +7968,15 @@ func runqget(pp *p) (gp *g, inheritTime bool) {
 		return next.ptr(), true
 	}
 
+	// In simulation mode, always check runnext first
+	if simulationScheduling() {
+		if next != 0 {
+			if pp.runnext.cas(next, 0) {
+				return next.ptr(), true
+			}
+		}
+	}
+
 	for {
 		h := atomic.LoadAcq(&pp.runqhead) // load-acquire, synchronize with other consumers
 		t := pp.runqtail
@@ -7784,6 +7985,14 @@ func runqget(pp *p) (gp *g, inheritTime bool) {
 		}
 		gp := pp.runq[h%uint32(len(pp.runq))].ptr()
 		if atomic.CasRel(&pp.runqhead, h, h+1) { // cas-release, commits consume
+			if goexperiment.Onethread && simulationScheduling() {
+				// Refill immediately, so runqempty and new arrivals
+				// always see a full ring while overflow is pending.
+				if next := pp.simOverflow.pop(); next != nil {
+					pp.runq[t%uint32(len(pp.runq))].set(next)
+					atomic.StoreRel(&pp.runqtail, t+1)
+				}
+			}
 			return gp, false
 		}
 	}
@@ -7822,6 +8031,10 @@ retry:
 	for i := uint32(0); i < qn; i++ {
 		gp := pp.runq[(h+i)%uint32(len(pp.runq))].ptr()
 		drainQ.pushBack(gp)
+	}
+	if goexperiment.Onethread && simulationScheduling() {
+		drainQ.pushBackAll(pp.simOverflow)
+		pp.simOverflow = gQueue{}
 	}
 	return
 }

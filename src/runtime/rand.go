@@ -10,6 +10,8 @@ import (
 	"internal/byteorder"
 	"internal/chacha8rand"
 	"internal/goarch"
+	"internal/goexperiment"
+	"internal/runtime/maps"
 	"math/bits"
 	"unsafe"
 	_ "unsafe" // for go:linkname
@@ -33,6 +35,144 @@ var globalRand struct {
 
 var readRandomFailed bool
 
+// Under -onethread the sole M serializes access to these streams.
+// Keep the unused bytes from math/rand.Read with the stream that supplied
+// the word, even when an unrelated goroutine runs between two short reads.
+type simulationStreams struct {
+	choices, math, other chacha8rand.State
+	readVal              int64
+	readPos              int8
+}
+
+var applicationStreams, callbackStreams simulationStreams
+var firstBubbleRandom, lastBubbleRandom *bubbleRandom
+var bubbleCounts [2]uint64 // application and callback bubbles
+
+func seedSimulationChoices(n uint64) {
+	if goexperiment.Onethread {
+		applicationStreams.choices.Init64([4]uint64{n, 1})
+		applicationStreams.math.Init64([4]uint64{n, 2})
+		callbackStreams.choices.Init64([4]uint64{n, 3})
+		callbackStreams.math.Init64([4]uint64{n, 4})
+		callbackStreams.other.Init64([4]uint64{n, 5})
+		applicationStreams.readPos, callbackStreams.readPos = 0, 0
+		bubbleCounts = [2]uint64{}
+		// During startup the list is empty. ResetDsimSeed stops the
+		// world, so no bubble can enter or leave while we reseed it.
+		for r := firstBubbleRandom; r != nil; r = r.next {
+			r.seed(n)
+		}
+	}
+}
+
+// Track active streams in creation order, including bubbles started
+// before a late ResetDsimSeed. Assigning ordinals on the first draw after
+// reset would let the order of host wakeups swap two bubbles' streams.
+// The list is only accessed on the sole M under -onethread and holds no
+// references back to the bubbles or their goroutines.
+type bubbleRandom struct {
+	simulationStreams
+	prev, next *bubbleRandom
+	family     uint64
+}
+
+func (r *bubbleRandom) seed(n uint64) {
+	bubbleCounts[r.family]++
+	ordinal := bubbleCounts[r.family]
+	r.choices.Init64([4]uint64{n, 6, r.family, ordinal})
+	r.math.Init64([4]uint64{n, 7, r.family, ordinal})
+	r.other.Init64([4]uint64{n, 8, r.family, ordinal})
+	r.readPos = 0
+}
+
+func (r *bubbleRandom) register(callback bool) {
+	if callback {
+		r.family = 1
+	}
+	r.prev = lastBubbleRandom
+	if r.prev != nil {
+		r.prev.next = r
+	} else {
+		firstBubbleRandom = r
+	}
+	lastBubbleRandom = r
+	if simulationMode || goexperiment.BubbleReplay {
+		r.seed(simulationModeSeed)
+	}
+}
+
+func (r *bubbleRandom) unregister() {
+	if r.prev != nil {
+		r.prev.next = r.next
+	} else {
+		firstBubbleRandom = r.next
+	}
+	if r.next != nil {
+		r.next.prev = r.prev
+	} else {
+		lastBubbleRandom = r.prev
+	}
+	r.prev, r.next = nil, nil
+}
+
+func (gp *g) simulationStreams() *simulationStreams {
+	if b := gp.bubble; b != nil {
+		return &b.random.simulationStreams
+	}
+	if gp.inSimulationCallback() {
+		return &callbackStreams
+	}
+	return &applicationStreams
+}
+
+// Only called under -onethread, where the finalizer goroutine
+// cannot be installed concurrently with this read.
+func (gp *g) inSimulationCallback() bool {
+	return gp.callbackChild || gp == fing || gp.runningCleanups.Load()
+}
+
+func choiceRand() uint32 {
+	if !goexperiment.Onethread || !InSimulationMode() {
+		return cheaprand()
+	}
+	return uint32(simulationNext(&getg().simulationStreams().choices))
+}
+
+// mathrand isolates both math/rand packages from maps, profiling and GC.
+//
+//go:linkname mathrand
+func mathrand() uint64 {
+	if !goexperiment.Onethread || !InSimulationMode() {
+		return rand()
+	}
+	return simulationNext(&getg().simulationStreams().math)
+}
+
+//go:linkname mathrandReadState math/rand.runtime_randReadState
+func mathrandReadState() (*int64, *int8) {
+	if !goexperiment.Onethread || !InSimulationMode() {
+		return nil, nil
+	}
+	r := getg().simulationStreams()
+	return &r.readVal, &r.readPos
+}
+
+func simulationNext(state *chacha8rand.State) uint64 {
+	for {
+		if x, ok := state.Next(); ok {
+			return x
+		}
+		mp := acquirem()
+		state.Refill()
+		releasem(mp)
+	}
+}
+
+var jeaRandCallGlobalCounter struct {
+	lock mutex
+	n    int
+}
+
 // randinit initializes the global random state.
 // It must be called before any use of grand.
 func randinit() {
@@ -42,6 +182,48 @@ func randinit() {
 	}
 
 	seed := &globalRand.seed
+
+	// GO_DSIM_SEED is a decimal seed stored
+	// into the globalRand.seed in little endian order.
+	// Non decimal-digit ASCII bytes are ignored.
+	// Any seed larger than the max uint64 (1<<64 - 1)
+	// will have digits discarded to avoid overflow
+	// and wrap around.
+	simseed := getEnvEarly("GO_DSIM_SEED=")
+	if simseed != "" {
+		simulationMode = true
+		maps.SetSimulationMode()
+		var n uint64
+	parseSeed:
+		for i := 0; i < len(simseed); i++ {
+			ch := simseed[i]
+			switch {
+			case ch == '#' || ch == '/':
+				break parseSeed // comments terminate
+			case ch < '0' || ch > '9':
+				continue
+			}
+			ch -= '0'
+			// Check before multiplying. Leading zeros are valid and
+			// a wrapped result can still be greater than n.
+			if n > (^uint64(0)-uint64(ch))/10 {
+				break parseSeed
+			}
+			n = n*10 + uint64(ch)
+		}
+		simulationModeSeed = n
+		seedSimulationChoices(n)
+		for i := range 8 {
+			// little endian fill
+			seed[i] = byte(n >> (i * 8))
+		}
+		//println("#goj simulationModeSeed from GO_DSIM_SEED=", simulationModeSeed)
+		globalRand.state.Init(*seed)
+		globalRand.init = true
+		unlock(&globalRand.lock)
+		return
+	}
+
 	if len(startupRand) >= 16 &&
 		// Check that at least the first two words of startupRand weren't
 		// cleared by any libc initialization.
@@ -135,6 +317,31 @@ func bootstrapRand() uint64 {
 	}
 }
 
+// cryptoRandRead supplies deterministic bytes from the shared simulation state.
+// Holding the lock for the whole read also makes this safe for concurrent callers.
+//
+//go:linkname cryptoRandRead crypto/internal/rand.ReadSimulation
+func cryptoRandRead(b []byte) bool {
+	if !simulationMode {
+		return false
+	}
+	lock(&globalRand.lock)
+	for len(b) > 0 {
+		x, ok := globalRand.state.Next()
+		if !ok {
+			globalRand.state.Refill()
+			continue
+		}
+		n := min(len(b), 8)
+		for i := 0; i < n; i++ {
+			b[i] = byte(x >> (8 * i))
+		}
+		b = b[n:]
+	}
+	unlock(&globalRand.lock)
+	return true
+}
+
 // bootstrapRandReseed reseeds the bootstrap random number generator,
 // clearing from memory any trace of previously returned random numbers.
 func bootstrapRandReseed() {
@@ -147,10 +354,15 @@ func bootstrapRandReseed() {
 }
 
 // rand32 is uint32(rand()), called from compiler-generated code.
-//
-//go:nosplit
 func rand32() uint32 {
 	return uint32(rand())
+}
+
+func JeaRandCallCounter() (m int) {
+	lock(&jeaRandCallGlobalCounter.lock)
+	m = jeaRandCallGlobalCounter.n
+	unlock(&jeaRandCallGlobalCounter.lock)
+	return
 }
 
 // rand returns a random uint64 from the per-m chacha8 state.
@@ -158,7 +370,6 @@ func rand32() uint32 {
 //
 // Do not change signature: used via linkname from other packages.
 //
-//go:nosplit
 //go:linkname rand
 func rand() uint64 {
 	// Note: We avoid acquirem here so that in the fast path
@@ -166,7 +377,24 @@ func rand() uint64 {
 	// The performance difference on a 16-core AMD is
 	// 3.7ns/call this way versus 4.3ns/call with acquirem (+16%).
 	mp := getg().m
+
+	//lock(&jeaRandCallGlobalCounter.lock)
+	//m := jeaRandCallGlobalCounter.n + 1
+	//jeaRandCallGlobalCounter.n = m
+	//unlock(&jeaRandCallGlobalCounter.lock)
+	// if m > 2000 {
+	// 	println("at m == ", m)
+	// 	m = 0
+	// 	println("at m == ", 0/m) // panic and view stack
+	// }
+
 	c := &mp.chacha8
+	// Keep the original per-M stream for unbubbled application code.
+	if goexperiment.Onethread && InSimulationMode() {
+		if r := getg().simulationStreams(); r != &applicationStreams {
+			c = &r.other
+		}
+	}
 	for {
 		// Note: c.Next is marked nosplit,
 		// so we don't need to use mp.locks
@@ -182,6 +410,9 @@ func rand() uint64 {
 	}
 }
 
+//go:linkname maps_inBubble internal/runtime/maps.inBubble
+func maps_inBubble() bool { return getg().bubble != nil }
+
 //go:linkname maps_rand internal/runtime/maps.rand
 func maps_rand() uint64 {
 	return rand()
@@ -190,8 +421,13 @@ func maps_rand() uint64 {
 // mrandinit initializes the random state of an m.
 func mrandinit(mp *m) {
 	var seed [4]uint64
-	for i := range seed {
-		seed[i] = bootstrapRand()
+	if simulationMode {
+		seed[0] = simulationModeSeed
+	} else {
+		// Normal random initialization
+		for i := range seed {
+			seed[i] = bootstrapRand()
+		}
 	}
 	bootstrapRandReseed() // erase key we just extracted
 	mp.chacha8.Init64(seed)
@@ -202,7 +438,6 @@ func mrandinit(mp *m) {
 // randn is like rand() % n but faster.
 // Do not change signature: used via linkname from other packages.
 //
-//go:nosplit
 //go:linkname randn
 func randn(n uint32) uint32 {
 	// See https://lemire.me/blog/2016/06/27/a-fast-alternative-to-the-modulo-reduction/
@@ -227,8 +462,12 @@ func randn(n uint32) uint32 {
 // See go.dev/issue/67401.
 //
 //go:linkname cheaprand
-//go:nosplit
 func cheaprand() uint32 {
+	// On one thread the per-M sampling state is already seeded. GC and
+	// profiler draws must not advance rand(), used by compiler map seeds.
+	if simulationMode && !goexperiment.Onethread {
+		return uint32(rand())
+	}
 	mp := getg().m
 	// Implement wyrand: https://github.com/wangyi-fudan/wyhash
 	// Only the platform that supports 64-bit multiplication
@@ -269,7 +508,6 @@ func cheaprand() uint32 {
 // See go.dev/issue/67401.
 //
 //go:linkname cheaprand64
-//go:nosplit
 func cheaprand64() int64 {
 	return int64(cheaprandu64() & ^(uint64(1) << 63))
 }
@@ -281,9 +519,10 @@ func cheaprand64() int64 {
 // cheaprandu64 must not be exported to other packages:
 // the rule is that other packages using runtime-provided
 // randomness must always use rand.
-//
-//go:nosplit
 func cheaprandu64() uint64 {
+	if simulationMode && !goexperiment.Onethread {
+		return rand()
+	}
 	// Implement wyrand: https://github.com/wangyi-fudan/wyhash
 	// Only the platform that bits.Mul64 can be lowered
 	// by the compiler should be in this list.
@@ -315,7 +554,6 @@ func cheaprandu64() uint64 {
 // See go.dev/issue/67401.
 //
 //go:linkname cheaprandn
-//go:nosplit
 func cheaprandn(n uint32) uint32 {
 	// See https://lemire.me/blog/2016/06/27/a-fast-alternative-to-the-modulo-reduction/
 	return uint32((uint64(cheaprand()) * uint64(n)) >> 32)
@@ -341,4 +579,86 @@ func legacy_fastrandn(n uint32) uint32 {
 //go:linkname legacy_fastrand64 runtime.fastrand64
 func legacy_fastrand64() uint64 {
 	return rand()
+}
+
+// ResetDsimSeed prepares to start a new
+// deterministic simulation. It enables simulation map iteration and,
+// under -onethread, restarts the scheduler fairness interval. It also:
+//
+// a) it re-seeds the pseudo random number
+// generators on all M (threads) and globalRand
+// using the supplied n uint64 as the seed;
+//
+// b) it sets GOMAXPROCS = 1 to aim for
+// only a single thread for user goroutines;
+//
+// c) it sets debug.asyncpreemptoff=1 to
+// disable sysmon pre-emption.
+// This last is the same as setting the environment
+// variable GODEBUG=asyncpreemptoff=1
+func ResetDsimSeed(n uint64) {
+
+	enteringSimulation := goexperiment.Onethread && !simulationMode
+	stw := stopTheWorldGC(stwGOMAXPROCS) // A
+	allocmLock.lock()                    // B
+	acquirem()                           // C
+	lock(&sched.lock)                    // D
+	lock(&globalRand.lock)               // E
+
+	simulationModeSeed = n
+	seedSimulationChoices(n)
+	simulationMode = true
+	maps.SetSimulationMode()
+	if enteringSimulation {
+		maps.EnableLateSimulation()
+	}
+	if goexperiment.Onethread {
+		// findRunnable checks the global queue every tenth tick. Don't
+		// let scheduling before the reset determine the next check.
+		// The sole P has no sysmon tracking its tick in this mode.
+		getg().m.p.ptr().schedtick = 0
+	}
+
+	var seed [32]byte
+	for i := range 8 {
+		// little endian fill
+		seed[i] = byte(n >> (i * 8))
+	}
+	globalRand.seed = seed
+	globalRand.state.Init(seed)
+	r0, _ := globalRand.state.Next()
+
+	// re-do what mrandinit() did above,
+	// when it was called by mcommoninit() in proc.go.
+	// Commented out because it is redundant now
+	// with the allm for loop below:
+	//mp := getg().m
+	//mp.chacha8.Init(seed)
+	//mp.cheaprand = uint32(r0)
+	//mp.cheaprand64 = r0
+
+	// all the other m too
+	for mp := allm; mp != nil; mp = mp.alllink {
+		mp.chacha8.Init(seed)
+		mp.cheaprand = uint32(r0)
+		mp.cheaprand64 = r0
+	}
+
+	// GOMAXPROCS=1 ; see debug.go:70
+	newprocs = 1
+
+	// no pre-emption.
+	if debug.asyncpreemptoff != 1 {
+		debug.asyncpreemptoff = 1
+	}
+
+	unlock(&globalRand.lock) // E
+	unlock(&sched.lock)      // D
+	releasem(getg().m)       // C
+	allocmLock.unlock()      // B
+	startTheWorldGC(stw)     // A
+	if enteringSimulation {
+		// Let the scavenger disarm any sleep timer from before the reset.
+		scavenger.wake()
+	}
 }

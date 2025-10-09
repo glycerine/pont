@@ -148,6 +148,8 @@ func (w *walkState) walkClear(n *ir.UnaryExpr, init *ir.Nodes) ir.Node {
 		return ir.NewBlockStmt(n.Pos(), nil)
 	case typ.IsMap():
 		return w.mapClear(x, reflectdata.TypePtrAt(w.curfunc, x.Pos(), typ))
+	case typ.IsChan():
+		return w.mkcall1(chanfn("clearchan", 1, typ), nil, init, x)
 	}
 	panic("unreachable")
 }
@@ -237,6 +239,9 @@ func (w *walkState) walkCopy(n *ir.BinaryExpr, init *ir.Nodes, runtimecall bool)
 
 // walkDelete walks an ODELETE node.
 func (w *walkState) walkDelete(init *ir.Nodes, n *ir.CallExpr) ir.Node {
+	if n.Args[0].Type().IsChan() {
+		return w.walkDeleteChan(init, n)
+	}
 	init.Append(ir.TakeInit(n)...)
 	map_ := n.Args[0]
 	key := n.Args[1]
@@ -247,6 +252,11 @@ func (w *walkState) walkDelete(init *ir.Nodes, n *ir.CallExpr) ir.Node {
 	fast := mapfast(t)
 	key = mapKeyArg(w.curfunc, fast, n, key, false)
 	return w.mkcall1(mapfndel(mapdelete[fast], t), nil, init, reflectdata.DeleteMapRType(w.curfunc, base.Pos, n), map_, key)
+}
+
+func (w *walkState) walkDeleteChan(init *ir.Nodes, n *ir.CallExpr) ir.Node {
+	ch := n.Args[0]
+	return w.mkcall1(chanfn("deletechan", 1, ch.Type()), nil, init, ch)
 }
 
 // walkLenCap walks an OLEN or OCAP node.

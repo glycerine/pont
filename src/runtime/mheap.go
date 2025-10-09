@@ -248,8 +248,8 @@ type mheap struct {
 		readyList mSpanList
 	}
 
-	// cleanupID is a counter which is incremented each time a cleanup special is added
-	// to a span. It's used to create globally unique identifiers for individual cleanup.
+	// cleanupID numbers cleanup registrations. Under -onethread finalizers
+	// also take an ID so each sweep can replay registration order.
 	// cleanupID is protected by mheap_.speciallock. It must only be incremented while holding
 	// the lock. ID 0 is reserved. Users should increment first, then read the value.
 	cleanupID uint64
@@ -785,7 +785,11 @@ func (h *mheap) init() {
 	h.spanalloc.init(unsafe.Sizeof(mspan{}), recordspan, unsafe.Pointer(h), &memstats.mspan_sys)
 	h.spanSPMCAlloc.init(unsafe.Sizeof(spanSPMC{}), nil, nil, &memstats.gcMiscSys)
 	h.cachealloc.init(unsafe.Sizeof(mcache{}), nil, nil, &memstats.mcache_sys)
-	h.specialfinalizeralloc.init(unsafe.Sizeof(specialfinalizer{}), nil, nil, &memstats.other_sys)
+	finalizerSize := unsafe.Sizeof(specialfinalizer{})
+	if goexperiment.Onethread {
+		finalizerSize = unsafe.Sizeof(simulationFinalizer{})
+	}
+	h.specialfinalizeralloc.init(finalizerSize, nil, nil, &memstats.other_sys)
 	h.specialCleanupAlloc.init(unsafe.Sizeof(specialCleanup{}), nil, nil, &memstats.other_sys)
 	h.specialCheckFinalizerAlloc.init(unsafe.Sizeof(specialCheckFinalizer{}), nil, nil, &memstats.other_sys)
 	h.specialTinyBlockAlloc.init(unsafe.Sizeof(specialTinyBlock{}), nil, nil, &memstats.other_sys)
@@ -2106,6 +2110,10 @@ type specialfinalizer struct {
 func addfinalizer(p unsafe.Pointer, f *funcval, nret uintptr, fint *_type, ot *ptrtype) bool {
 	lock(&mheap_.speciallock)
 	s := (*specialfinalizer)(mheap_.specialfinalizeralloc.alloc())
+	if goexperiment.Onethread {
+		mheap_.cleanupID++
+		(*simulationFinalizer)(unsafe.Pointer(s)).id = mheap_.cleanupID
+	}
 	unlock(&mheap_.speciallock)
 	s.special.kind = _KindSpecialFinalizer
 	s.fn = f
@@ -2783,6 +2791,12 @@ func (i *specialsIter) unlinkAndNext() *special {
 func freeSpecial(s *special, p unsafe.Pointer, size uintptr) {
 	switch s.kind {
 	case _KindSpecialFinalizer:
+		if goexperiment.Onethread && simulationSweep.active {
+			(*simulationFinalizer)(unsafe.Pointer(s)).object = p
+			s.next = simulationSweep.finalizers
+			simulationSweep.finalizers = s
+			return
+		}
 		sf := (*specialfinalizer)(unsafe.Pointer(s))
 		queuefinalizer(p, sf.fn, sf.nret, sf.fint, sf.ot)
 		lock(&mheap_.speciallock)
@@ -2809,6 +2823,11 @@ func freeSpecial(s *special, p unsafe.Pointer, size uintptr) {
 		mheap_.specialPinCounterAlloc.free(unsafe.Pointer(s))
 		unlock(&mheap_.speciallock)
 	case _KindSpecialCleanup:
+		if goexperiment.Onethread && simulationSweep.active {
+			s.next = simulationSweep.cleanups
+			simulationSweep.cleanups = s
+			return
+		}
 		sc := (*specialCleanup)(unsafe.Pointer(s))
 		// Cleanups, unlike finalizers, do not resurrect the objects
 		// they're attached to, so we only need to pass the cleanup

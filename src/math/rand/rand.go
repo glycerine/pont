@@ -349,8 +349,11 @@ func globalRand() *Rand {
 	return r
 }
 
-//go:linkname runtime_rand runtime.rand
+//go:linkname runtime_rand runtime.mathrand
 func runtime_rand() uint64
+
+//go:linkname runtime_randReadState
+func runtime_randReadState() (*int64, *int8)
 
 // runtimeSource is an implementation of Source64 that uses the runtime
 // fastrand functions.
@@ -373,6 +376,11 @@ func (*runtimeSource) Uint64() uint64 {
 
 func (fs *runtimeSource) read(p []byte, readVal *int64, readPos *int8) (n int, err error) {
 	fs.mu.Lock()
+	// In single-thread simulations each bubble and the GC callback
+	// workers have independent partial words, invalidated on seed reset.
+	if val, pos := runtime_randReadState(); val != nil {
+		readVal, readPos = val, pos
+	}
 	n, err = read(p, fs, readVal, readPos)
 	fs.mu.Unlock()
 	return

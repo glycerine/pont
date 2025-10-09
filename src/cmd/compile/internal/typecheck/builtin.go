@@ -145,9 +145,17 @@ var runtimeDecls = [...]struct {
 	{"makechan64", funcTag, 106},
 	{"makechan", funcTag, 107},
 	{"chanrecv1", funcTag, 109},
+	{"chanrecv1sticky", funcTag, 109},
+	{"chanrecv1pipe", funcTag, 109},
 	{"chanrecv2", funcTag, 110},
+	{"chanrecv2sticky", funcTag, 110},
+	{"chanrecv2pipe", funcTag, 110},
 	{"chansend1", funcTag, 112},
+	{"chansend1sticky", funcTag, 112},
+	{"chansend1stickyFinal", funcTag, 112},
 	{"closechan", funcTag, 113},
+	{"clearchan", funcTag, 113},
+	{"deletechan", funcTag, 113},
 	{"chanlen", funcTag, 114},
 	{"chancap", funcTag, 114},
 	{"writeBarrier", varTag, 116},
@@ -155,7 +163,11 @@ var runtimeDecls = [...]struct {
 	{"typedmemclr", funcTag, 118},
 	{"typedslicecopy", funcTag, 119},
 	{"selectnbsend", funcTag, 120},
+	{"selectnbsendSticky", funcTag, 120},
+	{"selectnbsendStickyFinal", funcTag, 120},
 	{"selectnbrecv", funcTag, 121},
+	{"selectnbrecvSticky", funcTag, 121},
+	{"selectnbrecvPipe", funcTag, 121},
 	{"selectsetpc", funcTag, 122},
 	{"selectgo", funcTag, 123},
 	{"block", funcTag, 9},
@@ -258,10 +270,12 @@ var runtimeDecls = [...]struct {
 	{"riscv64HasZbb", varTag, 6},
 	{"asanregisterglobals", funcTag, 137},
 	{"KeepAlive", funcTag, 11},
+	{"selectblocksend", funcTag, 165},
+	{"selectblockrecv", funcTag, 166},
 }
 
 func runtimeTypes() []*types.Type {
-	var typs [165]*types.Type
+	var typs [167]*types.Type
 	typs[0] = types.ByteType
 	typs[1] = types.NewPtr(typs[0])
 	typs[2] = types.Types[types.TANY]
@@ -427,6 +441,8 @@ func runtimeTypes() []*types.Type {
 	typs[162] = newSig(params(typs[30], typs[30], typs[15]), nil)
 	typs[163] = types.NewArray(typs[0], 16)
 	typs[164] = newSig(params(typs[7], typs[67], typs[163], typs[30], typs[13], typs[71], typs[71]), params(typs[67]))
+	typs[165] = newSig(params(typs[111], typs[3], typs[6], typs[6]), nil)
+	typs[166] = newSig(params(typs[108], typs[3], typs[6], typs[6]), params(typs[6]))
 	return typs[:]
 }
 

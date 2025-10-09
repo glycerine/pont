@@ -219,10 +219,10 @@ func (check *Checker) _Clear(z *operand, call *ast.CallExpr) {
 
 	if !underIs(x.typ(), func(u Type) bool {
 		switch u.(type) {
-		case *Map, *Slice:
+		case *Map, *Slice, *Chan:
 			return true
 		}
-		check.errorf(x, InvalidClear, invalidArg+"cannot clear %s: argument must be (or constrained by) map or slice", x)
+		check.errorf(x, InvalidClear, invalidArg+"cannot clear %s: argument must be (or constrained by) map, slice, or chan", x)
 		return false
 	}) {
 		return
@@ -433,10 +433,25 @@ func (check *Checker) _Copy(z *operand, call *ast.CallExpr) {
 	}
 }
 
-// delete(map_, key)
+// delete(map_, key) or delete(channel)
 func (check *Checker) _Delete(z *operand, call *ast.CallExpr) {
-	x, args, _ := check.arg1(call, 2, false)
+	x, args, nargs := check.arg1(call, 1, true)
 	if x == nil {
+		return
+	}
+
+	if nargs == 1 && underIs(x.typ(), func(u Type) bool {
+		_, ok := u.(*Chan)
+		return ok
+	}) {
+		z.mode_ = novalue
+		if check.recordTypes() {
+			check.recordBuiltinType(call.Fun, makeSig(nil, x.typ()))
+		}
+		return
+	}
+	if !check.argCount(call, nargs, 2, false) {
+		check.use(call.Args[1:]...)
 		return
 	}
 

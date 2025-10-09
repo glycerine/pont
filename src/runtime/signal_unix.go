@@ -199,9 +199,16 @@ func sigenable(sig uint32) {
 
 	t := &sigtable[sig]
 	if t.flags&_SigNotify != 0 {
-		ensureSigM()
-		enableSigChan <- sig
-		<-maskUpdatedChan
+		if goexperiment.Onethread {
+			// There is only one OS thread and no dedicated signal thread to
+			// maintain. Unblock the signal on the sole thread so the kernel
+			// delivers it here.
+			unblocksig(sig)
+		} else {
+			ensureSigM()
+			enableSigChan <- sig
+			<-maskUpdatedChan
+		}
 		if atomic.Cas(&handlingSig[sig], 0, 1) {
 			atomic.Storeuintptr(&fwdSig[sig], getsig(sig))
 			setsig(sig, abi.FuncPCABIInternal(sighandler))
@@ -224,9 +231,19 @@ func sigdisable(sig uint32) {
 
 	t := &sigtable[sig]
 	if t.flags&_SigNotify != 0 {
-		ensureSigM()
-		disableSigChan <- sig
-		<-maskUpdatedChan
+		if goexperiment.Onethread {
+			// There is no dedicated signal thread to update. Crucially, do NOT
+			// block the signal on the sole thread: a blocked signal would just
+			// become pending — neither delivered to the Go handler nor taking
+			// its default action — so a delivery racing with Stop would be
+			// lost (see os/signal TestAtomicStop). The signal stays unblocked;
+			// the setsig restore below reverts its disposition so a later
+			// delivery takes the default action once Go stops handling it.
+		} else {
+			ensureSigM()
+			disableSigChan <- sig
+			<-maskUpdatedChan
+		}
 
 		// If initsig does not install a signal handler for a
 		// signal, then to go back to the state before Notify
@@ -677,6 +694,13 @@ func sighandler(sig uint32, info *siginfo, ctxt unsafe.Pointer, gp *g) {
 		if !delayedSignal && validSIGPROF(mp, c) {
 			sigprof(c.sigpc(), c.sigsp(), c.siglr(), gp, mp)
 		}
+		return
+	}
+
+	if onethreadWatchdogOn && sig == _SIGALRM {
+		// GODEBUG=onethreadwatchdog stall detector. Crashes (does not return)
+		// if the sole thread has been stuck in a syscall/cgo call too long.
+		onethreadWatchdogTick(gp)
 		return
 	}
 

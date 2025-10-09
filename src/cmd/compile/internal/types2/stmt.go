@@ -480,6 +480,38 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 			check.genericExpr(nil, &val, s.Value)
 		}
 
+	case *syntax.SendStmtFinal:
+		var ch, val operand
+		check.expr(nil, &ch, s.Chan)
+		if ch.isValid() {
+			// try to get a target type for the sent value
+			// TODO(mark): use T in an upcoming CL
+			T := check.chanElem(s, &ch, false)
+			check.genericExpr(newTarget(T, "channel send"), &val, s.Value)
+			if T != nil {
+				check.assignment(&val, T, "final-send")
+			}
+		} else {
+			// no target type, don't drop work on the floor
+			check.genericExpr(nil, &val, s.Value)
+		}
+
+	case *syntax.SendStmtSticky:
+		var ch, val operand
+		check.expr(nil, &ch, s.Chan)
+		if ch.isValid() {
+			// try to get a target type for the sent value
+			// TODO(mark): use T in an upcoming CL
+			T := check.chanElem(s, &ch, false)
+			check.genericExpr(newTarget(T, "channel send"), &val, s.Value)
+			if T != nil {
+				check.assignment(&val, T, "sticky-send")
+			}
+		} else {
+			// no target type, don't drop work on the floor
+			check.genericExpr(nil, &val, s.Value)
+		}
+
 	case *syntax.AssignStmt:
 		if s.Rhs == nil {
 			// x++ or x--
@@ -645,7 +677,7 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 			valid := false
 			var rhs syntax.Expr // rhs of RecvStmt, or nil
 			switch s := clause.Comm.(type) {
-			case nil, *syntax.SendStmt:
+			case nil, *syntax.SendStmt, *syntax.SendStmtSticky, *syntax.SendStmtFinal:
 				valid = true
 			case *syntax.AssignStmt:
 				if _, ok := s.Rhs.(*syntax.ListExpr); !ok {
@@ -657,7 +689,7 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 
 			// if present, rhs must be a receive operation
 			if rhs != nil {
-				if x, _ := syntax.Unparen(rhs).(*syntax.Operation); x != nil && x.Y == nil && x.Op == syntax.Recv {
+				if x, _ := syntax.Unparen(rhs).(*syntax.Operation); x != nil && x.Y == nil && (x.Op == syntax.Recv || x.Op == syntax.RecvSticky || x.Op == syntax.RecvPipe) {
 					valid = true
 				}
 			}

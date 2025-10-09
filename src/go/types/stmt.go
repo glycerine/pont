@@ -481,6 +481,38 @@ func (check *Checker) stmt(ctxt stmtContext, s ast.Stmt) {
 			check.genericExpr(nil, &val, s.Value)
 		}
 
+	case *ast.SendStmtFinal:
+		var ch, val operand
+		check.expr(nil, &ch, s.Chan)
+		if ch.isValid() {
+			// extract a target type for the sent value
+			// TODO(mark): use T in an upcoming CL
+			T := check.chanElem(inNode(s, s.Arrow), &ch, false)
+			check.genericExpr(newTarget(T, "channel send"), &val, s.Value)
+			if T != nil {
+				check.assignment(&val, T, "final-send")
+			}
+		} else {
+			// no target type, don't drop work on the floor
+			check.genericExpr(nil, &val, s.Value)
+		}
+
+	case *ast.SendStmtSticky:
+		var ch, val operand
+		check.expr(nil, &ch, s.Chan)
+		if ch.isValid() {
+			// extract a target type for the sent value
+			// TODO(mark): use T in an upcoming CL
+			T := check.chanElem(inNode(s, s.Arrow), &ch, false)
+			check.genericExpr(newTarget(T, "channel send"), &val, s.Value)
+			if T != nil {
+				check.assignment(&val, T, "sticky-send")
+			}
+		} else {
+			// no target type, don't drop work on the floor
+			check.genericExpr(nil, &val, s.Value)
+		}
+
 	case *ast.IncDecStmt:
 		var op token.Token
 		switch s.Tok {
@@ -811,7 +843,7 @@ func (check *Checker) stmt(ctxt stmtContext, s ast.Stmt) {
 			valid := false
 			var rhs ast.Expr // rhs of RecvStmt, or nil
 			switch s := clause.Comm.(type) {
-			case nil, *ast.SendStmt:
+			case nil, *ast.SendStmt, *ast.SendStmtFinal, *ast.SendStmtSticky:
 				valid = true
 			case *ast.AssignStmt:
 				if len(s.Rhs) == 1 {
@@ -823,7 +855,7 @@ func (check *Checker) stmt(ctxt stmtContext, s ast.Stmt) {
 
 			// if present, rhs must be a receive operation
 			if rhs != nil {
-				if x, _ := ast.Unparen(rhs).(*ast.UnaryExpr); x != nil && x.Op == token.ARROW {
+				if x, _ := ast.Unparen(rhs).(*ast.UnaryExpr); x != nil && (x.Op == token.ARROW || x.Op == token.STICKY_ARROW || x.Op == token.PIPE_ARROW) {
 					valid = true
 				}
 			}

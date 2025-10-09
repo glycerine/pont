@@ -1500,6 +1500,20 @@ func (w *writer) stmt1(stmt syntax.Stmt) {
 		w.expr(stmt.Chan)
 		w.implicitConvExpr(chanType.Elem(), stmt.Value)
 
+	case *syntax.SendStmtFinal:
+		chanType := types2.CommonUnderlying(w.p.typeOf(stmt.Chan)).(*types2.Chan)
+		w.Code(stmtSendStickyFinal)
+		w.pos(stmt)
+		w.expr(stmt.Chan)
+		w.implicitConvExpr(chanType.Elem(), stmt.Value)
+
+	case *syntax.SendStmtSticky:
+		chanType := types2.CommonUnderlying(w.p.typeOf(stmt.Chan)).(*types2.Chan)
+		w.Code(stmtSendSticky)
+		w.pos(stmt)
+		w.expr(stmt.Chan)
+		w.implicitConvExpr(chanType.Elem(), stmt.Value)
+
 	case *syntax.SwitchStmt:
 		w.Code(stmtSwitch)
 		w.switchStmt(stmt)

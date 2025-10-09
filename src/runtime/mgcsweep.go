@@ -25,6 +25,7 @@
 package runtime
 
 import (
+	"internal/goexperiment"
 	"internal/runtime/atomic"
 	"unsafe"
 )
@@ -189,6 +190,9 @@ func (a *activeSweep) end(sl sweepLocker) {
 				print("pacer: sweep done at heap size ", live>>20, "MB; allocated ", (live-mheap_.sweepHeapLiveBasis)>>20, "MB during sweep; swept ", mheap_.pagesSwept.Load(), " pages at ", mheap_.sweepPagesPerByte, " pages/byte\n")
 			}
 			// Now that sweeping is completely done, flush remaining cleanups.
+			if goexperiment.Onethread && simulationSweep.active {
+				flushSimulationCallbacks()
+			}
 			gcCleanups.flush()
 			return
 		}

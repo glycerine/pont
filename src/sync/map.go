@@ -5,6 +5,8 @@
 package sync
 
 import (
+	"internal/goexperiment"
+	"internal/runtime/maps"
 	isync "internal/sync"
 )
 
@@ -113,5 +115,44 @@ func (m *Map) CompareAndDelete(key, old any) (deleted bool) {
 // Range may be O(N) with the number of elements in the map even if f returns
 // false after a constant number of calls.
 func (m *Map) Range(f func(key, value any) bool) {
+	if goexperiment.Onethread && m.needsSimulationOrder() {
+		// Do not hold a lock across callbacks. Recheck each mapping so a
+		// callback can update or delete a key that has yet to be visited.
+		var entries []maps.SimulationEntry
+		m.m.Range(func(k, v any) bool {
+			entries = append(entries, maps.SimulationEntry{Key: k, Value: v})
+			return true
+		})
+		if maps.SortSimulationEntries(entries) {
+			for _, e := range entries {
+				k, v := e.Key, e.Value
+				if k == k {
+					var ok bool
+					if v, ok = m.m.Load(k); !ok {
+						continue
+					}
+				}
+				if !f(k, v) {
+					break
+				}
+			}
+			return
+		}
+	}
 	m.m.Range(f)
+}
+
+func (m *Map) needsSimulationOrder() bool {
+	if maps.LateSimulation() {
+		return true
+	}
+	if !maps.StartupSimulation() {
+		return false
+	}
+	sensitive := false
+	m.m.Range(func(k, v any) bool {
+		sensitive = maps.LayoutSensitive(k)
+		return !sensitive
+	})
+	return sensitive
 }

@@ -50,6 +50,9 @@ func makeCfgChangedEnv() []string {
 	if archenv, val, changed := cfg.GetArchEnv(); changed {
 		env = append(env, archenv+"="+val)
 	}
+	if cfg.CleanGOEXPERIMENT != cfg.Getenv("GOEXPERIMENT") {
+		env = append(env, "GOEXPERIMENT="+cfg.CleanGOEXPERIMENT)
+	}
 	return slices.Clip(env)
 }
 
@@ -104,6 +107,7 @@ func BuildInit(ld *modload.Loader) {
 		}
 	}
 
+	onethreadInit()
 	modload.Init(ld)
 	if _, err := buildcfg.ParseGowasm(cfg.GOWASM); err != nil {
 		base.Fatal(err)
@@ -163,6 +167,36 @@ func BuildInit(ld *modload.Loader) {
 	}
 	if cfg.BuildRace && cfg.BuildCoverMode != "atomic" {
 		base.Fatalf(`-covermode must be "atomic", not %q, when -race is enabled`, cfg.BuildCoverMode)
+	}
+}
+
+func onethreadInit() {
+	if cfg.BuildOnethread {
+		cfg.EnableGOEXPERIMENT("onethread")
+		if cfg.ExperimentErr != nil {
+			base.Fatalf("go: invalid GOEXPERIMENT after -onethread: %v", cfg.ExperimentErr)
+		}
+	}
+	if cfg.ExperimentErr != nil || cfg.Experiment == nil || !cfg.Experiment.Onethread {
+		return
+	}
+
+	switch cfg.Goos + "/" + cfg.Goarch {
+	case "linux/amd64", "linux/arm64", "linux/riscv64",
+		"darwin/amd64", "darwin/arm64":
+	default:
+		base.Fatalf("go: -onethread is not supported on %s/%s", cfg.Goos, cfg.Goarch)
+	}
+	if cfg.BuildRace || cfg.BuildMSan || cfg.BuildASan {
+		base.Fatalf("go: -onethread is incompatible with -race, -msan, and -asan")
+	}
+	if cfg.BuildLinkshared {
+		base.Fatalf("go: -onethread is incompatible with -linkshared")
+	}
+	switch cfg.BuildBuildmode {
+	case "default", "exe", "pie", "archive":
+	default:
+		base.Fatalf("go: -onethread is incompatible with -buildmode=%s", cfg.BuildBuildmode)
 	}
 }
 

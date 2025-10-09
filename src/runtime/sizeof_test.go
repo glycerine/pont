@@ -29,8 +29,8 @@ func TestSizeof(t *testing.T) {
 		_64bit  uintptr // size on 64bit platforms
 		_wasm32 uintptr // size with 32-bit pointers and 64-bit alignment
 	}{
-		{runtime.G{}, 244 + xreg + valgrind, 376 + xreg + valgrind + wasmCont, 256 + xreg + valgrind + wasmCont}, // g, but exported for testing
-		{runtime.WaitingG{}, 68, 112, 72}, // waitingG, but exported for testing
+		{runtime.G{}, 252 + xreg + valgrind, 384 + xreg + valgrind + wasmCont, 264 + xreg + valgrind + wasmCont}, // g, but exported for testing
+		{runtime.WaitingG{}, 72, 112, 72}, // waitingG, but exported for testing
 	}
 
 	if xreg > runtime.PtrSize {

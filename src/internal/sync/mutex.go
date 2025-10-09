@@ -9,6 +9,7 @@
 package sync
 
 import (
+	"internal/goexperiment"
 	"internal/race"
 	"sync/atomic"
 	"unsafe"
@@ -94,6 +95,8 @@ func (m *Mutex) TryLock() bool {
 
 func (m *Mutex) lockSlow() {
 	var waitStartTime int64
+	simulating := goexperiment.Onethread && runtime_inSimulationMode()
+	queued := false
 	starving := false
 	awoke := false
 	iter := 0
@@ -142,12 +145,19 @@ func (m *Mutex) lockSlow() {
 				break // locked the mutex with CAS
 			}
 			// If we were already waiting before, queue at the front of the queue.
-			queueLifo := waitStartTime != 0
-			if waitStartTime == 0 {
+			if !queued && !simulating {
 				waitStartTime = runtime_nanotime()
 			}
-			runtime_SemacquireMutex(&m.sema, queueLifo, 2)
-			starving = starving || runtime_nanotime()-waitStartTime > starvationThresholdNs
+			runtime_SemacquireMutex(&m.sema, queued, 2)
+			if simulating {
+				// Host elapsed time is not replayable, and bubble time
+				// cannot advance while a mutex waiter is blocked. Allow
+				// one loss, then request handoff on a second loss.
+				starving = queued
+			} else {
+				starving = starving || runtime_nanotime()-waitStartTime > starvationThresholdNs
+			}
+			queued = true
 			old = m.state
 			if old&mutexStarving != 0 {
 				// If this goroutine was woken and mutex is in starvation mode,

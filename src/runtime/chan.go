@@ -13,8 +13,11 @@ package runtime
 //  in which case the length of c.sendq and c.recvq is limited only by the
 //  size of the select statement.
 //
+//  Addition: except for a pipe(full only)-receive. We can have
+//  a pipe receiver waiting while the channel is partly full.
+//
 // For buffered channels, also:
-//  c.qcount > 0 implies that c.recvq is empty.
+//  c.qcount > 0 implies that c.recvq is empty, unless it contains a pipe-receive.
 //  c.qcount < c.dataqsiz implies that c.sendq is empty.
 
 import (
@@ -45,6 +48,32 @@ type hchan struct {
 	sendq    waitq  // list of send waiters
 	bubble   *synctestBubble
 
+	// sticky of 0 means no sticky values, regular channel.
+	// Else sticky-1 gives the index of the sticky value
+	// in the buf. When sticky-1 == recvx, then the
+	// sticky value sticks, as it is at the front of the
+	// queue.
+	// The sticky value, if present (when sticky > 0),
+	// is always the last value in the queue, cannot be consumed,
+	// and any later regular send or sticky send will
+	// replace it.
+	sticky uint
+	final  uint
+
+	// unique field for full/pipe-receive to acquire/release.
+	// It appears at the moment we can use just c instead.
+	//fullpipe uint
+
+	// for deterministic version of sortkey()
+	determkey uintptr
+
+	// To allow a final sticky value to be
+	// garbage collected from a closed (immutable)
+	// channel, the channel can be deleted.
+	// Direct operations become no-ops. Select cases are disabled.
+	// Published atomically for the unlocked fast paths.
+	deleted uint32
+
 	// lock protects all fields in hchan, as well as several
 	// fields in waitingGs blocked on this channel.
 	//
@@ -71,6 +100,8 @@ func makechan64(t *chantype, size int64) *hchan {
 
 	return makechan(t, int(size))
 }
+
+var chanSerialNumber atomic.Int64
 
 func makechan(t *chantype, size int) *hchan {
 	elem := t.Elem
@@ -121,6 +152,8 @@ func makechan(t *chantype, size int) *hchan {
 	if debugChan {
 		print("makechan: chan=", c, "; elemsize=", elem.Size_, "; dataqsiz=", size, "\n")
 	}
+	// jea
+	c.determkey = uintptr(chanSerialNumber.Add(1))
 	return c
 }
 
@@ -158,14 +191,31 @@ func full(c *hchan) bool {
 //
 //go:nosplit
 func chansend1(c *hchan, elem unsafe.Pointer) {
-	chansend(c, elem, true, sys.GetCallerPC())
+	//println("chansend1 called") // ah. GC background scavenger calls us too. /usr/local/go/src/runtime/mgcscavenge.go:652
+	chansend(c, elem, true, sys.GetCallerPC(), false, false)
+}
+
+// entry point for sticky send, c <$ x from compiled code.
+//
+//go:nosplit
+func chansend1sticky(c *hchan, elem unsafe.Pointer) {
+	//println("chansend1sticky called")
+	chansend(c, elem, true, sys.GetCallerPC(), true, false)
+}
+
+// entry point for final (auto closing + sticky) send, c <@ x from compiled code.
+//
+//go:nosplit
+func chansend1stickyFinal(c *hchan, elem unsafe.Pointer) {
+	//println("chansend1stickyFinal called")
+	chansend(c, elem, true, sys.GetCallerPC(), true, true)
 }
 
 // chansend sends the element pointed to by ep on channel c.
 // A send on a closed channel panics.
 // If block == false and the send cannot proceed immediately, it returns false.
 // Otherwise, it waits as needed for the send to complete and returns true.
-func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr) bool {
+func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr, sticky, final bool) bool {
 	if c == nil {
 		if !block {
 			return false
@@ -182,9 +232,24 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr) bool {
 		racereadpc(c.raceaddr(), callerpc, abi.FuncPCABIInternal(chansend))
 	}
 
+	if atomic.Load(&c.deleted) != 0 {
+		// send on deleted channel.
+		return false
+	}
+
 	if c.bubble != nil && getg().bubble != c.bubble {
 		fatal("send on synctest channel from outside bubble")
 	}
+
+	if final && !sticky {
+		fatal("internal error in chansend: all final sends must also be sticky")
+	}
+
+	if sticky && c.dataqsiz == 0 {
+		panic(plainError("a sticky-send on an unbuffered channel is not allowed."))
+	}
+
+	//println("chansend: sticky =", sticky, "  ; final =", final)
 
 	// Fast path: check for failed non-blocking operation without acquiring the lock.
 	//
@@ -213,37 +278,213 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr) bool {
 
 	lock(&c.lock)
 
+	if c.deleted != 0 {
+		unlock(&c.lock)
+		return false
+	}
 	if c.closed != 0 {
 		unlock(&c.lock)
 		panic(plainError("send on closed channel"))
 	}
 
-	if wg := c.recvq.dequeue(); wg != nil {
-		// Found a waiting receiver. We pass the value we want to send
-		// directly to the receiver, bypassing the channel buffer (if any).
-		send(c, wg, ep, func() { unlock(&c.lock) }, 3)
-		return true
-	}
+	var ok, mustBlock bool
+	if sticky {
+		// c <$ x, sticky send.
+		// INVAR: we are buffered, above asserted c.dataqsiz > 0.
 
-	if c.qcount < c.dataqsiz {
-		// Space is available in the channel buffer. Enqueue the element to send.
-		qp := chanbuf(c, c.sendx)
-		if raceenabled {
-			racenotify(c, c.sendx, nil)
-		}
-		typedmemmove(c.elemtype, qp, ep)
-		c.sendx++
-		if c.sendx == c.dataqsiz {
-			c.sendx = 0
-		}
-		c.qcount++
-		unlock(&c.lock)
-		return true
-	}
+		if c.sticky != 0 {
 
-	if !block {
-		unlock(&c.lock)
-		return false
+			// 2nd sticky send: update in place the trailing
+			// sticky value. There is only ever
+			// at most one sticky value in a channel, and
+			// it is always last. Regular reads don't
+			// remove it from the queue. Only clear(chan)
+			// or a regular send (<-) will remove the sticky value.
+
+			// what if the first sticky is not yet at the
+			// head of the queue? same plan: just replace the
+			// old sticky value with the new one, where-ever
+			// it is in the queue.
+
+			// println("sticky replacment behavior... c.sticky = ", c.sticky, " ; c.recvx = ", c.recvx, " ; c.sendx = ", c.sendx)
+			qp := chanbuf(c, c.sticky-1)
+			if raceenabled {
+				racenotify(c, c.sticky-1, nil)
+			}
+			typedmemmove(c.elemtype, qp, ep)
+			if final {
+				c.final = c.sticky
+				if c.closed == 0 {
+					c.closed = 1
+				}
+			}
+			unlock(&c.lock)
+			return true
+
+		} else {
+			// INVAR: c.sticky == 0
+			ok, mustBlock = chansendHelperFirstSticky(c, ep, block, final)
+			if !mustBlock {
+				// lock has been released
+				return ok
+			}
+			// We still hold the lock when mustBlock is true.
+			// We want to drop down to the code below that says,
+			// "Block on the channel. Some receiver will complete
+			// our operation for us."
+		}
+	} // end if sticky send.
+
+	if !mustBlock {
+		// c <- x, regular "pin" send, disappears sticky values.
+		if c.sticky > 0 {
+			// bump out the sticky value at the
+			// back of the queue. Go back to un-sticky channel behavior.
+
+			//println("back to regular chan behavior: regular send bumps out sticky. c.stick=", c.sticky, " ; c.qcount = ", c.qcount, " ; c.sendx= ", c.sendx)
+			// c.sticky > 0, so this is a
+			// regular send which discards the current sticky value
+			// from the back of the queue, which might
+			// also be the front of course. We transition
+			// back to acting like a regular non-sticky channel.
+			qp := chanbuf(c, c.sticky-1)
+			if raceenabled {
+				racenotify(c, c.sticky-1, nil)
+			}
+			typedmemclr(c.elemtype, qp)
+			c.qcount--
+			if c.sendx == 0 {
+				c.sendx = c.dataqsiz - 1
+			} else {
+				c.sendx--
+			}
+			//println("after bump out. c.sticky = ", c.sticky, " -> 0; c.qcount = ", c.qcount, " ; c.sendx= ", c.sendx, " ; c.recvx = ", c.recvx)
+			c.sticky = 0
+
+			//if raceenabled {
+			//	// might not be needed.
+			//	//raceacquire(unsafe.Pointer(&c.fullpipe))
+			//	//racerelease(unsafe.Pointer(&c.fullpipe))
+			//}
+		}
+		// classic chansend behavior below
+
+		// pipe-receive behavior
+		skipBypass := false
+		wakePipeReceiver := false
+		if c.qcount < c.dataqsiz {
+			// pipe-receive behavior changes the original invariants, in
+			// that we can have waiting pipe-receivers and
+			// have a non-empty channel.
+
+			// if wg.piperecv then we do not want to bypass
+			// the buffer at all.
+			// TODO(jea): what if the pipe-receiver is the 2nd one in the recvq? do we need to scan the recvq? for now we just do the usual random wake up order. A competing receive could win against a pipe-receive. This seems natural, but also a pipe-receive can get starved when it might not have had to starve. We would have to give the pipe-receive (now final-receive) priority to fix this.
+			first := c.recvq.first
+			if first != nil {
+				if first.piperecv {
+					//println("chansend sees a piperecv waiting; c.qcount =", c.qcount)
+					// send has a pre-condition that it only
+					// operates on an empty channel.
+					// how did we used know it was empty? we _used_ to know
+					// because we have a waiting receiver now.
+					//
+					// but... with pipe-receive that does not hold, so we have to
+					// "bypass the bypass" of the buffer with this flag.
+					skipBypass = true
+
+					if c.qcount == c.dataqsiz-1 {
+						wakePipeReceiver = true
+					}
+				}
+			}
+		}
+
+		if !skipBypass {
+			if wg := c.recvq.dequeue(); wg != nil {
+				// Found a waiting receiver. We pass the value we want to send
+				// directly to the receiver, bypassing the channel buffer (if any).
+
+				// pipe-receive: waiting receiver no longer means empty queue
+				// A pipe-receiver waits until the queue is full, and
+				// cannot use send anyway (assumes buffer is empty).
+				// TODO(jea): this logic gives priority to non-pipe-receives.
+				// is that fair/desired? skipBypass should address this some.
+				// TODO(jea) does skipBypass work reliably enough that
+				// we can elide this backstop?
+				skipSend := false
+				if wg.piperecv {
+					// put the pipe-receiver back on the queue,
+					// take the next instead.
+					piper := wg
+					next := c.recvq.dequeue()
+					c.recvq.enqueue(piper)
+					if next != nil {
+						wg = next
+					} else {
+						skipSend = true
+					}
+				}
+
+				if !skipSend {
+					// 3 calls to send() incl select.go:529
+					send(c, wg, ep, func() { unlock(&c.lock) }, 3) // call A to send()
+					return true
+				}
+			}
+		}
+
+		if c.qcount < c.dataqsiz {
+			// Space is available in the channel buffer. Enqueue the element to send.
+			qp := chanbuf(c, c.sendx)
+			var wakePipeReceiverSendx uint
+			if raceenabled {
+				racenotify(c, c.sendx, nil) // does racereleaseacquire(qp)
+
+				if wakePipeReceiver {
+					wakePipeReceiverSendx = c.sendx
+					// the send must happen before the full/pipe-receive.
+					// the pipe-receive must happen after the send.
+					//println("wakePipeReceiver true")
+				}
+			}
+			typedmemmove(c.elemtype, qp, ep)
+			c.sendx++
+			if c.sendx == c.dataqsiz {
+				c.sendx = 0
+			}
+			c.qcount++
+			if sticky {
+				c.sticky = c.qcount // track index of sticky value
+				if final {
+					c.final = c.sticky
+					if c.closed == 0 {
+						c.closed = 1
+					}
+				}
+			}
+			if raceenabled {
+				// needed to prevent race detector false alarms.
+				//raceacquire(unsafe.Pointer(&c.fullpipe))
+				//racerelease(unsafe.Pointer(&c.fullpipe))
+				raceacquire(unsafe.Pointer(c))
+				racerelease(unsafe.Pointer(c))
+			}
+
+			if wakePipeReceiver {
+				// INVAR: c.qcount == c.dataqsiz
+				chansendHelperFullBufferPipeReceive(c, func() { unlock(&c.lock) }, 3, wakePipeReceiverSendx)
+				return true
+			}
+			//println("sender queued value ", ep)
+			unlock(&c.lock)
+			return true
+		}
+
+		if !block {
+			unlock(&c.lock)
+			return false
+		}
 	}
 
 	// Block on the channel. Some receiver will complete our operation for us.
@@ -256,6 +497,9 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr) bool {
 	// No stack splits between assigning elem and enqueuing mywg
 	// on gp.waiting where copystack can find it.
 	mywg.elem.set(ep)
+	mywg.stickysend = sticky
+	mywg.finalsend = final
+
 	mywg.waitlink = nil
 	mywg.g = gp
 	mywg.isSelect = false
@@ -293,12 +537,156 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr) bool {
 	mywg.c.set(nil)
 	releaseWaitingG(mywg)
 	if closed {
+		if atomic.Load(&c.deleted) != 0 {
+			return false
+		}
 		if c.closed == 0 {
 			throw("chansend: spurious wakeup")
 		}
 		panic(plainError("send on closed channel"))
 	}
 	return true
+}
+
+// helper. c.lock must be held. We will release it with funlock()
+// before returning. Returns true if the receive was done.
+// PRE: c.dataqsiz == c.qcount (the c buffer must be full).
+func chansendHelperFullBufferPipeReceive(c *hchan, unlockf func(), skip int, wakePipeReceiverSendx uint) (receiveDone bool) {
+	//println("chansendHelperFullBufferPipeReceive() top: wakePipeReceiver = true")
+	if c.dataqsiz != c.qcount {
+		fatal("chan.go internal error: chansendHelperFullBufferPipeReceive requires a full buffer")
+	}
+	rg := c.recvq.dequeue()
+	if rg == nil {
+		//println("chansendHelperFullBufferPipeReceive() no receiver waiting")
+		unlockf()
+		return
+	}
+	if !rg.piperecv {
+		//println("chansendHelperFullBufferPipeReceive() not a pipe-receiver... hmm... ")
+		unlockf()
+		return
+	}
+	//println("Found a waiting pipe-receiver.")
+
+	head := chanbuf(c, c.recvx)
+	if raceenabled {
+		// the current goro is the sender that made the channel full.
+		// the receiver goro being unblocked on <| is rg.
+
+		// this is absolutely needed.
+		//raceacquireg(rg.g, unsafe.Pointer(&c.fullpipe))
+		//racereleaseg(rg.g, unsafe.Pointer(&c.fullpipe))
+		raceacquireg(rg.g, unsafe.Pointer(c))
+		racereleaseg(rg.g, unsafe.Pointer(c))
+	}
+	// copy data from queue to receiver
+	if rg.elem.get() != nil {
+		sendDirect(c.elemtype, rg, head)
+		rg.elem.set(nil)
+		// TODO(jea): we might want this actually? or similar.
+		//if raceenabled {
+		//	raceacquire(unsafe.Pointer(rg.elem))
+		//	racereleaseg(rg.g, unsafe.Pointer(rg.elem))
+		//}
+	}
+
+	typedmemclr(c.elemtype, head)
+	c.qcount--
+	c.recvx++
+	if c.recvx == c.dataqsiz {
+		c.recvx = 0
+	}
+	//c.sendx = c.recvx // c.sendx = (c.sendx + 1) % c.dataqsiz
+
+	// wake up the pipe receiver goroutine
+	gp := rg.g
+	unlockf()
+	gp.param = unsafe.Pointer(rg)
+	rg.success = true
+	if rg.releasetime != 0 {
+		rg.releasetime = cputicks()
+	}
+	goready(gp, skip+1)
+	return true
+}
+
+// helper. c.lock must be held. we release it unless mustBlock is set to true.
+func chansendHelperFirstSticky(c *hchan, ep unsafe.Pointer, block, final bool) (sentOK, mustBlock bool) {
+	// We see a first sticky value.
+	//
+	// The sticky value doesn't stick until it
+	// reaches the head. It advances
+	// closer to head position with each
+	// receive in turn.
+	//
+	// We have to be careful below to get
+	// the sticky value both saved to the queue and
+	// a copy sent to any waiting receiver
+	// if we are adding it to any empty queue.
+
+	if c.qcount == c.dataqsiz {
+		// no place to stash our sticky value,
+		// so even with a receiver waiting we must block
+		// if block requested.
+		if !block {
+			unlock(&c.lock)
+			return
+		}
+		mustBlock = true
+		return
+	}
+	// we have space for the sticky value.
+	// Copy same code from below. (jea)TODO: separate
+	// sticky logic into a separate chansendSticky()?
+
+	// Space is available in the channel buffer. Enqueue the element to send.
+	qp := chanbuf(c, c.sendx)
+	if raceenabled {
+		racenotify(c, c.sendx, nil)
+	}
+	typedmemmove(c.elemtype, qp, ep)
+
+	// always sticky now in this subroutine
+	c.sticky = c.sendx + 1 // track index+1 of sticky value
+
+	//println("chansendHelperFirstSticky(): c.sticky = ", c.sticky, " ; c.sendx = ", c.sendx)
+
+	c.sendx++
+	if c.sendx == c.dataqsiz {
+		c.sendx = 0
+	}
+	c.qcount++
+	sentOK = true
+
+	if final {
+		if c.closed == 0 {
+			c.closed = 1
+		}
+		c.final = c.sticky
+		//println("chansendHelperFirstSticky(): c.final = ", c.final)
+	}
+
+	// (jea) note: checking if c.qcount == 1 (was 0) is not a reliable way
+	// of knowing that you have no receivers; empirically
+	// the top level invariant does not hold here.
+	// When we tried to rely on that, we got spurious
+	// deadlocks in simple (test/sticky3.go) code.
+
+	if wg := c.recvq.dequeue(); wg != nil {
+		//println("Found a waiting receiver.")
+
+		// They should get the next read in the queue,
+		// which is not us, because the we know here
+		// that the queue was not empty before we came.
+
+		// 3 calls to send() including select.go:529
+		send(c, wg, ep, func() { unlock(&c.lock) }, 3) // call B to send()
+		return
+	}
+
+	unlock(&c.lock)
+	return
 }
 
 // send processes a send operation on an empty channel c.
@@ -414,7 +802,8 @@ func closechan(c *hchan) {
 	lock(&c.lock)
 	if c.closed != 0 {
 		unlock(&c.lock)
-		panic(plainError("close of closed channel"))
+		// close() should always have been idempotent. now it is.
+		return
 	}
 
 	if raceenabled {
@@ -424,12 +813,35 @@ func closechan(c *hchan) {
 	}
 
 	c.closed = 1
+	c.releaseWaiters(false)
+}
 
+// Deleting a channel removes its select waiters without claiming their
+// selectDone flag. The selecting goroutine owns their waitlink chain and
+// will free them when another case wins. dequeueWaitingG tolerates a second
+// removal during that cleanup.
+func (q *waitq) dequeueForClose(deleting bool) *waitingG {
+	if !deleting {
+		return q.dequeue()
+	}
+	for q.first != nil {
+		wg := q.first
+		q.dequeueWaitingG(wg)
+		if !wg.isSelect {
+			return wg
+		}
+	}
+	return nil
+}
+
+// releaseWaiters drains both queues with c.lock held, then unlocks before
+// making any goroutine runnable.
+func (c *hchan) releaseWaiters(deleting bool) {
 	var glist gList
 
-	// release all readers
+	// Release readers.
 	for {
-		wg := c.recvq.dequeue()
+		wg := c.recvq.dequeueForClose(deleting)
 		if wg == nil {
 			break
 		}
@@ -449,9 +861,9 @@ func closechan(c *hchan) {
 		glist.push(gp)
 	}
 
-	// release all writers (they will panic)
+	// Writers panic on close but return normally on delete.
 	for {
-		wg := c.sendq.dequeue()
+		wg := c.sendq.dequeueForClose(deleting)
 		if wg == nil {
 			break
 		}
@@ -498,13 +910,48 @@ func empty(c *hchan) bool {
 //
 //go:nosplit
 func chanrecv1(c *hchan, elem unsafe.Pointer) {
-	chanrecv(c, elem, true)
+	chanrecv(c, elem, true, false, false)
 }
 
 //go:nosplit
 func chanrecv2(c *hchan, elem unsafe.Pointer) (received bool) {
-	_, received = chanrecv(c, elem, true)
+	_, received = chanrecv(c, elem, true, false, false)
 	return
+}
+
+// entry points for <$ c from compiled code.
+//
+//go:nosplit
+func chanrecv1sticky(c *hchan, elem unsafe.Pointer) {
+	chanrecv(c, elem, true, true, false)
+}
+
+//go:nosplit
+func chanrecv2sticky(c *hchan, elem unsafe.Pointer) (received bool) {
+	_, received = chanrecv(c, elem, true, true, false)
+	return
+}
+
+// entry points for <| c from compiled code.
+//
+//go:nosplit
+func chanrecv1pipe(c *hchan, elem unsafe.Pointer) {
+	chanrecv(c, elem, true, false, true)
+}
+
+//go:nosplit
+func chanrecv2pipe(c *hchan, elem unsafe.Pointer) (received bool) {
+	_, received = chanrecv(c, elem, true, false, true)
+	return
+}
+
+// A direct receive must initialize its destination, including reflect.Recv.
+// A nonblocking probe must leave the destination untouched and report no case.
+func deletedRecv(c *hchan, ep unsafe.Pointer, block bool) (bool, bool) {
+	if block && ep != nil {
+		typedmemclr(c.elemtype, ep)
+	}
+	return block, false
 }
 
 // chanrecv receives on channel c and writes the received data to ep.
@@ -513,7 +960,7 @@ func chanrecv2(c *hchan, elem unsafe.Pointer) (received bool) {
 // Otherwise, if c is closed, zeros *ep and returns (true, false).
 // Otherwise, fills in *ep with an element and returns (true, true).
 // A non-nil ep must point to the heap or the caller's stack.
-func chanrecv(c *hchan, ep unsafe.Pointer, block bool) (selected, received bool) {
+func chanrecv(c *hchan, ep unsafe.Pointer, block, stickyrecv, piperecv bool) (selected, received bool) {
 	// raceenabled: don't need to check ep, as it is always on the stack
 	// or is new memory allocated by reflect.
 
@@ -531,6 +978,15 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block bool) (selected, received bool)
 
 	if c.bubble != nil && getg().bubble != c.bubble {
 		fatal("receive on synctest channel from outside bubble")
+	}
+
+	if atomic.Load(&c.deleted) != 0 {
+		return deletedRecv(c, ep, block)
+	}
+
+	if piperecv && c.dataqsiz == 0 {
+		// just a regular receive since channel is unbuffered.
+		piperecv = false
 	}
 
 	if block {
@@ -556,10 +1012,22 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block bool) (selected, received bool)
 			// and report that the receive cannot proceed.
 			return
 		}
+
+		if atomic.Load(&c.deleted) != 0 {
+			return
+		}
+		if stickyrecv {
+			panic(plainError("sticky-receive on closed channel would violate the immutability of the final channel value"))
+		}
+
 		// The channel is irreversibly closed. Re-check whether the channel has any pending data
 		// to receive, which could have arrived between the empty and closed checks above.
 		// Sequential consistency is also required here, when racing with such a send.
 		if empty(c) {
+			// Deletion can drain a closed channel between the two probes.
+			if atomic.Load(&c.deleted) != 0 {
+				return
+			}
 			// The channel is irreversibly closed and empty.
 			if raceenabled {
 				raceacquire(c.raceaddr())
@@ -578,7 +1046,31 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block bool) (selected, received bool)
 
 	lock(&c.lock)
 
-	if c.closed != 0 {
+	if c.deleted != 0 {
+		unlock(&c.lock)
+		return deletedRecv(c, ep, block)
+	}
+	isClosed := (c.closed != 0)
+
+	//println("chanrecv() called. isClosed = ", isClosed)
+
+	if piperecv {
+		full := c.qcount == c.dataqsiz
+		//println("piperecv seen; full =", full)
+		if !full {
+			// pipe receive can only receive on a full channel.
+			// since the channel is less than full, we
+			// must block (or not if we have default: i.e. block==false)
+			goto blockOrNot
+		}
+		//println("full buffer detected with piperecv")
+	}
+
+	if isClosed {
+		if stickyrecv {
+			unlock(&c.lock)
+			panic(plainError("sticky-receive on closed channel would violate the immutability of the final channel value"))
+		}
 		if c.qcount == 0 {
 			if raceenabled {
 				raceacquire(c.raceaddr())
@@ -591,13 +1083,15 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block bool) (selected, received bool)
 		}
 		// The channel has been closed, but the channel's buffer have data.
 	} else {
+		// channel is not closed
+
 		// Just found waiting sender with not closed.
 		if wg := c.sendq.dequeue(); wg != nil {
 			// Found a waiting sender. If buffer is size 0, receive value
 			// directly from sender. Otherwise, receive from head of queue
 			// and add sender's value to the tail of the queue (both map to
 			// the same buffer slot because the queue is full).
-			recv(c, wg, ep, func() { unlock(&c.lock) }, 3)
+			recv(c, wg, ep, func() { unlock(&c.lock) }, 3, stickyrecv)
 			return true, true
 		}
 	}
@@ -611,6 +1105,59 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block bool) (selected, received bool)
 		if ep != nil {
 			typedmemmove(c.elemtype, ep, qp)
 		}
+		if c.final > 0 && c.final-1 == c.recvx {
+			if c.closed == 0 {
+				//println("doing auto-close b/c reached c.final = ", c.final)
+				c.closed = 1
+			}
+		}
+		if c.sticky > 0 {
+			if c.sticky-1 == c.recvx {
+				// A no-op: this is the essence of being sticky.
+				// A receive from a queue whose head value
+				// is sticky does not consume the value. It
+				// stays put at the head of the queue. That's
+				// why it is called sticky.
+
+				if stickyrecv {
+					// A sticky receive, <$c cancels it.
+					// A sticky receive pops off a sticky
+					// value at the head, cancelling any
+					// further sticky receives until
+					// a new sticky value is enqueued and reaches
+					// the head.
+					// i.e. a normal receive ignoring the sticky value.
+					c.sticky = 0
+
+				} else {
+
+					// When a channel is sticky (has a sticky head
+					// value), we still allow the closed status
+					// to convey its bit, but now we think of
+					// it as the "mutable" bit, rather than
+					// the "closed" bit. The 2nd return value tells
+					// us if the value might change in the future.
+					// If it is closed, the value is now immutable,
+					// and will never change in the future.
+					//
+					// A receive from a closed channel will
+					// always return as its first value the last
+					// (sticky) value it held before being closed.
+					// As usual, this is the zero value if the
+					// channel is empty.
+					//
+					// The optional second return value from
+					// a channel receive will always be
+					// false for a closed channel, and this has
+					// only changed the meaning of false: now we
+					// say the false mutation bit is saying this
+					// channel is closed to any further mutation.
+					//println("recv: no-op due to sticky value at c.recvx = ", c.recvx, " ; c.sticky = ", c.sticky)
+					unlock(&c.lock)
+					return true, !isClosed
+				}
+			}
+		}
 		typedmemclr(c.elemtype, qp)
 		c.recvx++
 		if c.recvx == c.dataqsiz {
@@ -621,6 +1168,7 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block bool) (selected, received bool)
 		return true, true
 	}
 
+blockOrNot:
 	if !block {
 		unlock(&c.lock)
 		return false, false
@@ -642,6 +1190,8 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block bool) (selected, received bool)
 	mywg.g = gp
 	mywg.isSelect = false
 	mywg.c.set(c)
+	mywg.stickyrecv = stickyrecv
+	mywg.piperecv = piperecv
 	gp.param = nil
 	c.recvq.enqueue(mywg)
 	if c.timer != nil {
@@ -666,6 +1216,15 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block bool) (selected, received bool)
 	if c.timer != nil {
 		unblockTimerChan(c)
 	}
+
+	//if raceenabled {
+	//	if piperecv {
+	//		// might not be needed.
+	//		//racerelease(unsafe.Pointer(&c.fullpipe))
+	//		//raceacquire(unsafe.Pointer(&c.fullpipe))
+	//	}
+	//}
+
 	gp.waiting = nil
 	gp.activeStackChans = false
 	if mywg.releasetime > 0 {
@@ -692,7 +1251,7 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block bool) (selected, received bool)
 // Channel c must be full and locked. recv unlocks c with unlockf.
 // wg must already be dequeued from c.
 // A non-nil ep must point to the heap or the caller's stack.
-func recv(c *hchan, wg *waitingG, ep unsafe.Pointer, unlockf func(), skip int) {
+func recv(c *hchan, wg *waitingG, ep unsafe.Pointer, unlockf func(), skip int, stickyrecv bool) {
 	if c.bubble != nil && getg().bubble != c.bubble {
 		unlockf()
 		fatal("receive on synctest channel from outside bubble")
@@ -706,26 +1265,131 @@ func recv(c *hchan, wg *waitingG, ep unsafe.Pointer, unlockf func(), skip int) {
 			recvDirect(c.elemtype, wg, ep)
 		}
 	} else {
+
 		// Queue is full. Take the item at the
 		// head of the queue. Make the sender enqueue
 		// its item at the tail of the queue. Since the
 		// queue is full, those are both the same slot.
-		qp := chanbuf(c, c.recvx)
+
+		head := chanbuf(c, c.recvx)
 		if raceenabled {
 			racenotify(c, c.recvx, nil)
 			racenotify(c, c.recvx, wg)
 		}
-		// copy data from queue to receiver
-		if ep != nil {
-			typedmemmove(c.elemtype, ep, qp)
+
+		if c.sticky > 0 {
+			// we have a sticky value somewhere in the queue.
+			finalSend := wg.finalsend
+			if finalSend {
+				if c.closed == 0 {
+					c.closed = 1
+				}
+			}
+
+			if c.recvx == c.sticky-1 {
+
+				// The sticky value has made its way to the
+				// head or front of the queue where it can
+				// be received again and again.
+
+				// Below we will either replace it in place,
+				// or delete it.
+
+				// Note: stickyrecv only matters for these
+				// next two cases -- when the sticky value
+				// is at the head. Otherwise it is just
+				// like a regular receive. In fact it negatives
+				// the wg.stickysend.
+				stickySend := wg.stickysend
+				if stickySend && stickyrecv {
+					//println("recv: no more sticky wickets: stickyrecv true")
+					stickySend = false
+				}
+
+				if stickySend {
+					// the send is sticky: we want to replace
+					// the sticky value in place, at the head.
+
+					// copy data from sender to queue, overwriting old sticky value.
+					typedmemmove(c.elemtype, head, wg.elem.get())
+					// copy (the same new data) from sender to receiver
+					if ep != nil {
+						typedmemmove(c.elemtype, ep, wg.elem.get())
+					}
+					// leave c.recvx on the sticky index.
+					// c.qcount stays 1.
+					// c.sendx stays the same.
+
+				} else {
+					// The sticky value is at the head of the queue,
+					// and the new send is not sticky. The new
+					// regular send will remove the sticky value,
+					// and get transmitted to the receiver, leaving
+					// the queue empty. (There is never anything
+					// after a sticky value in the queue).
+					//
+					// The sticky value is like a balloon that
+					// gets popped and disappears when met with
+					// the pin that is a regular send (<-).
+					typedmemclr(c.elemtype, head)
+					c.sticky = 0
+					c.recvx = 0
+					c.sendx = 0
+					c.qcount = 0
+
+					// copy data from sender to receiver
+					if ep != nil {
+						typedmemmove(c.elemtype, ep, wg.elem.get())
+					}
+				}
+
+			} else {
+				// the current in-queue sticky value is not at the head.
+				// This also means our c.qcount is >= 2.
+
+				stickyp := chanbuf(c, c.sticky-1)
+
+				// How to handle sticky <$ sticky if the first sticky
+				// is not yet at the head of the queue? We replace the
+				// old sticky value with the new sticky value.
+
+				// It turns out the regular send case is the same.
+				// With sticky not at head, and we are doing
+				// sticky <- regular send. We also pop the
+				// sticky balloon and write new value over top of it.
+
+				// copy data from sender to queue, overwriting old sticky value.
+				typedmemmove(c.elemtype, stickyp, wg.elem.get())
+
+				// copy data from head to receiver, completing the receive.
+				if ep != nil {
+					typedmemmove(c.elemtype, ep, head)
+				}
+				// the receive consumes the head of the queue.
+				typedmemclr(c.elemtype, head)
+				c.recvx++
+				if c.recvx == c.dataqsiz {
+					c.recvx = 0
+				}
+				// The queue size will shrink by one, since
+				// c.sendx stays the same
+				c.qcount--
+			}
+		} else {
+			// regular path, no sticky situations.
+
+			// copy data from queue to receiver
+			if ep != nil {
+				typedmemmove(c.elemtype, ep, head)
+			}
+			// copy data from sender to queue
+			typedmemmove(c.elemtype, head, wg.elem.get())
+			c.recvx++
+			if c.recvx == c.dataqsiz {
+				c.recvx = 0
+			}
+			c.sendx = c.recvx // c.sendx = (c.sendx+1) % c.dataqsiz
 		}
-		// copy data from sender to queue
-		typedmemmove(c.elemtype, qp, wg.elem.get())
-		c.recvx++
-		if c.recvx == c.dataqsiz {
-			c.recvx = 0
-		}
-		c.sendx = c.recvx // c.sendx = (c.sendx+1) % c.dataqsiz
 	}
 	wg.elem.set(nil)
 	gp := wg.g
@@ -758,6 +1422,22 @@ func chanparkcommit(gp *g, chanLock unsafe.Pointer) bool {
 	return true
 }
 
+// A blocking select with one communication has no alternative if its
+// channel is deleted, even if deletion happens while the operation is parked.
+func selectblocksend(c *hchan, elem unsafe.Pointer, sticky, final bool) {
+	if !chansend(c, elem, true, sys.GetCallerPC(), sticky, final) {
+		block()
+	}
+}
+
+func selectblockrecv(c *hchan, elem unsafe.Pointer, sticky, pipe bool) bool {
+	_, ok := chanrecv(c, elem, true, sticky, pipe)
+	if !ok && atomic.Load(&c.deleted) != 0 {
+		block()
+	}
+	return ok
+}
+
 // compiler implements
 //
 //	select {
@@ -775,7 +1455,15 @@ func chanparkcommit(gp *g, chanLock unsafe.Pointer) bool {
 //		... bar
 //	}
 func selectnbsend(c *hchan, elem unsafe.Pointer) (selected bool) {
-	return chansend(c, elem, false, sys.GetCallerPC())
+	return chansend(c, elem, false, sys.GetCallerPC(), false, false)
+}
+
+func selectnbsendSticky(c *hchan, elem unsafe.Pointer) (selected bool) {
+	return chansend(c, elem, false, sys.GetCallerPC(), true, false)
+}
+
+func selectnbsendStickyFinal(c *hchan, elem unsafe.Pointer) (selected bool) {
+	return chansend(c, elem, false, sys.GetCallerPC(), true, true)
 }
 
 // compiler implements
@@ -795,21 +1483,29 @@ func selectnbsend(c *hchan, elem unsafe.Pointer) (selected bool) {
 //		... bar
 //	}
 func selectnbrecv(elem unsafe.Pointer, c *hchan) (selected, received bool) {
-	return chanrecv(c, elem, false)
+	return chanrecv(c, elem, false, false, false)
+}
+
+func selectnbrecvSticky(elem unsafe.Pointer, c *hchan) (selected, received bool) {
+	return chanrecv(c, elem, false, true, false)
+}
+
+func selectnbrecvPipe(elem unsafe.Pointer, c *hchan) (selected, received bool) {
+	return chanrecv(c, elem, false, false, true)
 }
 
 //go:linkname reflect_chansend reflect.chansend0
-func reflect_chansend(c *hchan, elem unsafe.Pointer, nb bool) (selected bool) {
-	return chansend(c, elem, !nb, sys.GetCallerPC())
+func reflect_chansend(c *hchan, elem unsafe.Pointer, nb, sticky, final bool) (selected bool) {
+	return chansend(c, elem, !nb, sys.GetCallerPC(), sticky, final)
 }
 
 //go:linkname reflect_chanrecv reflect.chanrecv
-func reflect_chanrecv(c *hchan, nb bool, elem unsafe.Pointer) (selected bool, received bool) {
-	return chanrecv(c, elem, !nb)
+func reflect_chanrecv(c *hchan, nb bool, elem unsafe.Pointer, sticky, pipe bool) (selected bool, received bool) {
+	return chanrecv(c, elem, !nb, sticky, pipe)
 }
 
 func chanlen(c *hchan) int {
-	if c == nil || c.timer != nil {
+	if c == nil || atomic.Load(&c.deleted) != 0 || c.timer != nil {
 		// timer channels have a buffered implementation
 		// but present to users as unbuffered, so that we can
 		// undo sends without users noticing.
@@ -819,7 +1515,7 @@ func chanlen(c *hchan) int {
 }
 
 func chancap(c *hchan) int {
-	if c == nil || c.timer != nil {
+	if c == nil || atomic.Load(&c.deleted) != 0 || c.timer != nil {
 		// timer channels have a buffered implementation
 		// but present to users as unbuffered, so that we can
 		// undo sends without users noticing.
@@ -946,4 +1642,77 @@ func racenotify(c *hchan, idx uint, wg *waitingG) {
 			racereleaseacquireg(wg.g, qp)
 		}
 	}
+}
+
+// entry point for clear(c) from compiled code.
+//
+//go:nosplit
+func clearchan(c *hchan) {
+	if c == nil {
+		return
+	}
+	if atomic.Load(&c.deleted) != 0 {
+		// clear of deleted channel
+		return
+	}
+	lock(&c.lock)
+
+	if c.deleted != 0 {
+		unlock(&c.lock)
+		// clear of deleted channel
+		return
+	}
+
+	// clearing a closed "immutable" channel leads to panic.
+	if c.closed != 0 {
+		unlock(&c.lock)
+		// since send on a closed channel is a panic,
+		// for detecting code immutability violations,
+		// we will make clear of a closed channel
+		// also panic.
+		panic(plainError("clear of closed channel"))
+	}
+
+	c.sticky = 0
+	for c.qcount > 0 {
+		typedmemclr(c.elemtype, chanbuf(c, c.recvx))
+		c.recvx++
+		if c.recvx == c.dataqsiz {
+			c.recvx = 0
+		}
+		c.qcount--
+	}
+	// critical to do:
+	c.sendx = 0
+	c.recvx = 0
+
+	unlock(&c.lock)
+}
+
+// Entry point for delete(c) from compiled code.
+func deletechan(c *hchan) {
+	if c == nil {
+		return
+	}
+	lock(&c.lock)
+	if c.deleted != 0 {
+		unlock(&c.lock)
+		return
+	}
+	// Publish deletion before closed so a concurrent send never sees a
+	// transient close. Do not call closechan: it would claim select cases.
+	atomic.Store(&c.deleted, 1)
+	c.closed = 1
+	c.sticky = 0
+	c.final = 0
+	for c.qcount > 0 {
+		typedmemclr(c.elemtype, chanbuf(c, c.recvx))
+		c.recvx++
+		if c.recvx == c.dataqsiz {
+			c.recvx = 0
+		}
+		c.qcount--
+	}
+	c.sendx, c.recvx = 0, 0
+	c.releaseWaiters(true)
 }

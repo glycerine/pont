@@ -35,7 +35,7 @@ type testingT interface {
 
 const veryLongDuration = 1000 * time.Hour // an arbitrary upper bound on the test's running time
 
-func contains(m map[canceler]struct{}, key canceler) bool {
+func contains(m map[canceler]childOrder, key canceler) bool {
 	_, ret := m[key]
 	return ret
 }

@@ -39,40 +39,7 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 		return []ir.Node{w.mkcallstmt("block")}
 	}
 
-	// optimization: one-case select: single op.
-	lno := base.Pos
-	defer func() { base.Pos = lno }()
-	if ncas == 1 {
-		cas := cases[0]
-		ir.SetPos(cas)
-		l := cas.Init()
-		if cas.Comm != nil { // not default:
-			n := cas.Comm
-			l = append(l, ir.TakeInit(n)...)
-			switch n.Op() {
-			default:
-				base.Fatalf("select %v", n.Op())
-
-			case ir.OSEND:
-				// already ok
-
-			case ir.OSELRECV2:
-				r := n.(*ir.AssignListStmt)
-				if ir.IsBlank(r.Lhs[0]) && ir.IsBlank(r.Lhs[1]) {
-					n = r.Rhs[0]
-					break
-				}
-				r.SetOp(ir.OAS2RECV)
-			}
-
-			l = append(l, n)
-		}
-
-		l = append(l, cas.Body...)
-		l = append(l, ir.NewBranchStmt(base.Pos, ir.OBREAK, nil))
-		return l
-	}
-
+	defer func() { base.Pos = sellineno }()
 	// convert case value arguments to addresses.
 	// this rewrite is used by both the general code and the next optimization.
 	var dflt *ir.CommClause
@@ -89,13 +56,75 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 			n.Value = typecheck.NodAddr(w.curfunc, n.Value)
 			n.Value = typecheck.Expr(w.curfunc, n.Value)
 
+		case ir.OSEND_STICKY:
+			n := n.(*ir.SendStmtSticky)
+			n.Value = typecheck.NodAddr(w.curfunc, n.Value)
+			n.Value = typecheck.Expr(w.curfunc, n.Value)
+
+		case ir.OSEND_FINAL:
+			n := n.(*ir.SendStmtFinal)
+			n.Value = typecheck.NodAddr(w.curfunc, n.Value)
+			n.Value = typecheck.Expr(w.curfunc, n.Value)
+
 		case ir.OSELRECV2:
 			n := n.(*ir.AssignListStmt)
 			if !ir.IsBlank(n.Lhs[0]) {
 				n.Lhs[0] = typecheck.NodAddr(w.curfunc, n.Lhs[0])
 				n.Lhs[0] = typecheck.Expr(w.curfunc, n.Lhs[0])
 			}
+		case ir.OSELRECV2_STICKY:
+			n := n.(*ir.AssignListStmt)
+			if !ir.IsBlank(n.Lhs[0]) {
+				n.Lhs[0] = typecheck.NodAddr(w.curfunc, n.Lhs[0])
+				n.Lhs[0] = typecheck.Expr(w.curfunc, n.Lhs[0])
+			}
+			cas.StickyRecv = true
+
+		case ir.OSELRECV2_PIPE:
+			n := n.(*ir.AssignListStmt)
+			if !ir.IsBlank(n.Lhs[0]) {
+				n.Lhs[0] = typecheck.NodAddr(w.curfunc, n.Lhs[0])
+				n.Lhs[0] = typecheck.Expr(w.curfunc, n.Lhs[0])
+			}
+			cas.PipeRecv = true
 		}
+	}
+
+	// A deleted channel completes direct operations but cannot select a
+	// case. Keep the one-case fast path distinct from direct send/receive.
+	if ncas == 1 {
+		cas := cases[0]
+		l := cas.Init()
+		if n := cas.Comm; n != nil {
+			l = append(l, ir.TakeInit(n)...)
+			send := func(ch, value ir.Node, sticky, final bool) {
+				fn := chanfn("selectblocksend", 2, ch.Type())
+				l = append(l, w.mkcallstmt1(fn, ch, value, ir.NewBool(base.Pos, sticky), ir.NewBool(base.Pos, final)))
+			}
+			switch n := n.(type) {
+			case *ir.SendStmt:
+				send(n.Chan, n.Value, false, false)
+			case *ir.SendStmtSticky:
+				send(n.Chan, n.Value, true, false)
+			case *ir.SendStmtFinal:
+				send(n.Chan, n.Value, true, true)
+			case *ir.AssignListStmt:
+				ch := n.Rhs[0].(*ir.UnaryExpr).X
+				elem := n.Lhs[0]
+				if ir.IsBlank(elem) {
+					elem = typecheck.NodNil()
+				}
+				fn := chanfn("selectblockrecv", 2, ch.Type())
+				call := w.mkcall1(fn, types.Types[types.TBOOL], &l, ch, elem,
+					ir.NewBool(base.Pos, n.Op() == ir.OSELRECV2_STICKY),
+					ir.NewBool(base.Pos, n.Op() == ir.OSELRECV2_PIPE))
+				l = append(l, typecheck.Stmt(w.curfunc, ir.NewAssignStmt(base.Pos, n.Lhs[1], call)))
+			default:
+				base.Fatalf("select %v", n.Op())
+			}
+		}
+		l = append(l, cas.Body...)
+		return append(l, ir.NewBranchStmt(base.Pos, ir.OBREAK, nil))
 	}
 
 	// optimization: two-case select but one is default: single non-blocking op.
@@ -120,7 +149,19 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 			ch := n.Chan
 			cond = w.mkcall1(chanfn("selectnbsend", 2, ch.Type()), types.Types[types.TBOOL], r.PtrInit(), ch, n.Value)
 
-		case ir.OSELRECV2:
+		case ir.OSEND_FINAL:
+			// if selectnbsendStickyFinal(c, v) { body } else { default body }
+			n := n.(*ir.SendStmtFinal)
+			ch := n.Chan
+			cond = w.mkcall1(chanfn("selectnbsendStickyFinal", 2, ch.Type()), types.Types[types.TBOOL], r.PtrInit(), ch, n.Value)
+
+		case ir.OSEND_STICKY:
+			// if selectnbsendSticky(c, v) { body } else { default body }
+			n := n.(*ir.SendStmtSticky)
+			ch := n.Chan
+			cond = w.mkcall1(chanfn("selectnbsendSticky", 2, ch.Type()), types.Types[types.TBOOL], r.PtrInit(), ch, n.Value)
+
+		case ir.OSELRECV2, ir.OSELRECV2_STICKY, ir.OSELRECV2_PIPE:
 			n := n.(*ir.AssignListStmt)
 			recv := n.Rhs[0].(*ir.UnaryExpr)
 			ch := recv.X
@@ -129,7 +170,16 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 				elem = typecheck.NodNil()
 			}
 			cond = typecheck.TempAt(base.Pos, w.curfunc, types.Types[types.TBOOL])
-			fn := chanfn("selectnbrecv", 2, ch.Type())
+			var fn ir.Node
+			if n.Op() == ir.OSELRECV2_PIPE {
+				fn = chanfn("selectnbrecvPipe", 2, ch.Type())
+
+			} else if n.Op() == ir.OSELRECV2_STICKY {
+				fn = chanfn("selectnbrecvSticky", 2, ch.Type())
+
+			} else {
+				fn = chanfn("selectnbrecv", 2, ch.Type())
+			}
 			call := w.mkcall1(fn, fn.Type().ResultsTuple(), r.PtrInit(), elem, ch)
 			as := ir.NewAssignListStmt(r.Pos(), ir.OAS2, []ir.Node{cond, n.Lhs[1]}, []ir.Node{call})
 			r.PtrInit().Append(typecheck.Stmt(w.curfunc, as))
@@ -194,6 +244,22 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 			recv := n.Rhs[0].(*ir.UnaryExpr)
 			c = recv.X
 			elem = n.Lhs[0]
+		case ir.OSELRECV2_STICKY:
+			n := n.(*ir.AssignListStmt)
+			nrecvs++
+			i = ncas - nrecvs
+			recv := n.Rhs[0].(*ir.UnaryExpr)
+			c = recv.X
+			elem = n.Lhs[0]
+			cas.StickyRecv = true
+		case ir.OSELRECV2_PIPE:
+			n := n.(*ir.AssignListStmt)
+			nrecvs++
+			i = ncas - nrecvs
+			recv := n.Rhs[0].(*ir.UnaryExpr)
+			c = recv.X
+			elem = n.Lhs[0]
+			cas.PipeRecv = true
 		}
 
 		casorder[i] = cas
@@ -239,7 +305,7 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 	dispatch := func(cond ir.Node, cas *ir.CommClause) {
 		var list ir.Nodes
 
-		if n := cas.Comm; n != nil && n.Op() == ir.OSELRECV2 {
+		if n := cas.Comm; n != nil && (n.Op() == ir.OSELRECV2 || n.Op() == ir.OSELRECV2_STICKY || n.Op() == ir.OSELRECV2_PIPE) {
 			n := n.(*ir.AssignListStmt)
 			if !ir.IsBlank(n.Lhs[1]) {
 				x := ir.NewAssignStmt(base.Pos, n.Lhs[1], recvOK)

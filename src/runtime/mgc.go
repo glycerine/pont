@@ -215,6 +215,23 @@ func gcenable() {
 	go bgscavenge(c)
 	<-c
 	<-c
+	if goexperiment.Onethread {
+		// The sole P will never change. Start its mark worker before
+		// user code so the first GC cannot yield for the startup
+		// handshake, even if ResetDsimSeed enables simulation later.
+		semacquire(&worldsema)
+		gcBgMarkStartWorkers()
+		semrelease(&worldsema)
+
+		// Lazy creation would put a worker at the registration position in
+		// the run queue on the first cycle, and at discovery on later cycles.
+		// Park both before user code, including for a later ResetDsimSeed.
+		createfing()
+		gcCleanups.createGs()
+		for fingStatus.Load()&fingWait == 0 || gcCleanups.asleep.Load() == 0 {
+			Gosched()
+		}
+	}
 	memstats.enablegc = true // now that runtime is initialized, GC is okay
 }
 
@@ -724,9 +741,8 @@ func (t gcTrigger) test() bool {
 	return true
 }
 
-// gcStart starts the GC. It transitions from _GCoff to _GCmark (if
-// debug.gcstoptheworld == 0) or performs all of GC (if
-// debug.gcstoptheworld != 0).
+// gcStart starts concurrent marking or performs a synchronous collection
+// in single-thread simulation or gcstoptheworld debug mode.
 //
 // This may return without performing this transition in some cases,
 // such as when called on a system stack or with locks held.
@@ -776,12 +792,16 @@ func gcStart(trigger gcTrigger) {
 		return
 	}
 
-	// In gcstoptheworld debug mode, upgrade the mode accordingly.
+	// Choose how much of the collection to perform synchronously.
 	// We do this after re-checking the transition condition so
 	// that multiple goroutines that detect the heap trigger don't
 	// start multiple STW GCs.
 	mode := gcBackgroundMode
-	if debug.gcstoptheworld == 1 {
+	if goexperiment.Onethread && simulationScheduling() {
+		// Finish both mark and sweep before the allocating G resumes.
+		// Fractional worker pacing and assists depend on host time.
+		mode = gcForceBlockMode
+	} else if debug.gcstoptheworld == 1 {
 		mode = gcForceMode
 	} else if debug.gcstoptheworld == 2 {
 		mode = gcForceBlockMode
@@ -1913,7 +1933,9 @@ func gcBgMarkWorker(ready chan struct{}) {
 				throw("gcBgMarkWorker: unexpected gcMarkWorkerMode")
 			case gcMarkWorkerDedicatedMode:
 				gcDrainMarkWorkerDedicated(&pp.gcw, true)
-				if gp.preempt {
+				// In single-thread simulation there is no other P to
+				// take this work. Moving it would change FIFO order.
+				if gp.preempt && !(goexperiment.Onethread && simulationScheduling()) {
 					// We were preempted. This is
 					// a useful signal to kick
 					// everything out of the run
@@ -2123,12 +2145,18 @@ func gcSweep(mode gcMode) bool {
 		lock(&mheap_.lock)
 		mheap_.sweepPagesPerByte = 0
 		unlock(&mheap_.lock)
+		if goexperiment.Onethread && simulationScheduling() {
+			simulationSweep.active = true
+		}
 		// Flush all mcaches.
 		for _, pp := range allp {
 			pp.mcache.prepareForSweep()
 		}
 		// Sweep all spans eagerly.
 		for sweepone() != ^uintptr(0) {
+		}
+		if goexperiment.Onethread && simulationSweep.active {
+			throw("simulation sweep did not flush callbacks")
 		}
 		// Free workbufs and span rings eagerly.
 		prepareFreeWorkbufs()

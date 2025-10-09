@@ -5,6 +5,7 @@
 package runtime
 
 import (
+	"internal/goexperiment"
 	"internal/runtime/atomic"
 	"unsafe"
 )
@@ -68,8 +69,8 @@ import (
 //
 // [default]: https://go.dev/doc/godebug#default
 func GOMAXPROCS(n int) int {
-	if (GOARCH == "wasm" || GOARCH == "wasm32") && n > 1 {
-		n = 1 // WebAssembly has no threads yet, so only one CPU is possible.
+	if (GOARCH == "wasm" || GOARCH == "wasm32" || goexperiment.Onethread) && n > 1 {
+		n = 1 // WebAssembly and Pont onethread both have only one runtime thread.
 	}
 
 	lock(&sched.lock)
@@ -115,6 +116,12 @@ func GOMAXPROCS(n int) int {
 // update if the caller is aware of a change to the total logical CPU count, CPU
 // affinity mask or cgroup quota.
 func SetDefaultGOMAXPROCS() {
+	// The single-thread scheduler has exactly one P, independent of
+	// CPU affinity and cgroup limits. Match the clamp in GOMAXPROCS.
+	if goexperiment.Onethread {
+		return
+	}
+
 	// SetDefaultGOMAXPROCS conceptually means "[re]do what the runtime
 	// would do at startup if the GOMAXPROCS environment variable were
 	// unset." It still respects GODEBUG.

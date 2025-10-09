@@ -9,10 +9,32 @@ import (
 	"internal/bytealg"
 	"internal/goarch"
 	"internal/godebugs"
+	"internal/goexperiment"
 	"internal/runtime/atomic"
 	"internal/strconv"
 	"unsafe"
 )
+
+// simulationMode enables deterministic scheduling
+// for testing.
+var simulationMode bool
+
+// InSimulationMode reports whether this goroutine is running in a
+// seeded simulation or a tagged single-thread synctest bubble.
+func InSimulationMode() bool {
+	return simulationMode || goexperiment.BubbleReplay && getg().bubble != nil
+}
+
+// The scheduler and collector also run on system stacks. Queue overflow
+// must use the same policy for every producer and consumer, even when a
+// goroutine enters or leaves a bubble while work is pending.
+func simulationScheduling() bool {
+	return simulationMode || goexperiment.BubbleReplay
+}
+
+// simulationModeSeed gives the psuedo rng seed
+// when in simulationMode.
+var simulationModeSeed uint64
 
 // Keep a cached value to make gotraceback fast,
 // since we call it on every call to gentraceback.
@@ -316,6 +338,7 @@ var debug struct {
 	gctrace                  int32
 	invalidptr               int32
 	madvdontneed             int32 // for Linux; issue 28466
+	onethreadwatchdog        int32 // -onethread only: ms before a stalled syscall is fatal
 	scavtrace                int32
 	scheddetail              int32
 	schedtrace               int32
@@ -377,6 +400,7 @@ var dbgvars = []*dbgVar{
 	{name: "inittrace", value: &debug.inittrace},
 	{name: "invalidptr", value: &debug.invalidptr},
 	{name: "madvdontneed", value: &debug.madvdontneed},
+	{name: "onethreadwatchdog", value: &debug.onethreadwatchdog},
 	{name: "panicnil", atomic: &debug.panicnil},
 	{name: "procmemprofile", value: &debug.procmemprofile, def: 1},
 	{name: "profstackdepth", value: &debug.profstackdepth, def: 128},

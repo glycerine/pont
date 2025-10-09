@@ -754,11 +754,20 @@ func (it *Iter) Init(typ *abi.MapType, m *Map) {
 	}
 
 	it.m = m
-	it.entryOffset = rand()
-	it.dirOffset = rand()
+	replay := simulationMode || goexperiment.BubbleReplay && inBubble()
+	if replay {
+		it.entryOffset = 0
+		it.dirOffset = 0
+	} else {
+		it.entryOffset = rand()
+		it.dirOffset = rand()
+	}
 	it.globalDepth = m.globalDepth
 	it.dirIdx = dirIdx
 	it.group = groupSmall
+	if goexperiment.Onethread && replay && m.used > 1 {
+		it.snapshotKeys()
+	}
 	it.clearSeq = m.clearSeq
 }
 
@@ -883,6 +892,14 @@ func (it *Iter) Next() {
 		return
 	}
 
+	if goexperiment.Onethread && it.dirIdx == entrySnapshotDir {
+		it.nextEntrySnapshot()
+		return
+	}
+	if goexperiment.Onethread && it.dirIdx == snapshotDir {
+		it.nextSnapshot()
+		return
+	}
 	if it.dirIdx < 0 {
 		// Map was small at Init.
 		for ; it.entryIdx < abi.MapGroupSlots; it.entryIdx++ {

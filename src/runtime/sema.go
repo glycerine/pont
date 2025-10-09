@@ -729,6 +729,11 @@ func notifyListCheck(sz uintptr) {
 	}
 }
 
+//go:linkname internal_sync_inSimulationMode internal/sync.runtime_inSimulationMode
+func internal_sync_inSimulationMode() bool {
+	return InSimulationMode()
+}
+
 //go:linkname internal_sync_nanotime internal/sync.runtime_nanotime
 func internal_sync_nanotime() int64 {
 	return nanotime()

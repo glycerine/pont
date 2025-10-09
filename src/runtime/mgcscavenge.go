@@ -91,6 +91,7 @@
 package runtime
 
 import (
+	"internal/goexperiment"
 	"internal/goos"
 	"internal/runtime/atomic"
 	"internal/runtime/sys"
@@ -580,7 +581,18 @@ func (s *scavengerState) run() (released uintptr, worked float64) {
 	}
 	unlock(&s.lock)
 
-	for worked < minScavWorkTime {
+	for {
+		if goexperiment.Onethread && simulationScheduling() {
+			// A host-time budget makes the amount of memory released
+			// between scheduling decisions depend on machine load.
+			// Yield after 16 ordinary 64 KiB quanta (large pages may
+			// cause the last quantum to overshoot).
+			if released >= 1<<20 {
+				break
+			}
+		} else if worked >= minScavWorkTime {
+			break
+		}
 		// If something from outside tells us to stop early, stop.
 		if s.shouldStop() {
 			break
@@ -658,7 +670,13 @@ func bgscavenge(c chan int) {
 			continue
 		}
 		mheap_.pages.scav.releasedBg.Add(released)
-		scavenger.sleep(workTime)
+		if goexperiment.Onethread && simulationScheduling() {
+			// Give runnable work a turn without arming a host timer.
+			// The next batch checks the memory goals again.
+			Gosched()
+		} else {
+			scavenger.sleep(workTime)
+		}
 	}
 }
 

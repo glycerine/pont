@@ -430,6 +430,11 @@ type waitingG struct {
 	// For semaphores, all fields are only accessed when holding a semaRoot
 	// lock.
 
+	stickysend bool
+	finalsend  bool
+	stickyrecv bool
+	piperecv   bool
+
 	g *g
 
 	next *waitingG
@@ -615,6 +620,7 @@ type g struct {
 	ditWanted       bool // set if g wants to be executed with DIT enabled
 	syncSafePoint   bool // set if g is stopped at a synchronous safe point.
 	runningCleanups atomic.Bool
+	callbackChild   bool // inherits GC callback simulation streams, independent of profiling
 
 	// waiting references the synchronization primitives that g is
 	// currently or soon waiting on.
@@ -656,6 +662,7 @@ type g struct {
 
 	coroarg *coro // argument during coroutine transfers
 	bubble  *synctestBubble
+	bgid    uint64 // goroutine id within bubble. For DST, see synctest.Bgid().
 
 	// xRegs stores the extended register state if this G has been
 	// asynchronously preempted.
@@ -895,6 +902,9 @@ type p struct {
 	runqhead uint32
 	runqtail uint32
 	runq     [256]guintptr
+	// FIFO suffix for the sole P in -onethread simulation. Nonempty
+	// only while the ring is full. No other P can steal from it.
+	simOverflow gQueue
 	// runnext, if non-nil, is a runnable G that was ready'd by
 	// the current G and should be run next instead of what's in
 	// runq if there's time remaining in the running G's time

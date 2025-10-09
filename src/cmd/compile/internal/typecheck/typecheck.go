@@ -360,13 +360,21 @@ func typecheck1(curfunc *ir.Func, n ir.Node, top int) ir.Node {
 		n := n.(*ir.IndexExpr)
 		return tcIndex(curfunc, n)
 
-	case ir.ORECV:
+	case ir.ORECV, ir.ORECV_STICKY, ir.ORECV_PIPE:
 		n := n.(*ir.UnaryExpr)
 		return tcRecv(curfunc, n)
 
 	case ir.OSEND:
 		n := n.(*ir.SendStmt)
 		return tcSend(curfunc, n)
+
+	case ir.OSEND_FINAL:
+		n := n.(*ir.SendStmtFinal)
+		return tcSendFinal(curfunc, n)
+
+	case ir.OSEND_STICKY:
+		n := n.(*ir.SendStmtSticky)
+		return tcSendSticky(curfunc, n)
 
 	case ir.OSLICEHEADER:
 		n := n.(*ir.SliceHeaderExpr)
