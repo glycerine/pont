@@ -146,7 +146,7 @@ To insure cleanup of sticky values, I want to write
 delete(ch) 
 // any sticky value can be garbage collected now. 
 ~~~
-All operations on a deleted channel should be no-ops.
+Direct operations on a deleted channel return immediately. Select cases on it are disabled.
 
 C. Channel close should be idempotent. 
 
@@ -428,28 +428,24 @@ of a Go pin-send is also different. A
 regular pin-send does not usually delete 
 anything just before it in the queue.
 
-## 6. delete(ch) makes all following actions no-ops. ch becomes inert.
+## 6. Deleting a channel
 
-Although a closed channel with a sticky
-value is immutable, garbage collection
-of sticky values may be needed. 
+`delete(ch)` discards all buffered values, including sticky values,
+and makes both `len(ch)` and `cap(ch)` zero. It works on open and closed
+channels. Deleting a nil or already deleted channel does nothing.
 
-Therefore, `delete(ch)` will clear the 
-channel, even if already closed, 
-and cause any further actions 
-on the channel to be no-ops. 
+Direct sends return without delivering a value. Direct receives return
+the element type's zero value and `false`. These rules also release
+senders and receivers already blocked on a direct operation.
 
-A second call to `delete` itself is
-idempotent, to ensure easy cleanup
-from any goroutine in any situation.
+In a `select`, a deleted channel behaves like a nil channel. Its cases
+can never win. A parked select keeps waiting for another case. A new
+select can take its default, or blocks indefinitely if it has no default
+and all its channels are deleted or nil.
 
-Shutdown of part or the whole of a
-system inevitable involves logical
-coordination races, and using `delete`
-allows you to insure that your channels do not
-leak memory during cleanup. This may
-be needed if your channels have sticky
-values in them at cleanup time.
+Use `delete(ch)` alone when senders may still be active. Calling
+`close(ch)` first leaves a window in which a send can panic or a
+select can choose the closed channel before deletion.
 
 ## 7. Sticky values are enqueued after pre-existing values in the channel.
 

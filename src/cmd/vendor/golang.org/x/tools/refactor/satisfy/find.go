@@ -224,6 +224,9 @@ func (f *Finder) builtin(obj *types.Builtin, sig *types.Signature, args []ast.Ex
 
 	case "delete":
 		m := f.expr(args[0])
+		if len(args) == 1 { // Pont's delete(channel) has no map key.
+			return
+		}
 		k := f.expr(args[1])
 		f.assign(typeparams.CoreType(m).(*types.Map).Key(), k)
 

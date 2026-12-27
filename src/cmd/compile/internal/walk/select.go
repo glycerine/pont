@@ -39,56 +39,6 @@ func walkSelectCases(cases []*ir.CommClause) []ir.Node {
 		return []ir.Node{mkcallstmt("block")}
 	}
 
-	// optimization: one-case select: single op.
-	if ncas == 1 {
-		cas := cases[0]
-		ir.SetPos(cas)
-		l := cas.Init()
-		if cas.Comm != nil { // not default:
-			n := cas.Comm
-			l = append(l, ir.TakeInit(n)...)
-			switch n.Op() {
-			default:
-				base.Fatalf("select %v", n.Op())
-
-			case ir.OSEND, ir.OSEND_FINAL, ir.OSEND_STICKY:
-				// already ok
-
-			case ir.OSELRECV2:
-				r := n.(*ir.AssignListStmt)
-				if ir.IsBlank(r.Lhs[0]) && ir.IsBlank(r.Lhs[1]) {
-					n = r.Rhs[0]
-					break
-				}
-				r.SetOp(ir.OAS2RECV)
-
-			case ir.OSELRECV2_STICKY:
-				r := n.(*ir.AssignListStmt)
-				if ir.IsBlank(r.Lhs[0]) && ir.IsBlank(r.Lhs[1]) {
-					n = r.Rhs[0]
-					break
-				}
-				r.SetOp(ir.OAS2RECV_STICKY)
-				r.StickyRecv = true
-
-			case ir.OSELRECV2_PIPE:
-				r := n.(*ir.AssignListStmt)
-				if ir.IsBlank(r.Lhs[0]) && ir.IsBlank(r.Lhs[1]) {
-					n = r.Rhs[0]
-					break
-				}
-				r.SetOp(ir.OAS2RECV_PIPE)
-				r.PipeRecv = true
-			}
-
-			l = append(l, n)
-		}
-
-		l = append(l, cas.Body...)
-		l = append(l, ir.NewBranchStmt(base.Pos, ir.OBREAK, nil))
-		return l
-	}
-
 	// convert case value arguments to addresses.
 	// this rewrite is used by both the general code and the next optimization.
 	var dflt *ir.CommClause
@@ -137,6 +87,43 @@ func walkSelectCases(cases []*ir.CommClause) []ir.Node {
 			}
 			cas.PipeRecv = true
 		}
+	}
+
+	// A deleted channel completes direct operations but cannot select a
+	// case. Keep the one-case fast path distinct from direct send/receive.
+	if ncas == 1 {
+		cas := cases[0]
+		l := cas.Init()
+		if n := cas.Comm; n != nil {
+			l = append(l, ir.TakeInit(n)...)
+			send := func(ch, value ir.Node, sticky, final bool) {
+				fn := chanfn("selectblocksend", 2, ch.Type())
+				l = append(l, mkcallstmt1(fn, ch, value, ir.NewBool(base.Pos, sticky), ir.NewBool(base.Pos, final)))
+			}
+			switch n := n.(type) {
+			case *ir.SendStmt:
+				send(n.Chan, n.Value, false, false)
+			case *ir.SendStmtSticky:
+				send(n.Chan, n.Value, true, false)
+			case *ir.SendStmtFinal:
+				send(n.Chan, n.Value, true, true)
+			case *ir.AssignListStmt:
+				ch := n.Rhs[0].(*ir.UnaryExpr).X
+				elem := n.Lhs[0]
+				if ir.IsBlank(elem) {
+					elem = typecheck.NodNil()
+				}
+				fn := chanfn("selectblockrecv", 2, ch.Type())
+				call := mkcall1(fn, types.Types[types.TBOOL], &l, ch, elem,
+					ir.NewBool(base.Pos, n.Op() == ir.OSELRECV2_STICKY),
+					ir.NewBool(base.Pos, n.Op() == ir.OSELRECV2_PIPE))
+				l = append(l, typecheck.Stmt(ir.NewAssignStmt(base.Pos, n.Lhs[1], call)))
+			default:
+				base.Fatalf("select %v", n.Op())
+			}
+		}
+		l = append(l, cas.Body...)
+		return append(l, ir.NewBranchStmt(base.Pos, ir.OBREAK, nil))
 	}
 
 	// optimization: two-case select but one is default: single non-blocking op.

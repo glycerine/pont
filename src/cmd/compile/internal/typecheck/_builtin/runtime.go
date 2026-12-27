@@ -323,3 +323,6 @@ func asanregisterglobals(unsafe.Pointer, uintptr)
 
 // used by testing.B.Loop
 func KeepAlive(interface{})
+
+func selectblocksend(hchan chan<- any, elem *any, sticky, final bool)
+func selectblockrecv(hchan <-chan any, elem *any, sticky, pipe bool) bool

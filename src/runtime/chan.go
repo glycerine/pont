@@ -70,8 +70,8 @@ type hchan struct {
 	// To allow a final sticky value to be
 	// garbage collected from a closed (immutable)
 	// channel, the channel can be deleted.
-	// Any subsequent action on the
-	// channel will panic.
+	// Direct operations become no-ops. Select cases are disabled.
+	// Published atomically for the unlocked fast paths.
 	deleted uint32
 
 	// lock protects all fields in hchan, as well as several
@@ -240,7 +240,7 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr, sticky,
 		racereadpc(c.raceaddr(), callerpc, abi.FuncPCABIInternal(chansend))
 	}
 
-	if c.deleted != 0 {
+	if atomic.Load(&c.deleted) != 0 {
 		// send on deleted channel.
 		return false
 	}
@@ -286,6 +286,10 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr, sticky,
 
 	lock(&c.lock)
 
+	if c.deleted != 0 {
+		unlock(&c.lock)
+		return false
+	}
 	if c.closed != 0 {
 		unlock(&c.lock)
 		panic(plainError("send on closed channel"))
@@ -541,6 +545,9 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr, sticky,
 	mysg.c.set(nil)
 	releaseSudog(mysg)
 	if closed {
+		if atomic.Load(&c.deleted) != 0 {
+			return false
+		}
 		if c.closed == 0 {
 			throw("chansend: spurious wakeup")
 		}
@@ -816,12 +823,35 @@ func closechan(c *hchan) {
 	}
 
 	c.closed = 1
+	c.releaseWaiters(false)
+}
 
+// Deleting a channel removes its select waiters without claiming their
+// selectDone flag. The selecting goroutine owns their waitlink chain and
+// will free them when another case wins. dequeueSudoG tolerates a second
+// removal during that cleanup.
+func (q *waitq) dequeueForClose(deleting bool) *sudog {
+	if !deleting {
+		return q.dequeue()
+	}
+	for q.first != nil {
+		sg := q.first
+		q.dequeueSudoG(sg)
+		if !sg.isSelect {
+			return sg
+		}
+	}
+	return nil
+}
+
+// releaseWaiters drains both queues with c.lock held, then unlocks before
+// making any goroutine runnable.
+func (c *hchan) releaseWaiters(deleting bool) {
 	var glist gList
 
-	// release all readers
+	// Release readers.
 	for {
-		sg := c.recvq.dequeue()
+		sg := c.recvq.dequeueForClose(deleting)
 		if sg == nil {
 			break
 		}
@@ -841,9 +871,9 @@ func closechan(c *hchan) {
 		glist.push(gp)
 	}
 
-	// release all writers (they will panic)
+	// Writers panic on close but return normally on delete.
 	for {
-		sg := c.sendq.dequeue()
+		sg := c.sendq.dequeueForClose(deleting)
 		if sg == nil {
 			break
 		}
@@ -925,6 +955,15 @@ func chanrecv2pipe(c *hchan, elem unsafe.Pointer) (received bool) {
 	return
 }
 
+// A direct receive must initialize its destination, including reflect.Recv.
+// A nonblocking probe must leave the destination untouched and report no case.
+func deletedRecv(c *hchan, ep unsafe.Pointer, block bool) (bool, bool) {
+	if block && ep != nil {
+		typedmemclr(c.elemtype, ep)
+	}
+	return block, false
+}
+
 // chanrecv receives on channel c and writes the received data to ep.
 // ep may be nil, in which case received data is ignored.
 // If block == false and no elements are available, returns (false, false).
@@ -955,9 +994,8 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block, stickyrecv, piperecv bool) (se
 		c.timer.maybeRunChan(c)
 	}
 
-	if c.deleted != 0 {
-		// receive on deleted channel.
-		return
+	if atomic.Load(&c.deleted) != 0 {
+		return deletedRecv(c, ep, block)
 	}
 
 	if piperecv && c.dataqsiz == 0 {
@@ -988,6 +1026,9 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block, stickyrecv, piperecv bool) (se
 			return
 		}
 
+		if atomic.Load(&c.deleted) != 0 {
+			return
+		}
 		if stickyrecv {
 			panic(plainError("sticky-receive on closed channel would violate the immutability of the final channel value"))
 		}
@@ -996,6 +1037,10 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block, stickyrecv, piperecv bool) (se
 		// to receive, which could have arrived between the empty and closed checks above.
 		// Sequential consistency is also required here, when racing with such a send.
 		if empty(c) {
+			// Deletion can drain a closed channel between the two probes.
+			if atomic.Load(&c.deleted) != 0 {
+				return
+			}
 			// The channel is irreversibly closed and empty.
 			if raceenabled {
 				raceacquire(c.raceaddr())
@@ -1014,6 +1059,10 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block, stickyrecv, piperecv bool) (se
 
 	lock(&c.lock)
 
+	if c.deleted != 0 {
+		unlock(&c.lock)
+		return deletedRecv(c, ep, block)
+	}
 	isClosed := (c.closed != 0)
 
 	//println("chanrecv() called. isClosed = ", isClosed)
@@ -1402,6 +1451,22 @@ func chanparkcommit(gp *g, chanLock unsafe.Pointer) bool {
 	return true
 }
 
+// A blocking select with one communication has no alternative if its
+// channel is deleted, even if deletion happens while the operation is parked.
+func selectblocksend(c *hchan, elem unsafe.Pointer, sticky, final bool) {
+	if !chansend(c, elem, true, sys.GetCallerPC(), sticky, final) {
+		block()
+	}
+}
+
+func selectblockrecv(c *hchan, elem unsafe.Pointer, sticky, pipe bool) bool {
+	_, ok := chanrecv(c, elem, true, sticky, pipe)
+	if !ok && atomic.Load(&c.deleted) != 0 {
+		block()
+	}
+	return ok
+}
+
 // compiler implements
 //
 //	select {
@@ -1469,7 +1534,7 @@ func reflect_chanrecv(c *hchan, nb bool, elem unsafe.Pointer, sticky, pipe bool)
 }
 
 func chanlen(c *hchan) int {
-	if c == nil || c.deleted != 0 || c.timer != nil {
+	if c == nil || atomic.Load(&c.deleted) != 0 || c.timer != nil {
 		// timer channels have a buffered implementation
 		// but present to users as unbuffered, so that we can
 		// undo sends without users noticing.
@@ -1479,7 +1544,7 @@ func chanlen(c *hchan) int {
 }
 
 func chancap(c *hchan) int {
-	if c == nil || c.deleted != 0 || c.timer != nil {
+	if c == nil || atomic.Load(&c.deleted) != 0 || c.timer != nil {
 		// timer channels have a buffered implementation
 		// but present to users as unbuffered, so that we can
 		// undo sends without users noticing.
@@ -1615,7 +1680,7 @@ func clearchan(c *hchan) {
 	if c == nil {
 		return
 	}
-	if c.deleted != 0 {
+	if atomic.Load(&c.deleted) != 0 {
 		// clear of deleted channel
 		return
 	}
@@ -1653,9 +1718,7 @@ func clearchan(c *hchan) {
 	unlock(&c.lock)
 }
 
-// entry point for delete(c) from compiled code.
-//
-//go:nosplit
+// Entry point for delete(c) from compiled code.
 func deletechan(c *hchan) {
 	if c == nil {
 		return
@@ -1665,7 +1728,12 @@ func deletechan(c *hchan) {
 		unlock(&c.lock)
 		return
 	}
-	c.deleted = 1
+	// Publish deletion before closed so a concurrent send never sees a
+	// transient close. Do not call closechan: it would claim select cases.
+	atomic.Store(&c.deleted, 1)
+	c.closed = 1
+	c.sticky = 0
+	c.final = 0
 	for c.qcount > 0 {
 		typedmemclr(c.elemtype, chanbuf(c, c.recvx))
 		c.recvx++
@@ -1674,5 +1742,6 @@ func deletechan(c *hchan) {
 		}
 		c.qcount--
 	}
-	unlock(&c.lock)
+	c.sendx, c.recvx = 0, 0
+	c.releaseWaiters(true)
 }

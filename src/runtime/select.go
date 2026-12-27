@@ -8,6 +8,7 @@ package runtime
 
 import (
 	"internal/abi"
+	"internal/runtime/atomic"
 	"internal/runtime/sys"
 	"unsafe"
 )
@@ -164,14 +165,16 @@ func selectgo(cas0 *scase, order0 *uint16, pc0 *uintptr, nsends, nrecvs int, blo
 	// cases correctly, and they are rare enough not to bother
 	// optimizing (and needing to test).
 
-	// generate permuted order
+retry:
+	// Generate permuted order. A deleted channel, like a nil one, must
+	// neither enter the wait queues nor consume a random choice.
 	norder := 0
 	allSynctest := true
 	for i := range scases {
 		cas := &scases[i]
 
 		// Omit cases without channels from the poll and lock orders.
-		if cas.c == nil {
+		if cas.c == nil || atomic.Load(&cas.c.deleted) != 0 {
 			cas.elem = nil // allow GC
 			continue
 		}
@@ -254,6 +257,14 @@ func selectgo(cas0 *scase, order0 *uint16, pc0 *uintptr, nsends, nrecvs int, blo
 
 	// lock all the channels involved in the select
 	sellock(scases, lockorder)
+	// Deletion may have raced the unlocked filtering above. Start over
+	// before enqueuing so selparkcommit sees exactly the locked channels.
+	for _, i := range lockorder {
+		if scases[i].c.deleted != 0 {
+			selunlock(scases, lockorder)
+			goto retry
+		}
+	}
 
 	var (
 		sg     *sudog
