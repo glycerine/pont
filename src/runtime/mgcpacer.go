@@ -419,7 +419,7 @@ func (c *gcControllerState) startCycle(markStartTime int64, procs int, trigger g
 	}
 
 	// In STW mode, we just want dedicated workers.
-	if debug.gcstoptheworld > 0 {
+	if debug.gcstoptheworld > 0 || (c == &gcController && work.mode != gcBackgroundMode) {
 		dedicatedMarkWorkersNeeded = int64(procs)
 		c.fractionalUtilizationGoal = 0
 	}
@@ -1187,8 +1187,14 @@ const (
 // the heap goal may change.
 func (c *gcControllerState) trigger() (uint64, uint64) {
 	goal, minTrigger := c.heapGoalInternal()
+	if goexperiment.Onethread && simulationMode && c == &gcController {
+		// No mutator allocation overlaps marking, so no runway is
+		// needed. Ignore timing estimates from before ResetDsimSeed.
+		// The goal still accounts for GOGC and the memory limit.
+		return goal, goal
+	}
 
-	// Invariant: the trigger must always be less than the heap goal.
+	// Concurrent marking needs a trigger below the heap goal.
 	//
 	// Note that the memory limit sets a hard maximum on our heap goal,
 	// but the live heap may grow beyond it.

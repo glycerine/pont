@@ -4470,10 +4470,15 @@ func goschedImpl(gp *g, preempted bool) {
 		// so it can keep running immediately after the STW.
 		runqput(pp, gp, true)
 	} else if goexperiment.Onethread && simulationMode && !preempted {
-		// With one P, yield behind local work. A global yield can
-		// overtake that work depending on how many GC workers ran
-		// before the next periodic global queue check.
-		runqput(pp, gp, false)
+		if sched.disable.user && pp.runnext == 0 {
+			// gcStart yields to the dedicated mark worker with user
+			// scheduling disabled. Resume the allocator ahead of other
+			// user work, as if the collection were a synchronous call.
+			pp.runnext.set(gp)
+		} else {
+			// An explicit yield goes behind queued local work.
+			runqput(pp, gp, false)
+		}
 	} else {
 		lock(&sched.lock)
 		globrunqput(gp)

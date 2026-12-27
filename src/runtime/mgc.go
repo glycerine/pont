@@ -215,6 +215,14 @@ func gcenable() {
 	go bgscavenge(c)
 	<-c
 	<-c
+	if goexperiment.Onethread {
+		// The sole P will never change. Start its mark worker before
+		// user code so the first GC cannot yield for the startup
+		// handshake, even if ResetDsimSeed enables simulation later.
+		semacquire(&worldsema)
+		gcBgMarkStartWorkers()
+		semrelease(&worldsema)
+	}
 	memstats.enablegc = true // now that runtime is initialized, GC is okay
 }
 
@@ -724,9 +732,8 @@ func (t gcTrigger) test() bool {
 	return true
 }
 
-// gcStart starts the GC. It transitions from _GCoff to _GCmark (if
-// debug.gcstoptheworld == 0) or performs all of GC (if
-// debug.gcstoptheworld != 0).
+// gcStart starts concurrent marking or performs a synchronous collection
+// in single-thread simulation or gcstoptheworld debug mode.
 //
 // This may return without performing this transition in some cases,
 // such as when called on a system stack or with locks held.
@@ -776,12 +783,16 @@ func gcStart(trigger gcTrigger) {
 		return
 	}
 
-	// In gcstoptheworld debug mode, upgrade the mode accordingly.
+	// Choose how much of the collection to perform synchronously.
 	// We do this after re-checking the transition condition so
 	// that multiple goroutines that detect the heap trigger don't
 	// start multiple STW GCs.
 	mode := gcBackgroundMode
-	if debug.gcstoptheworld == 1 {
+	if goexperiment.Onethread && simulationMode {
+		// Finish both mark and sweep before the allocating G resumes.
+		// Fractional worker pacing and assists depend on host time.
+		mode = gcForceBlockMode
+	} else if debug.gcstoptheworld == 1 {
 		mode = gcForceMode
 	} else if debug.gcstoptheworld == 2 {
 		mode = gcForceBlockMode
