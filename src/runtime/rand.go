@@ -503,6 +503,7 @@ func legacy_fastrand64() uint64 {
 // variable GODEBUG=asyncpreemptoff=1
 func ResetDsimSeed(n uint64) {
 
+	enteringSimulation := goexperiment.Onethread && !simulationMode
 	stw := stopTheWorldGC(stwGOMAXPROCS) // A
 	allocmLock.lock()                    // B
 	acquirem()                           // C
@@ -558,4 +559,8 @@ func ResetDsimSeed(n uint64) {
 	releasem(getg().m)       // C
 	allocmLock.unlock()      // B
 	startTheWorldGC(stw)     // A
+	if enteringSimulation {
+		// Let the scavenger disarm any sleep timer from before the reset.
+		scavenger.wake()
+	}
 }
