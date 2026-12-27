@@ -291,3 +291,13 @@ func TestDsimMapSeed(t *testing.T) {
 		t.Error("GC shifted map seed stream")
 	}
 }
+
+func TestDsimDefaultProcs(t *testing.T) {
+	if !dsimChild(t, "42") {
+		return
+	}
+	runtime.SetDefaultGOMAXPROCS()
+	if n := runtime.GOMAXPROCS(0); n != 1 {
+		t.Fatalf("SetDefaultGOMAXPROCS changed -onethread to %d Ps", n)
+	}
+}

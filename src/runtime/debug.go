@@ -116,6 +116,12 @@ func GOMAXPROCS(n int) int {
 // update if the caller is aware of a change to the total logical CPU count, CPU
 // affinity mask or cgroup quota.
 func SetDefaultGOMAXPROCS() {
+	// The single-thread scheduler has exactly one P, independent of
+	// CPU affinity and cgroup limits. Match the clamp in GOMAXPROCS.
+	if goexperiment.Onethread {
+		return
+	}
+
 	// SetDefaultGOMAXPROCS conceptually means "[re]do what the runtime
 	// would do at startup if the GOMAXPROCS environment variable were
 	// unset." It still respects GODEBUG.
