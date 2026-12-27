@@ -514,6 +514,9 @@ func ResetDsimSeed(n uint64) {
 	seedSimulationChoices(n)
 	simulationMode = true
 	maps.SetSimulationMode()
+	if enteringSimulation {
+		maps.EnableLateSimulation()
+	}
 	if goexperiment.Onethread {
 		// findRunnable checks the global queue every tenth tick. Don't
 		// let scheduling before the reset determine the next check.

@@ -764,6 +764,9 @@ func (it *Iter) Init(typ *abi.MapType, m *Map) {
 	it.globalDepth = m.globalDepth
 	it.dirIdx = dirIdx
 	it.group = groupSmall
+	if goexperiment.Onethread && lateSimulation && m.used > 1 {
+		it.snapshotKeys()
+	}
 	it.clearSeq = m.clearSeq
 }
 
@@ -888,6 +891,10 @@ func (it *Iter) Next() {
 		return
 	}
 
+	if goexperiment.Onethread && it.dirIdx == snapshotDir {
+		it.nextSnapshot()
+		return
+	}
 	if it.dirIdx < 0 {
 		// Map was small at Init.
 		for ; it.entryIdx < abi.MapGroupSlots; it.entryIdx++ {

@@ -6,7 +6,7 @@ Go version and compatibility defaults.
 ```sh
 tmp=$(mktemp -d)
 (cd src && taskset -c 0-7 ../bin/go test -onethread -c -o "$tmp/runtime.test" runtime)
-taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCResume|GCResumeAfterReset|Scavenger)$'
+taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(LateMap.*|MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCResume|GCResumeAfterReset|Scavenger)$'
 taskset -c 0-7 python3 misc/dsim/replay.py "$tmp/runtime.test"
 taskset -c 0-7 lean misc/dsim/SimulationQueue.lean
 ```
@@ -22,6 +22,25 @@ simulated deadlines, selects between ready cases, traverses integer
 map keys and cancels 300 callbacks. Events record a job number,
 bubble-local goroutine ID, virtual elapsed time and a payload.
 No network or storage is involved in the simulated node traffic.
+
+## Entering simulation after startup
+
+Prefer setting `GO_DSIM_SEED` before launch. If a process instead enters
+simulation through `runtime.ResetDsimSeed`, its original map hash state
+varies between processes. Replacing that state would break existing maps.
+
+In this late-entry mode with `-onethread`, range snapshots and sorts integer
+and string keys, including named types. It reads values from the live map
+so updates and deletions still take effect. Reflection uses the same path.
+Empty-interface maps and `sync.Map.Range` support a single dynamic integer
+or string type per traversal. Other key sets retain native traversal order
+and can still vary across processes. Signed integers use unsigned bit order.
+
+The snapshot costs O(n) extra space and O(n log n) time even when the
+loop exits early. Startup-seeded simulation keeps native traversal.
+These two modes can produce different orders for the same seed.
+`TestDsimLateMapReplay` compares independent processes and
+`TestDsimLateMapMutation` exercises growth, deletion, GC and callbacks.
 
 ## GC replay
 
