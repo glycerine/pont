@@ -7727,6 +7727,12 @@ retry:
 		atomic.StoreRel(&pp.runqtail, t+1) // store-release, makes the item available for consumption
 		return
 	}
+	if goexperiment.Onethread && simulationMode {
+		// Spilling half the ring to the global queue lets GC scheduling
+		// change which user G runs next. Keep the FIFO suffix local.
+		pp.simOverflow.pushBack(gp)
+		return
+	}
 	if runqputslow(pp, gp, h, t) {
 		return
 	}
@@ -7791,7 +7797,10 @@ func runqputbatch(pp *p, q *gQueue) {
 		n++
 	}
 
-	if randomizeScheduler {
+	if goexperiment.Onethread && simulationMode {
+		pp.simOverflow.pushBackAll(*q)
+		*q = gQueue{}
+	} else if randomizeScheduler {
 		off := func(o uint32) uint32 {
 			return (pp.runqtail + o) % uint32(len(pp.runq))
 		}
@@ -7837,6 +7846,14 @@ func runqget(pp *p) (gp *g, inheritTime bool) {
 		}
 		gp := pp.runq[h%uint32(len(pp.runq))].ptr()
 		if atomic.CasRel(&pp.runqhead, h, h+1) { // cas-release, commits consume
+			if goexperiment.Onethread && simulationMode {
+				// Refill immediately, so runqempty and new arrivals
+				// always see a full ring while overflow is pending.
+				if next := pp.simOverflow.pop(); next != nil {
+					pp.runq[t%uint32(len(pp.runq))].set(next)
+					atomic.StoreRel(&pp.runqtail, t+1)
+				}
+			}
 			return gp, false
 		}
 	}
@@ -7875,6 +7892,10 @@ retry:
 	for i := uint32(0); i < qn; i++ {
 		gp := pp.runq[(h+i)%uint32(len(pp.runq))].ptr()
 		drainQ.pushBack(gp)
+	}
+	if goexperiment.Onethread && simulationMode {
+		drainQ.pushBackAll(pp.simOverflow)
+		pp.simOverflow = gQueue{}
 	}
 	return
 }

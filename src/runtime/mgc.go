@@ -1876,7 +1876,9 @@ func gcBgMarkWorker(ready chan struct{}) {
 				throw("gcBgMarkWorker: unexpected gcMarkWorkerMode")
 			case gcMarkWorkerDedicatedMode:
 				gcDrainMarkWorkerDedicated(&pp.gcw, true)
-				if gp.preempt {
+				// In single-thread simulation there is no other P to
+				// take this work. Moving it would change FIFO order.
+				if gp.preempt && !(goexperiment.Onethread && simulationMode) {
 					// We were preempted. This is
 					// a useful signal to kick
 					// everything out of the run

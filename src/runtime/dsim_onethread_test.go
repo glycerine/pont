@@ -216,3 +216,37 @@ func TestDsimMathRand(t *testing.T) {
 		t.Errorf("partial word survived reset: %x vs %x", a, b)
 	}
 }
+
+func TestDsimQueueOverflow(t *testing.T) {
+	if !dsimChild(t, "42") {
+		return
+	}
+	replay := func(collect bool) (order [600]int) {
+		runtime.ResetDsimSeed(42)
+		if collect {
+			runtime.GC()
+		}
+		results := make(chan int, len(order))
+		for i := range order {
+			go func() { results <- i }()
+		}
+		for i := range order {
+			order[i] = <-results
+		}
+		return
+	}
+	want := replay(false)
+	for i, id := range want {
+		if id != i {
+			t.Fatalf("FIFO dispatch %d ran goroutine %d", i, id)
+		}
+	}
+	for i := range 4 {
+		got := replay(i%2 == 0)
+		for j := range want {
+			if got[j] != want[j] {
+				t.Fatalf("dispatch %d: got %d want %d", j, got[j], want[j])
+			}
+		}
+	}
+}

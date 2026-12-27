@@ -811,6 +811,9 @@ type p struct {
 	runqhead uint32
 	runqtail uint32
 	runq     [256]guintptr
+	// FIFO suffix for the sole P in -onethread simulation. Nonempty
+	// only while the ring is full. No other P can steal from it.
+	simOverflow gQueue
 	// runnext, if non-nil, is a runnable G that was ready'd by
 	// the current G and should be run next instead of what's in
 	// runq if there's time remaining in the running G's time
