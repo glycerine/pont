@@ -432,11 +432,11 @@ func init() {
 type cancelCtx struct {
 	Context
 
-	mu       sync.Mutex            // protects following fields
-	done     atomic.Value          // of chan struct{}, created lazily, closed by first cancel call
-	children map[canceler]struct{} // set to nil by the first cancel call
-	err      atomic.Value          // set to non-nil by the first cancel call
-	cause    error                 // set to non-nil by the first cancel call
+	mu       sync.Mutex              // protects following fields
+	done     atomic.Value            // of chan struct{}, created lazily, closed by first cancel call
+	children map[canceler]childOrder // set to nil by the first cancel call
+	err      atomic.Value            // set to non-nil by the first cancel call
+	cause    error                   // set to non-nil by the first cancel call
 }
 
 func (c *cancelCtx) Value(key any) any {
@@ -497,9 +497,9 @@ func (c *cancelCtx) propagateCancel(parent Context, child canceler) {
 			child.cancel(false, err.(error), p.cause)
 		} else {
 			if p.children == nil {
-				p.children = make(map[canceler]struct{})
+				p.children = make(map[canceler]childOrder)
 			}
-			p.children[child] = struct{}{}
+			p.children[child] = nextChildOrder()
 		}
 		p.mu.Unlock()
 		return
@@ -567,9 +567,15 @@ func (c *cancelCtx) cancel(removeFromParent bool, err, cause error) {
 	} else {
 		close(d)
 	}
-	for child := range c.children {
-		// NOTE: acquiring the child's lock while holding parent's lock.
-		child.cancel(false, err, cause)
+	// NOTE: acquiring the child's lock while holding parent's lock.
+	if ordered := orderedChildren(c.children); ordered != nil {
+		for _, child := range ordered {
+			child.cancel(false, err, cause)
+		}
+	} else {
+		for child := range c.children {
+			child.cancel(false, err, cause)
+		}
 	}
 	c.children = nil
 	c.mu.Unlock()

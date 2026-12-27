@@ -7,6 +7,7 @@
 package runtime_test
 
 import (
+	"context"
 	"hash/maphash"
 	"internal/testenv"
 	"math/rand"
@@ -299,5 +300,42 @@ func TestDsimDefaultProcs(t *testing.T) {
 	runtime.SetDefaultGOMAXPROCS()
 	if n := runtime.GOMAXPROCS(0); n != 1 {
 		t.Fatalf("SetDefaultGOMAXPROCS changed -onethread to %d Ps", n)
+	}
+}
+
+func TestDsimCancelOrder(t *testing.T) {
+	if !dsimChild(t, "42") {
+		return
+	}
+	replay := func() (order [48]int) {
+		runtime.ResetDsimSeed(42)
+		synctest.Test(t, func(t *testing.T) {
+			parent, cancel := context.WithCancel(context.Background())
+			seen := make(chan int, len(order))
+			for i := range order {
+				if i%4 == 0 {
+					stop := context.AfterFunc(parent, func() { t.Error("stopped callback ran") })
+					if !stop() {
+						t.Fatal("callback already started")
+					}
+				}
+				context.AfterFunc(parent, func() { seen <- i })
+			}
+			cancel()
+			for i := range order {
+				order[i] = <-seen
+			}
+		})
+		return
+	}
+	first := replay()
+	for i, id := range first {
+		if id != i {
+			t.Fatalf("callback %d ran at position %d", id, i)
+		}
+	}
+	runtime.GC()
+	if other := replay(); first != other {
+		t.Fatalf("callback order changed: %v vs %v", first[:8], other[:8])
 	}
 }
