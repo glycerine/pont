@@ -107,7 +107,7 @@ func randinit() {
 	if simseed != "" {
 		simulationMode = true
 		maps.SetSimulationMode()
-		var n, n2 uint64
+		var n uint64
 	parseSeed:
 		for i := 0; i < len(simseed); i++ {
 			ch := simseed[i]
@@ -118,12 +118,12 @@ func randinit() {
 				continue
 			}
 			ch -= '0'
-			n2 = n*10 + uint64(ch)
-			if n2 > n {
-				n = n2
-			} else {
-				break parseSeed // no overflow
+			// Check before multiplying. Leading zeros are valid and
+			// a wrapped result can still be greater than n.
+			if n > (^uint64(0)-uint64(ch))/10 {
+				break parseSeed
 			}
+			n = n*10 + uint64(ch)
 		}
 		simulationModeSeed = n
 		seedSimulationChoices(n)

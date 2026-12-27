@@ -7,7 +7,9 @@
 package runtime_test
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"hash/maphash"
 	"internal/testenv"
 	"math/rand"
@@ -337,5 +339,97 @@ func TestDsimCancelOrder(t *testing.T) {
 	runtime.GC()
 	if other := replay(); first != other {
 		t.Fatalf("callback order changed: %v vs %v", first[:8], other[:8])
+	}
+}
+
+// Compare every event, not just the final state. No ResetDsimSeed here:
+// startup and the first use of each random stream are part of replay.
+func TestDsimProcessReplay(t *testing.T) {
+	if os.Getenv("GO_DSIM_TEST_CHILD") == t.Name() {
+		synctest.Test(t, func(t *testing.T) {
+			if !runtime.InSimulationMode() {
+				t.Fatal("missing simulation seed")
+			}
+			var trace bytes.Buffer
+			var traceMu sync.Mutex
+			start := time.Now()
+			record := func(kind string, id int, value uint64) {
+				traceMu.Lock()
+				defer traceMu.Unlock()
+				fmt.Fprintln(&trace, kind, id, synctest.Bgid(), time.Since(start).Nanoseconds(), value)
+			}
+			const n = 300
+			done := make(chan int, n)
+			ctx, cancel := context.WithCancel(context.Background())
+			for id := range n {
+				go func() {
+					record("start", id, randv2.Uint64())
+					runtime.Gosched()
+					time.Sleep(time.Duration(1+id%3) * time.Millisecond)
+					record("timer", id, rand.Uint64())
+					context.AfterFunc(ctx, func() { record("cancel", id, 0); done <- id })
+					done <- id
+				}()
+			}
+			votes := make(map[int]int)
+			for i := range n {
+				select {
+				case id := <-done:
+					votes[id] = i
+					record("a", id, 0)
+				case id := <-done:
+					votes[id] = i
+					record("b", id, 0)
+				}
+			}
+			if len(votes) != n {
+				t.Fatal("missing votes")
+			}
+			for id, v := range votes {
+				record("vote", id, uint64(v))
+			}
+			cancel()
+			for range n {
+				delete(votes, <-done)
+			}
+			if len(votes) != 0 {
+				t.Fatal("missing cancellations")
+			}
+			fmt.Print(trace.String())
+		})
+		return
+	}
+	testenv.MustHaveExec(t)
+	run := func(seed, gc string) []byte {
+		cmd := testenv.Command(t, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=5s")
+		testenv.CleanCmdEnv(cmd)
+		cmd.Env = append(cmd.Env, "GO_DSIM_TEST_CHILD="+t.Name(), "GO_DSIM_SEED="+seed, "GOGC="+gc)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("seed %s GC %s: %v\n%s", seed, gc, err, out)
+		}
+		return out
+	}
+	want := run("42", "100")
+	if !bytes.Equal(want, run("00_42#test", "100")) {
+		t.Error("padded decimal seed failed to replay")
+	}
+	if !bytes.Equal(run("3000000000000000000", "100"), run("30000000000000000000", "100")) {
+		t.Error("overflowing decimal seed wrapped")
+	}
+	for _, gc := range []string{"100", "10", "off"} {
+		got := run("42", gc)
+		if !bytes.Equal(want, got) {
+			a, b := bytes.Split(want, []byte("\n")), bytes.Split(got, []byte("\n"))
+			for i := range min(len(a), len(b)) {
+				if !bytes.Equal(a[i], b[i]) {
+					t.Fatalf("GOGC=%s event %d: %q vs %q", gc, i, a[i], b[i])
+				}
+			}
+			t.Fatalf("GOGC=%s trace lengths %d vs %d", gc, len(a), len(b))
+		}
+	}
+	if bytes.Equal(want, run("43", "100")) {
+		t.Fatal("different startup seed replayed same trace")
 	}
 }
