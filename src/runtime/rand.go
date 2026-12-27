@@ -38,10 +38,14 @@ var readRandomFailed bool
 // Under -onethread only the initial M runs Go code. Keep select permutations
 // and fake timer tie breaks independent of GC and profiling draws on that M.
 var simulationChoices chacha8rand.State
+var simulationMath chacha8rand.State
+var simulationEpoch uint64
 
 func seedSimulationChoices(n uint64) {
 	if goexperiment.Onethread {
 		simulationChoices.Init64([4]uint64{n, 1})
+		simulationMath.Init64([4]uint64{n, 2})
+		simulationEpoch++
 	}
 }
 
@@ -49,12 +53,31 @@ func choiceRand() uint32 {
 	if !goexperiment.Onethread || !simulationMode {
 		return cheaprand()
 	}
+	return uint32(simulationNext(&simulationChoices))
+}
+
+// mathrand isolates both math/rand packages from maps, profiling and GC.
+//
+//go:linkname mathrand
+func mathrand() uint64 {
+	if !goexperiment.Onethread || !simulationMode {
+		return rand()
+	}
+	return simulationNext(&simulationMath)
+}
+
+//go:linkname mathrandEpoch math/rand.runtime_randEpoch
+func mathrandEpoch() uint64 {
+	return simulationEpoch
+}
+
+func simulationNext(state *chacha8rand.State) uint64 {
 	for {
-		if x, ok := simulationChoices.Next(); ok {
-			return uint32(x)
+		if x, ok := state.Next(); ok {
+			return x
 		}
 		mp := acquirem()
-		simulationChoices.Refill()
+		state.Refill()
 		releasem(mp)
 	}
 }

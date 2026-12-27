@@ -8,6 +8,8 @@ package runtime_test
 
 import (
 	"internal/testenv"
+	"math/rand"
+	randv2 "math/rand/v2"
 	"os"
 	"runtime"
 	"sync"
@@ -182,5 +184,35 @@ func TestDsimChoiceReplay(t *testing.T) {
 	other, otherOrder := replay(43, false)
 	if choices == other || timers == otherOrder {
 		t.Error("different seeds should explore different choices")
+	}
+}
+
+func TestDsimMathRand(t *testing.T) {
+	if !dsimChild(t, "42") {
+		return
+	}
+	replay := func(collect bool) (out [32]uint64) {
+		runtime.ResetDsimSeed(42)
+		if collect {
+			runtime.GC()
+		}
+		for i := 0; i < len(out); i += 2 {
+			out[i] = rand.Uint64()
+			out[i+1] = randv2.Uint64()
+		}
+		return
+	}
+	if a, b := replay(false), replay(true); a != b {
+		t.Errorf("GC shifted math/rand: %x vs %x", a[:2], b[:2])
+	}
+	read := func() (out [9]byte) {
+		runtime.ResetDsimSeed(42)
+		if _, err := rand.Read(out[:]); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if a, b := read(), read(); a != b {
+		t.Errorf("partial word survived reset: %x vs %x", a, b)
 	}
 }
