@@ -188,7 +188,7 @@ func selectgo(cas0 *scase, order0 *uint16, pc0 *uintptr, nsends, nrecvs int, blo
 			cas.c.timer.maybeRunChan(cas.c)
 		}
 
-		j := cheaprandn(uint32(norder + 1))
+		j := uint32(uint64(choiceRand()) * uint64(norder+1) >> 32)
 		pollorder[norder] = pollorder[j]
 		pollorder[j] = uint16(i)
 		norder++

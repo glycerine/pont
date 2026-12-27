@@ -10,6 +10,7 @@ import (
 	"internal/byteorder"
 	"internal/chacha8rand"
 	"internal/goarch"
+	"internal/goexperiment"
 	"internal/runtime/maps"
 	"math/bits"
 	"unsafe"
@@ -33,6 +34,30 @@ var globalRand struct {
 }
 
 var readRandomFailed bool
+
+// Under -onethread only the initial M runs Go code. Keep select permutations
+// and fake timer tie breaks independent of GC and profiling draws on that M.
+var simulationChoices chacha8rand.State
+
+func seedSimulationChoices(n uint64) {
+	if goexperiment.Onethread {
+		simulationChoices.Init64([4]uint64{n, 1})
+	}
+}
+
+func choiceRand() uint32 {
+	if !goexperiment.Onethread || !simulationMode {
+		return cheaprand()
+	}
+	for {
+		if x, ok := simulationChoices.Next(); ok {
+			return uint32(x)
+		}
+		mp := acquirem()
+		simulationChoices.Refill()
+		releasem(mp)
+	}
+}
 
 var jeaRandCallGlobalCounter struct {
 	lock mutex
@@ -78,6 +103,7 @@ func randinit() {
 			}
 		}
 		simulationModeSeed = n
+		seedSimulationChoices(n)
 		for i := range 8 {
 			// little endian fill
 			seed[i] = byte(n >> (i * 8))
@@ -436,7 +462,8 @@ func legacy_fastrand64() uint64 {
 }
 
 // ResetDsimSeed prepares to start a new
-// deterministic simulation. It takes three actions:
+// deterministic simulation. It enables simulation map iteration and,
+// under -onethread, restarts the scheduler fairness interval. It also:
 //
 // a) it re-seeds the pseudo random number
 // generators on all M (threads) and globalRand
@@ -458,7 +485,15 @@ func ResetDsimSeed(n uint64) {
 	lock(&globalRand.lock)               // E
 
 	simulationModeSeed = n
+	seedSimulationChoices(n)
 	simulationMode = true
+	maps.SetSimulationMode()
+	if goexperiment.Onethread {
+		// findRunnable checks the global queue every tenth tick. Don't
+		// let scheduling before the reset determine the next check.
+		// The sole P has no sysmon tracking its tick in this mode.
+		getg().m.p.ptr().schedtick = 0
+	}
 
 	var seed [32]byte
 	for i := range 8 {

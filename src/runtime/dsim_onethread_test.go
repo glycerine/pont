@@ -1,0 +1,186 @@
+// Copyright 2026 The Pont Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build goexperiment.onethread
+
+package runtime_test
+
+import (
+	"internal/testenv"
+	"os"
+	"runtime"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// Run each scenario in a fresh process so ResetDsimSeed cannot affect
+// other tests. An empty seed exercises entry from normal execution.
+func dsimChild(t *testing.T, seed string) bool {
+	t.Helper()
+	if os.Getenv("GO_DSIM_TEST_CHILD") == t.Name() {
+		if runtime.InSimulationMode() != (seed != "") {
+			t.Fatalf("unexpected simulation mode for startup seed %q", seed)
+		}
+		return true
+	}
+	testenv.MustHaveExec(t)
+	cmd := testenv.Command(t, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=5s")
+	cmd.Env = append(os.Environ(), "GO_DSIM_SEED="+seed, "GO_DSIM_TEST_CHILD="+t.Name())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	return false
+}
+
+func TestDsimMutexClock(t *testing.T) {
+	if !dsimChild(t, "42") {
+		return
+	}
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		mu.Lock()
+		started, done := make(chan struct{}), make(chan struct{})
+		release := make(chan struct{})
+		go func() {
+			close(started)
+			mu.Lock()
+			<-release
+			mu.Unlock()
+			close(done)
+		}()
+		<-started
+		// Hold the lock past the starvation threshold in host time only.
+		now := time.Now()
+		for start := runtime.Nanotime(); runtime.Nanotime()-start < int64(2*time.Millisecond); {
+		}
+		mu.Unlock()
+		mu.Lock()
+		// FIFO local scheduling runs the woken waiter before each marker.
+		waitForRequeue := func() {
+			marker := make(chan struct{})
+			go func() { close(marker) }()
+			<-marker
+		}
+		waitForRequeue()
+		if !time.Now().Equal(now) {
+			t.Fatal("bubble time advanced")
+		}
+		mu.Unlock()
+		if mu.TryLock() {
+			waitForRequeue()
+			mu.Unlock()
+			if mu.TryLock() {
+				mu.Unlock()
+				t.Error("second loss did not cause a handoff")
+			}
+		} else {
+			t.Error("host time forced a starvation handoff at zero virtual elapsed time")
+		}
+		close(release)
+		<-done
+	})
+}
+
+func TestDsimResetScheduling(t *testing.T) {
+	if !dsimChild(t, "42") {
+		return
+	}
+	replay := func() (trace uint16) {
+		runtime.ResetDsimSeed(42)
+		for i := range 12 {
+			if i == 4 {
+				runtime.GC()
+			}
+			done := make(chan struct{})
+			go func() { close(done) }()
+			// A yield should let the queued goroutine run first.
+			runtime.Gosched()
+			select {
+			case <-done:
+				trace |= 1 << i
+			default:
+				<-done
+			}
+		}
+		return
+	}
+	const want = 1<<12 - 1
+	for range 12 {
+		runtime.Gosched()
+		if got := replay(); got != want {
+			t.Fatalf("unexpected yield order (want vs got): %012b vs %012b", want, got)
+		}
+	}
+}
+
+func TestDsimResetMapIteration(t *testing.T) {
+	if !dsimChild(t, "") {
+		return
+	}
+	runtime.ResetDsimSeed(42)
+	m := make(map[int]bool, 64)
+	for i := range 64 {
+		m[i] = true
+	}
+	order := func() (keys [64]int) {
+		i := 0
+		for k := range m {
+			keys[i] = k
+			i++
+		}
+		return
+	}
+	want := order()
+	for range 8 {
+		if order() != want {
+			t.Fatal("reset left randomized map iteration enabled")
+		}
+	}
+}
+
+// Collector and profiler draws must not change simulated choices.
+func TestDsimChoiceReplay(t *testing.T) {
+	if !dsimChild(t, "42") {
+		return
+	}
+	ready := make(chan struct{})
+	close(ready)
+	replay := func(seed uint64, collect bool) (choices uint64, timers [12]int) {
+		runtime.ResetDsimSeed(seed)
+		if collect {
+			runtime.GC()
+		}
+		for i := range 64 {
+			select {
+			case <-ready:
+				choices |= 1 << i
+			case <-ready:
+			}
+		}
+		synctest.Test(t, func(t *testing.T) {
+			order := make(chan int, len(timers))
+			for i := range timers {
+				go func() { time.Sleep(time.Second); order <- i }()
+			}
+			for i := range timers {
+				timers[i] = <-order
+			}
+		})
+		return
+	}
+	choices, timers := replay(42, false)
+	got, order := replay(42, true)
+	if got != choices {
+		t.Errorf("GC changed select choices: %x vs %x", choices, got)
+	}
+	if order != timers {
+		t.Errorf("GC changed equal-deadline order: %v vs %v", timers, order)
+	}
+	other, otherOrder := replay(43, false)
+	if choices == other || timers == otherOrder {
+		t.Error("different seeds should explore different choices")
+	}
+}

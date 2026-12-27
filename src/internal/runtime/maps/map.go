@@ -17,7 +17,7 @@ var simulationMode bool
 
 // SetSimulationMode (jea added) caches runtime.simulationMode.
 // Users should not call it. It is only public so that
-// the runtime/rand.go code can set it once at startup.
+// the runtime/rand.go code can set it at startup or with the world stopped.
 func SetSimulationMode() {
 	simulationMode = true
 }

@@ -713,7 +713,7 @@ func (t *timer) maybeAdd() {
 			// Re-randomize timer order.
 			// We could do this for all timers, but unbubbled timers are highly
 			// unlikely to have the same when.
-			t.rand = cheaprand()
+			t.rand = choiceRand()
 		}
 		t.state |= timerHeaped
 		when = t.when

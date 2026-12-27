@@ -42,6 +42,9 @@ func runtime_canSpin(i int) bool
 //go:linkname runtime_doSpin
 func runtime_doSpin()
 
+//go:linkname runtime_inSimulationMode
+func runtime_inSimulationMode() bool
+
 //go:linkname runtime_nanotime
 func runtime_nanotime() int64
 

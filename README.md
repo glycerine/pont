@@ -254,9 +254,21 @@ new API,
 runtime.ResetDsimSeed(seed)
 ~~~
 
-does the same thing. It reseeds the pseudo
-random number generators, sets GOMAXPROCS=1,
-and sets the internal GODEBUG=asyncpreemptoff=1.
+enables simulation map iteration, reseeds the pseudo-random generators,
+sets `GOMAXPROCS=1`, and sets the internal `GODEBUG=asyncpreemptoff=1`.
+Resetting cannot rebuild existing maps or rewind running goroutines.
+Use a startup seed when initialization order matters.
+
+With `-onethread` in simulation mode, `select` and equal-deadline
+synctest timers share a seeded stream separate from GC and profiling.
+An explicit `runtime.Gosched()` yields to queued local work. Resetting
+the seed restarts the interval for checking the global queue.
+Contended mutexes request direct handoff after a waiter loses twice,
+so host delays cannot trigger a handoff. These changes can alter traces
+recorded with older builds. Use the same build and seed for replay.
+
+Run the focused regressions from the repository root with
+`bin/go test -onethread runtime -run '^TestDsim(MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay)$'`.
 
 The Go src/runtime/rand.go functions
 like randinit(), rand(), rand32(), randn(), and

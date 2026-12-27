@@ -4469,6 +4469,11 @@ func goschedImpl(gp *g, preempted bool) {
 		// If preempted for STW, keep the G on the local P in runnext
 		// so it can keep running immediately after the STW.
 		runqput(pp, gp, true)
+	} else if goexperiment.Onethread && simulationMode && !preempted {
+		// With one P, yield behind local work. A global yield can
+		// overtake that work depending on how many GC workers ran
+		// before the next periodic global queue check.
+		runqput(pp, gp, false)
 	} else {
 		lock(&sched.lock)
 		globrunqput(gp)
