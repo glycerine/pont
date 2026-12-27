@@ -7,6 +7,7 @@
 package runtime_test
 
 import (
+	"hash/maphash"
 	"internal/testenv"
 	"math/rand"
 	randv2 "math/rand/v2"
@@ -248,5 +249,45 @@ func TestDsimQueueOverflow(t *testing.T) {
 				t.Fatalf("dispatch %d: got %d want %d", j, got[j], want[j])
 			}
 		}
+	}
+}
+
+// Start small to exercise the compiler's stack-allocated map fast path,
+// then grow past one group so the hash seed affects traversal.
+func TestDsimMapGrowth(t *testing.T) {
+	if !dsimChild(t, "42") {
+		return
+	}
+	replay := func(collect bool) (out [128]int) {
+		runtime.ResetDsimSeed(42)
+		if collect {
+			runtime.GC()
+		}
+		m := make(map[int]int)
+		for i := range out {
+			m[i] = i
+		}
+		i := 0
+		for k := range m {
+			out[i] = k
+			i++
+		}
+		return
+	}
+	if a, b := replay(false), replay(true); a != b {
+		t.Errorf("GC changed stack map order: %v vs %v", a[:4], b[:4])
+	}
+}
+
+func TestDsimMapSeed(t *testing.T) {
+	if !dsimChild(t, "42") {
+		return
+	}
+	runtime.ResetDsimSeed(42)
+	first := maphash.MakeSeed()
+	runtime.ResetDsimSeed(42)
+	runtime.GC()
+	if first != maphash.MakeSeed() {
+		t.Error("GC shifted map seed stream")
 	}
 }

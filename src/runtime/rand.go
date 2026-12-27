@@ -368,7 +368,9 @@ func randn(n uint32) uint32 {
 //
 //go:linkname cheaprand
 func cheaprand() uint32 {
-	if simulationMode {
+	// On one thread the per-M sampling state is already seeded. GC and
+	// profiler draws must not advance rand(), used by compiler map seeds.
+	if simulationMode && !goexperiment.Onethread {
 		return uint32(rand())
 	}
 	mp := getg().m
@@ -423,7 +425,7 @@ func cheaprand64() int64 {
 // the rule is that other packages using runtime-provided
 // randomness must always use rand.
 func cheaprandu64() uint64 {
-	if simulationMode {
+	if simulationMode && !goexperiment.Onethread {
 		return rand()
 	}
 	// Implement wyrand: https://github.com/wangyi-fudan/wyhash
