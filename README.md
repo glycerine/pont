@@ -259,6 +259,13 @@ siblings in registration order. Select and simulated timer choices share
 one seeded stream, and the default runtime sources in `math/rand` and
 `math/rand/v2` share another. GC and profiling use separate sampling state.
 
+Single-thread simulation starts automatic collection at the heap goal
+and completes marking and sweeping before returning to user work.
+The background scavenger yields after a byte budget. This makes GC
+pauses more visible and can reduce throughput. Every `-onethread` build
+starts its one mark worker before user code so that enabling simulation
+later does not introduce a first-collection scheduling change.
+
 For reproducible simulation, use `testing/synctest` for time, in-memory
 transports and stable value-based identifiers. Use `synctest.Bgid()` for
 goroutine IDs within a bubble. Process-wide goroutine numbers, addresses,

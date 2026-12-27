@@ -6,7 +6,7 @@ Go version and compatibility defaults.
 ```sh
 tmp=$(mktemp -d)
 (cd src && taskset -c 0-7 ../bin/go test -onethread -c -o "$tmp/runtime.test" runtime)
-taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay)$'
+taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCResume|GCResumeAfterReset|Scavenger)$'
 taskset -c 0-7 python3 misc/dsim/replay.py "$tmp/runtime.test"
 taskset -c 0-7 lean misc/dsim/SimulationQueue.lean
 ```
@@ -23,12 +23,46 @@ map keys and cancels 300 callbacks. Events record a job number,
 bubble-local goroutine ID, virtual elapsed time and a payload.
 No network or storage is involved in the simulated node traffic.
 
+## GC replay
+
+For `-onethread` simulation, the runtime uses the existing stop-the-world
+mark and sweep paths. The mark worker starts before user code. When GC
+temporarily disables user scheduling, the initiating goroutine uses the
+reserved next slot so the collector can return to it before queued users.
+Concurrent marking normally starts early using an estimate of allocation
+and mark rates. With synchronous collection the runtime can instead wait
+until the heap goal, which still accounts for GOGC and GOMEMLIMIT.
+The background scavenger checks the normal memory targets and yields
+after about 1 MiB of releases. Large pages can exceed that budget.
+
+`TestDsimGCPacing` compares automatic completion points and heap goals
+in two fresh processes with different host delays. `TestDsimGCResume`
+and `TestDsimGCResumeAfterReset` check scheduling across explicit and
+allocation-triggered GC. `TestDsimScavenger` varies the reported cost
+of releasing identical pages.
+
+For a separate throughput comparison, use the same probe source with
+each toolchain. Run from the fork root after creating `tmp` as above.
+
+```sh
+(cd src && taskset -c 0-7 ../bin/go build -onethread -o "$tmp/gcprobe" ../misc/dsim/gcprobe/main.go)
+GO_DSIM_SEED=42 taskset -c 0-7 "$tmp/gcprobe"
+```
+
+The probe replaces 65,536 blocks in an 8,192-block live set with
+`GOGC` set to 25. Compare cycle counts, next heap goals and allocated
+bytes across runs of the same binary and environment. Elapsed time
+measures host cost and will vary. The runtime still reports real pause
+durations and CPU usage. Finalizer and cleanup callbacks remain
+asynchronous. Memory pressure, address-dependent input and external
+events can still affect results.
+
 ## Proof scope
 
 `SimulationQueue.lean` uses Lean 4.36.0 and the standard library.
 The local ring and overflow list model the single-owner paths in
 `src/runtime/proc.go`. The model assumes correct ring indexing, pointer
-updates and atomic queue operations. It excludes stealing and runnext.
+updates and atomic queue operations. It excludes stealing and runnext, including the GC return path.
 
 `put_spec` and `get_spec` prove FIFO behavior and preservation of the
 invariant that pending overflow implies a full ring. `dynamic_replay`
