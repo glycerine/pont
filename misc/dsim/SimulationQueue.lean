@@ -94,4 +94,59 @@ theorem replay (user : α → Bool) (a b : List α)
     · simp [contents, eq]
   simp [spec, same]
 
+-- Dynamic dispatch. None is an internal job. A user job may update
+-- arbitrary state (including virtual time and RNG state) and submit more
+-- jobs. The transition function is a hypothesis about the workload.
+variable {σ : Type}
+
+def visible (q : Queue (Option α)) := (contents q).filterMap id
+
+-- Reference scheduler with no housekeeping jobs or queue capacity bound.
+def reference (step : σ → α → σ × List α) : Nat → σ → List α → List α
+  | 0, _, _ => []
+  | _+1, _, [] => []
+  | n+1, s, x::xs =>
+    x :: reference step n (step s x).1 (xs ++ (step s x).2)
+
+-- A run may insert internal jobs at any point. The user batch may also
+-- contain arbitrarily interspersed internal jobs. Prefixes can end anywhere.
+inductive Run (step : σ → α → σ × List α) :
+    Queue (Option α) → σ → List α → Prop where
+  | stop (q s) : Run step q s []
+  | insert {q s trace} : Run step (put q none) s trace → Run step q s trace
+  | internal {q s trace} : (contents q).head? = some none →
+      Run step (get q).2 s trace → Run step q s trace
+  | user {q s trace x} (jobs : List (Option α)) :
+      (contents q).head? = some (some x) →
+      jobs.filterMap id = (step s x).2 →
+      Run step (jobs.foldl put (get q).2) (step s x).1 trace →
+      Run step q s (x :: trace)
+
+theorem refine {step : σ → α → σ × List α} {q s trace}
+    (r : Run step q s trace) (h : valid q) :
+    trace = reference step trace.length s (visible q) := by
+  induction r with
+  | stop => rfl
+  | insert _ ih =>
+    obtain ⟨ok, eq⟩ := put_spec _ none h
+    simpa [visible, eq] using ih ok
+  | internal head _ ih =>
+    obtain ⟨ok, _, tail⟩ := get_spec _ h
+    obtain ⟨xs, eq⟩ := List.head?_eq_some_iff.mp head
+    simpa [visible, tail, eq] using ih ok
+  | user jobs head emitted _ ih =>
+    obtain ⟨ok, _, tail⟩ := get_spec _ h
+    obtain ⟨ok', batch⟩ := batch_spec _ jobs ok
+    obtain ⟨xs, eq⟩ := List.head?_eq_some_iff.mp head
+    simp [visible, eq, reference]
+    simpa [visible, batch, tail, eq, emitted] using ih ok'
+
+-- Equal-length observable prefixes agree regardless of the number and
+-- scheduling of internal jobs. This is a safety result, not a liveness claim.
+theorem dynamic_replay {step : σ → α → σ × List α} {a b s u v}
+    (ha : valid a) (hb : valid b) (same : visible a = visible b)
+    (ra : Run step a s u) (rb : Run step b s v) (len : u.length = v.length) :
+    u = v := by
+  exact (refine ra ha).trans (by rw [len, same]; exact (refine rb hb).symm)
+
 end SimulationQueue

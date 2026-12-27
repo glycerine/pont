@@ -241,34 +241,29 @@ GOMAXPROCS=1
 GO_DSIM_SEED=1 
 ~~~
 
-where the last, `GO_DSIM_SEED`, is new. It sets the seed for the
-pseudo-random-number-generator used for all 
-randomness in the Pont (née Go) runtime. It can be
-varied to produce different goroutine select
-(and map) interleavings. 
+`GO_DSIM_SEED` initializes simulation randomness before package
+initialization. A different seed can change which ready select case
+wins and how equal-deadline simulated timers are ordered.
 
-Inside an already running test, a call to the
-new API,
+Within a process, `runtime.ResetDsimSeed(seed)` enables simulation map
+iteration, reseeds the runtime streams, requests one P and disables
+asynchronous preemption. It cannot rewind live goroutines, rebuild
+existing maps or change process-wide hash keys after startup. Use a fresh
+process with the same binary, startup seed and inputs for a full replay.
 
-~~~
-runtime.ResetDsimSeed(seed)
-~~~
+In single-thread simulation the runtime keeps local work in FIFO order
+even when more than 256 goroutines are ready. An explicit
+`runtime.Gosched()` yields to queued local work. Contended mutexes request
+direct handoff after a waiter loses twice. Context cancellation visits
+siblings in registration order. Select and simulated timer choices share
+one seeded stream, and the default runtime sources in `math/rand` and
+`math/rand/v2` share another. GC and profiling use separate sampling state.
 
-enables simulation map iteration, reseeds the pseudo-random generators,
-sets `GOMAXPROCS=1`, and sets the internal `GODEBUG=asyncpreemptoff=1`.
-Resetting cannot rebuild existing maps or rewind running goroutines.
-Use a startup seed when initialization order matters.
-
-With `-onethread` in simulation mode, `select` and equal-deadline
-synctest timers share a seeded stream separate from GC and profiling.
-An explicit `runtime.Gosched()` yields to queued local work. Resetting
-the seed restarts the interval for checking the global queue.
-Contended mutexes request direct handoff after a waiter loses twice,
-so host delays cannot trigger a handoff. These changes can alter traces
-recorded with older builds. Use the same build and seed for replay.
-
-Run the focused regressions from the repository root with
-`bin/go test -onethread runtime -run '^TestDsim(MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay)$'`.
+For reproducible simulation, use `testing/synctest` for time, in-memory
+transports and stable value-based identifiers. Use `synctest.Bgid()` for
+goroutine IDs within a bubble. Process-wide goroutine numbers, addresses,
+iteration of pointer-keyed maps, finalizer timing and external I/O can
+still vary. See [replay checks and proof scope](misc/dsim/README.md).
 
 The Go src/runtime/rand.go functions
 like randinit(), rand(), rand32(), randn(), and
