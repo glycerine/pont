@@ -353,12 +353,14 @@ func globalRand() *Rand {
 func runtime_rand() uint64
 
 //go:linkname runtime_randEpoch
-func runtime_randEpoch() uint64
+func runtime_randEpoch() (epoch uint64, callback bool)
 
 // runtimeSource is an implementation of Source64 that uses the runtime
 // fastrand functions.
 type runtimeSource struct {
-	epoch uint64
+	epoch       uint64
+	callbackVal int64
+	callbackPos int8
 	// The mutex is used to avoid race conditions in Read.
 	mu sync.Mutex
 }
@@ -379,9 +381,15 @@ func (fs *runtimeSource) read(p []byte, readVal *int64, readPos *int8) (n int, e
 	fs.mu.Lock()
 	// A reset invalidates the unused bytes from the preceding word,
 	// even if the same seed is reused.
-	if epoch := runtime_randEpoch(); fs.epoch != epoch {
+	epoch, callback := runtime_randEpoch()
+	if fs.epoch != epoch {
+		fs.callbackPos = 0
 		*readPos = 0
 		fs.epoch = epoch
+	}
+	// A callback must not consume leftover bytes from an application read.
+	if callback {
+		readVal, readPos = &fs.callbackVal, &fs.callbackPos
 	}
 	n, err = read(p, fs, readVal, readPos)
 	fs.mu.Unlock()

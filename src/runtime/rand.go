@@ -39,19 +39,36 @@ var readRandomFailed bool
 // and fake timer tie breaks independent of GC and profiling draws on that M.
 var simulationChoices chacha8rand.State
 var simulationMath chacha8rand.State
+
+// GC callbacks may run at different points in the same user trace. Their
+// draws must not advance either application stream.
+var callbackChoices chacha8rand.State
+var callbackMath chacha8rand.State
 var simulationEpoch uint64
 
 func seedSimulationChoices(n uint64) {
 	if goexperiment.Onethread {
 		simulationChoices.Init64([4]uint64{n, 1})
 		simulationMath.Init64([4]uint64{n, 2})
+		callbackChoices.Init64([4]uint64{n, 3})
+		callbackMath.Init64([4]uint64{n, 4})
 		simulationEpoch++
 	}
+}
+
+// Only called in single-thread simulation, where the finalizer goroutine
+// cannot be installed concurrently with this read.
+func inSimulationCallback() bool {
+	gp := getg()
+	return gp == fing || gp.runningCleanups.Load()
 }
 
 func choiceRand() uint32 {
 	if !goexperiment.Onethread || !simulationMode {
 		return cheaprand()
+	}
+	if inSimulationCallback() {
+		return uint32(simulationNext(&callbackChoices))
 	}
 	return uint32(simulationNext(&simulationChoices))
 }
@@ -63,12 +80,15 @@ func mathrand() uint64 {
 	if !goexperiment.Onethread || !simulationMode {
 		return rand()
 	}
+	if inSimulationCallback() {
+		return simulationNext(&callbackMath)
+	}
 	return simulationNext(&simulationMath)
 }
 
 //go:linkname mathrandEpoch math/rand.runtime_randEpoch
-func mathrandEpoch() uint64 {
-	return simulationEpoch
+func mathrandEpoch() (epoch uint64, callback bool) {
+	return simulationEpoch, goexperiment.Onethread && simulationMode && inSimulationCallback()
 }
 
 func simulationNext(state *chacha8rand.State) uint64 {

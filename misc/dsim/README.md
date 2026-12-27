@@ -6,7 +6,7 @@ Go version and compatibility defaults.
 ```sh
 tmp=$(mktemp -d)
 (cd src && taskset -c 0-7 ../bin/go test -onethread -c -o "$tmp/runtime.test" runtime)
-taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(LateMap.*|MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCResume|GCResumeAfterReset|Scavenger)$'
+taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(LateMap.*|MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCCallbackReplay|GCResume|GCResumeAfterReset|Scavenger)$'
 taskset -c 0-7 python3 misc/dsim/replay.py "$tmp/runtime.test"
 taskset -c 0-7 lean misc/dsim/SimulationQueue.lean
 ```
@@ -59,6 +59,13 @@ in two fresh processes with different host delays. `TestDsimGCResume`
 and `TestDsimGCResumeAfterReset` check scheduling across explicit and
 allocation-triggered GC. `TestDsimScavenger` varies the reported cost
 of releasing identical pages.
+
+Direct cleanup and finalizer calls use separate simulation streams for
+select permutations, fake timer ties and the default generators in both
+`math/rand` packages. The default `math/rand.Read` buffer also keeps separate
+leftover bytes. `TestDsimGCCallbackReplay` checks that callback draws reset
+and leave application draws unchanged. Callback timing, shared state
+mutations and work delegated to new goroutines remain observable.
 
 For a separate throughput comparison, use the same probe source with
 each toolchain. Run from the fork root after creating `tmp` as above.
