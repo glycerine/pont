@@ -830,7 +830,16 @@ func makeTestCOFFLongSection(longName string) []byte {
 	return buf
 }
 
+// These tests exercise the real LDFLAGS policy. Start from its defaults
+// even if the developer has configured exceptions for local cgo builds.
+func resetLinkerFlagEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("CGO_LDFLAGS_ALLOW", "")
+	t.Setenv("CGO_LDFLAGS_DISALLOW", "")
+}
+
 func TestCheckLinkerInputFiles(t *testing.T) {
+	resetLinkerFlagEnv(t)
 	dir := t.TempDir()
 
 	// 1. GNU ld implicit linker script disguised as a direct .so input (A-4),
@@ -977,6 +986,7 @@ func TestCheckLinkerInputFiles(t *testing.T) {
 }
 
 func TestCheckLinkerCOFFDrectve(t *testing.T) {
+	resetLinkerFlagEnv(t)
 	dir := t.TempDir()
 
 	// 1. PE/COFF object with safe .drectve directives should be allowed.
@@ -1032,6 +1042,7 @@ func TestCheckLinkerCOFFDrectve(t *testing.T) {
 }
 
 func TestCheckLinkerObjectSections(t *testing.T) {
+	resetLinkerFlagEnv(t)
 	dir := t.TempDir()
 
 	// 1. PE/COFF object with passive embedded LLVM bitcode sections (.llvmbc, .llvmcmd)
@@ -1353,6 +1364,7 @@ func TestCheckLinkerObjectSections(t *testing.T) {
 }
 
 func TestCheckLinkerFlagsAllow(t *testing.T) {
+	resetLinkerFlagEnv(t)
 	dir := t.TempDir()
 
 	// 1. Direct linker input file (e.g. a GNU ld linker script or an object with disallowed LTO section)
