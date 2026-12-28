@@ -229,7 +229,8 @@ func (versionFlag) Set(s string) error {
 	// build ID of the binary, so that if the compiler is changed and
 	// rebuilt, we notice and rebuild all packages.
 	if s == "full" {
-		if strings.Contains(buildcfg.Version, "devel") {
+		// Pont keeps its upstream version across local compiler and ABI changes.
+		if strings.Contains(buildcfg.Version, "devel") || strings.Contains(buildcfg.Version, "-pont-") {
 			p += " buildID=" + buildID
 		}
 	}
