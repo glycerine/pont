@@ -1,6 +1,8 @@
 # Pont: a superset of Go with friendly channels and DST
 
-* News 2026 December 27: rebased Pont onto go1.28rc1.
+* News 2026 December 27: rebased Pont onto go1.28rc1. 
+
+We updated the version described in the docs below to go1.28rc1
 
 Plus we increased the determinism significantly by eliminating
 many cases of internal runtime randomization.
@@ -221,7 +223,7 @@ All of the above is implemented. You can try it today.
 
 Pont is a fork of Golang, 
 layered on top of the released 
-Go version 1.26.4 sources.
+Go version 1.28rc1 sources.
 
 # Pont: more determinism on demand
 
@@ -706,7 +708,7 @@ Thus a fork is required.
 I make no futher conjecture. As the man 
 wrote several hundred years back, "hypotheses non fingo".
 
-## Q: Is Pont backwards compatabible with Go v1.26.4?
+## Q: Is Pont backwards compatabible with Go v1.28rc1?
 
 A: Yes, except for one thing. That one thing is
 a behavior you are almost surely not depending on,
@@ -761,7 +763,7 @@ are essential for clean sub-system shutdown (and thus essential
 for testing your systems).
 
 To sum up, besides that singular semantic change in close, 
-Pont is fully backwards compatible with Go v1.26.4. 
+Pont is fully backwards compatible with Go v1.28rc1. 
 The Go test suite is fully green. (We deleted the 
 test for double close causing a panic).
 
