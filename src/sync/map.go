@@ -119,25 +119,24 @@ func (m *Map) Range(f func(key, value any) bool) {
 		// Do not hold a lock across callbacks. Recheck each mapping so a
 		// callback can update or delete a key that has yet to be visited.
 		var entries []maps.SimulationEntry
-		m.m.Range(func(k, v any) bool {
-			entries = append(entries, maps.SimulationEntry{Key: k, Value: v})
+		m.m.RangeStamped(func(k, v any, stamp uint64) bool {
+			entries = append(entries, maps.SimulationEntry{Key: k, Value: v, Stamp: stamp})
 			return true
 		})
-		if maps.SortSimulationEntries(entries) {
-			for _, e := range entries {
-				k, v := e.Key, e.Value
-				if k == k {
-					var ok bool
-					if v, ok = m.m.Load(k); !ok {
-						continue
-					}
-				}
-				if !f(k, v) {
-					break
+		maps.SortSimulationEntries(entries)
+		for _, e := range entries {
+			k, v := e.Key, e.Value
+			if k == k {
+				var ok bool
+				if v, ok = m.m.Load(k); !ok {
+					continue
 				}
 			}
-			return
+			if !f(k, v) {
+				break
+			}
 		}
+		return
 	}
 	m.m.Range(f)
 }
@@ -148,6 +147,9 @@ func (m *Map) needsSimulationOrder() bool {
 	}
 	if !maps.StartupSimulation() {
 		return false
+	}
+	if maps.SimulationOrder() {
+		return true
 	}
 	sensitive := false
 	m.m.Range(func(k, v any) bool {

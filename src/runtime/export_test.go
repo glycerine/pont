@@ -574,7 +574,7 @@ func NextArenaHint() (uintptr, bool) {
 	return mheap_.arenaHints.addr, true
 }
 
-const RandomizeHeapBase = randomizeHeapBase
+func RandomizeHeapBase() bool { return randomizeHeapBase }
 
 func ValidArenaAddr(p uintptr) bool {
 	return arenaIndex(p) < 1<<arenaBits

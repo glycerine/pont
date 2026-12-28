@@ -42,8 +42,47 @@ func LayoutSensitive(key any) bool { return !orderedBox(key) || key != key }
 // pointer for the snapshot, preserving the compiler's iterator layout.
 const snapshotDir = -2
 
+var insertionOrder, permuteOrder bool
+
+// SetSimulationOrder is called once before runtime map initialization.
+func SetSimulationOrder(mode string) {
+	permuteOrder = mode == "seeded"
+	insertionOrder = mode == "insertion" || permuteOrder
+}
+
+// SimulationOrder requests explicit ordering even for scalar keys.
+func SimulationOrder() bool { return insertionOrder }
+
+func trackOrder(typ *abi.MapType) bool {
+	return goexperiment.Onethread && (insertionOrder || mayDependOnLayout(typ.Key))
+}
+
+func traversalRand() uint64
+
+// Shuffle only after restoring insertion order, never using the absolute
+// stamp or an address as a random input. Keep this stream independent of
+// scheduler, timer, select, and application draws.
+func permute[E any](entries []E) {
+	if !permuteOrder {
+		return
+	}
+	for i := len(entries) - 1; i > 0; i-- {
+		n := uint64(i + 1)
+		x := traversalRand()
+		for x < -n%n {
+			x = traversalRand()
+		}
+		j := x % n
+		entries[i], entries[j] = entries[j], entries[i]
+	}
+}
+
 func (it *Iter) snapshotKeys() {
 	k := it.typ.Key
+	if insertionOrder {
+		it.snapshotEntries()
+		return
+	}
 	if !LateSimulation() && !identityType(k) && !it.hasLayoutSensitiveKey() {
 		return
 	}
@@ -146,6 +185,7 @@ func (it *Iter) nextSnapshot() {
 // bit pattern. They can only disappear on clear, so preserve their values
 // and use those values to break ties between repeated NaN keys.
 type snapshotEntry struct {
+	stamp uint64
 	key   unsafe.Pointer
 	value unsafe.Pointer // sorting token for identity keys, retained value for NaNs
 }
@@ -163,25 +203,24 @@ func (it *Iter) snapshotEntries() {
 	kt, et := it.typ.Key, it.typ.Elem
 	entries := make([]snapshotEntry, 0, it.m.used)
 	keys := newarray(kt, int(it.m.used))
+	byStamp := insertionOrder
 	identities := 0
 	scan := *it
 	for scan.Next(); scan.key != nil; scan.Next() {
-		// A comparable but non-orderable key contains an identity (possibly
-		// nested in a struct or interface). Its value can break ties.
-		// Non-reflexive keys also need their value for iteration after sorting.
-		identity := !orderedValue(kt, scan.key)
-		if identity && !kt.Equal(scan.key, scan.key) {
-			return
-		}
-		e := snapshotEntry{key: add(keys, uintptr(len(entries))*kt.Size_)}
+		// Replay scans have zero entry offset. Next leaves entryIdx one
+		// past the slot it returned, including after skipping empty slots.
+		e := snapshotEntry{key: add(keys, uintptr(len(entries))*kt.Size_), stamp: scan.tab.stamp(scan.entryIdx - 1)}
 		typedmemmove(kt, e.key, scan.key)
-		if identity || !kt.Equal(e.key, e.key) {
-			if !identity && !orderedValue(et, scan.elem) {
-				return
-			}
-			// Small maps may be stack allocated. Never retain a slot pointer.
+		reflexive := kt.Equal(e.key, e.key)
+		identity := !byStamp && !orderedValue(kt, e.key)
+		if !reflexive || identity {
+			// NaNs cannot be looked up again. Keep the actual value for those
+			// keys and a temporary value for identity tie breaking.
 			e.value = newobject(et)
 			typedmemmove(et, e.value, scan.elem)
+			if !reflexive && (identity || !orderedValue(et, e.value)) {
+				byStamp = true
+			}
 		}
 		entries = append(entries, e)
 		if identity {
@@ -189,26 +228,31 @@ func (it *Iter) snapshotEntries() {
 			identities++
 		}
 	}
-	if identities > 0 {
-		ids := entries[:identities]
-		if !sortIdentities(ids,
+	ids := entries[:identities]
+	if !byStamp && len(ids) > 0 {
+		byStamp = !sortIdentities(ids,
 			func(a, b snapshotEntry) int { return compareValue(kt, a.key, b.key) },
 			func(e snapshotEntry) bool { return orderedValue(et, e.value) },
 			func(a, b snapshotEntry) int { return compareValue(et, a.value, b.value) },
-		) {
-			return
-		}
-		// Ordinary lookups must observe updates and deletes after sorting.
-		for i := range ids {
+		)
+	}
+	// Reload ordinary values during iteration to observe deletes and updates.
+	for i, e := range ids {
+		if kt.Equal(e.key, e.key) {
 			ids[i].value = nil
 		}
 	}
-	sortKeys(entries[identities:], func(a, b snapshotEntry) bool {
-		if c := compareValue(kt, a.key, b.key); c != 0 {
-			return c < 0
-		}
-		return a.value != nil && b.value != nil && compareValue(et, a.value, b.value) < 0
-	})
+	if byStamp {
+		sortKeys(entries, func(a, b snapshotEntry) bool { return a.stamp < b.stamp })
+		permute(entries)
+	} else {
+		sortKeys(entries[identities:], func(a, b snapshotEntry) bool {
+			if c := compareValue(kt, a.key, b.key); c != 0 {
+				return c < 0
+			}
+			return a.value != nil && b.value != nil && compareValue(et, a.value, b.value) < 0
+		})
+	}
 	useSnapshot(it, entries)
 	it.dirIdx = entrySnapshotDir
 }
@@ -232,10 +276,21 @@ func (it *Iter) nextEntrySnapshot() {
 }
 
 // SimulationEntry captures a key and value seen by sync.Map.Range.
-type SimulationEntry struct{ Key, Value any }
+type SimulationEntry struct {
+	Key, Value any
+	Stamp      uint64
+}
 
-// SortSimulationEntries reports false if native iteration is needed.
-func SortSimulationEntries(entries []SimulationEntry) bool {
+// SortSimulationEntries preserves the stable key order when possible.
+// Insertion stamps resolve ties for otherwise indistinguishable keys.
+func SortSimulationEntries(entries []SimulationEntry) {
+	if insertionOrder || !sortByKey(entries) {
+		sortKeys(entries, func(a, b SimulationEntry) bool { return a.Stamp < b.Stamp })
+		permute(entries)
+	}
+}
+
+func sortByKey(entries []SimulationEntry) bool {
 	identities := 0
 	for i, e := range entries {
 		if !orderedBox(e.Key) {
@@ -274,7 +329,7 @@ func SortSimulationEntries(entries []SimulationEntry) bool {
 
 // Ignore addresses when ordering composite keys. Distinct timestamps, for
 // example, can be ordered even though time.Time contains a location pointer.
-// Only ties need a unique, stable value. If a tie remains, keep native iteration.
+// Only ties need a unique, stable value. Unresolved ties require insertion stamps.
 func sortIdentities[E any](ids []E, key func(E, E) int, ordered func(E) bool, value func(E, E) int) bool {
 	sortKeys(ids, func(a, b E) bool { return key(a, b) < 0 })
 	for len(ids) > 1 {

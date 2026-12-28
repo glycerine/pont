@@ -6,7 +6,7 @@ Go version and compatibility defaults.
 ```sh
 tmp=$(mktemp -d)
 (cd src && taskset -c 0-7 ../bin/go test -onethread -c -o "$tmp/runtime.test" runtime)
-taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(Bubble.*|LateMap.*|RouteReplay|SubscriberReplay|MapLayout|IdentityMutation|MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCCallback.*|GCResume|GCResumeAfterReset|Scavenger)$'
+taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(Bubble.*|LateMap.*|FixedHeap|PointerOrder|PointerNaN|InsertionOrder|PermutationIsolation|RouteReplay|SubscriberReplay|MapLayout|IdentityMutation|MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCCallback.*|GCResume|GCResumeAfterReset|Scavenger)$'
 taskset -c 0-7 python3 misc/dsim/replay.py "$tmp/runtime.test"
 (cd src && taskset -c 0-7 ../bin/go test -onethread -count=1 -timeout=7s ../misc/dsim/rpc_test.go)
 taskset -c 0-7 lean misc/dsim/SimulationQueue.lean
@@ -77,6 +77,36 @@ activity, reset, callback-created bubbles and out-of-order completion.
 
 ## Map replay
 
+Set these options before launching an `-onethread` binary. Use `-count=1`
+with `go test` so a cached result cannot hide changes between runs.
+
+```sh
+GO_DSIM_SEED=42 GO_DSIM_MAP_ORDER=seeded go test -onethread -tags synctest -count=1 ./...
+GO_DSIM_MAP_ORDER=insertion go test -onethread -tags synctest -count=1 ./...
+GO_DSIM_FIXED_HEAP=1 GO_DSIM_SEED=42 go test -onethread -tags synctest -count=1 ./...
+```
+
+| `GO_DSIM_MAP_ORDER` | Built-in maps and `sync.Map.Range` during simulation |
+| --- | --- |
+| unset | Preserve the existing key and value ordering rules. Resolve ambiguous traversals by insertion order. |
+| `insertion` | Visit live entries in insertion order, including scalar keys. |
+| `seeded` | Shuffle insertion order on each traversal using a dedicated simulation random stream. |
+
+The seeded policy uses a Fisher–Yates shuffle. Replaying the same seed and
+sequence of traversals reproduces the permutations. Successive traversals
+may differ. Each bubble has a separate stream, so host and sibling ranges
+do not advance it. Extra traversals inside the same bubble can change
+later permutations. Resetting the seed restarts the stream. Shuffling
+does not consume timer, select or application random draws.
+
+`GO_DSIM_FIXED_HEAP=1` disables Go's heap base randomization before arena
+reservation for this process. Linux ASLR stays enabled. Address hints can
+fail, and allocation history can still shift addresses. The ordering
+policies work with heap randomization enabled. Use the fixed heap only
+for simulation diagnostics.
+
+### Default ordering
+
 Prefer setting `GO_DSIM_SEED` before launch. If a process instead enters
 simulation through `runtime.ResetDsimSeed`, its original map hash state
 varies between processes. Replacing that state would break existing maps.
@@ -96,9 +126,9 @@ Three cases need special handling even with a startup seed.
 * For keys containing pointers, the runtime ignores addresses and compares
   the remaining fields. For example, distinct simulated deadlines in a
   `map[time.Time]struct{}` can be ordered by their timestamps. When keys
-  still tie, the associated values must be distinct and orderable within
-  that group. Stable integer IDs work well for `map[*Node]int`. The
-  runtime never follows a user pointer to inspect its target.
+  still tie, the runtime compares their values when possible. Stable
+  integer IDs work well for `map[*Node]int`. The runtime never follows
+  a user pointer to inspect its target.
 * A NaN key never compares equal to itself. Entries with such keys retain
   their observed values to distinguish repeated bit patterns. Built-in map
   iteration stops when the map is cleared. For keys that compare equal
@@ -106,17 +136,34 @@ Three cases need special handling even with a startup seed.
   and deletions.
 
 Unresolved pointer ties, keys combining a NaN with a pointer or channel,
-and unsupported values needed for tie breaking cause the entire traversal
-to fall back to native order. Numeric keys derived from process addresses
-can also vary between runs.
+and unsupported values needed for tie breaking switch the entire traversal
+to insertion order. Numeric keys derived from process addresses can still
+vary between runs. Replaying insertion order requires reproducible writes.
+
+### Insertion tracking and cost
+
+Tracking starts before any late reset. Replacing a value keeps its position.
+Deleting and reinserting a key places it last. Clear starts a new sequence
+of live entries. Growth and clone preserve relative order. A process-wide
+counter supplies stamps, but only relative order within each map matters.
+The runtime tracks slots without keeping deleted keys or their targets alive.
+
+Small maps use slot order and promote to a table before reusing a hole.
+Tracked tables use eight extra bytes per capacity slot plus a slice header.
+By default the runtime tracks tables whose key type can contain identities,
+interfaces or NaNs. Explicit policies track all tables. Hash-trie entries
+carry one additional 64-bit stamp under `-onethread`.
 
 Snapshots cost O(n) extra space and O(n log n) time, even with an early
-exit. Startup-seeded integer and string maps keep native traversal.
+exit. In the default mode, startup-seeded integer and string maps keep native traversal.
 `sync.Map` and maps that can hold NaNs or boxed keys may do an extra scan
 to decide whether a snapshot is needed. Startup and late-entry modes
 can produce different orders for the same seed.
 
 `TestDsimLateMapReplay` and `TestDsimRouteReplay` compare independent processes.
+`TestDsimPointerOrder` checks all three policies with late seeding and GC.
+`TestDsimInsertionOrder` exercises scalar assignments and
+`TestDsimPermutationIsolation` checks stream isolation.
 `TestDsimSubscriberReplay` checks broadcast order through both map types.
 `TestDsimMapLayout` varies allocation layout and unrelated random draws.
 `TestDsimIdentityMutation`, `TestDsimLateMapSnapshotGC` and

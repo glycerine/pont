@@ -302,6 +302,7 @@ outer:
 					g.ctrls().set(i, ctrl(h2Hash))
 					t.growthLeft--
 					t.used++
+					t.record(typ, g, i, 0)
 					m.used++
 
 					t.checkInvariants(typ, m)

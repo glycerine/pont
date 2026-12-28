@@ -59,6 +59,9 @@ type table struct {
 	// directory).
 	index int
 
+	// Optional insertion stamps, kept separate from compiler-defined groups.
+	tableOrder
+
 	// groups is an array of slot groups. Each group holds abi.MapGroupSlots
 	// key/elem slots and their control bytes. A table has a fixed size
 	// groups array. The table is replaced (in rehash) when more space is
@@ -103,6 +106,7 @@ func (t *table) reset(typ *abi.MapType, capacity uint16) {
 	groupCount := uint64(capacity) / abi.MapGroupSlots
 	t.groups = newGroups(typ, groupCount)
 	t.capacity = capacity
+	t.initOrder(typ)
 	t.growthLeft = t.maxGrowthLeft()
 
 	for i := uint64(0); i <= t.groups.lengthMask; i++ {
@@ -353,6 +357,7 @@ func (t *table) PutSlot(typ *abi.MapType, m *Map, hash uintptr, key unsafe.Point
 			g.ctrls().set(i, ctrl(h2Hash))
 			t.growthLeft--
 			t.used++
+			t.record(typ, g, i, 0)
 			m.used++
 
 			t.checkInvariants(typ, m)
@@ -380,7 +385,7 @@ func (t *table) PutSlot(typ *abi.MapType, m *Map, hash uintptr, key unsafe.Point
 // requires the caller to ensure that the referenced memory never
 // changes (by sourcing those pointers from another indirect key/elem
 // map).
-func (t *table) uncheckedPutSlot(typ *abi.MapType, hash uintptr, key, elem unsafe.Pointer) {
+func (t *table) uncheckedPutSlot(typ *abi.MapType, hash uintptr, key, elem unsafe.Pointer, stamp uint64) {
 	if t.growthLeft == 0 {
 		panic("invariant failed: growthLeft is unexpectedly 0")
 	}
@@ -413,6 +418,7 @@ func (t *table) uncheckedPutSlot(typ *abi.MapType, hash uintptr, key, elem unsaf
 
 			t.growthLeft--
 			t.used++
+			t.record(typ, g, i, stamp)
 			g.ctrls().set(i, ctrl(h2(hash)))
 			return
 		}
@@ -468,6 +474,7 @@ func (t *table) uncheckedPutSlotForAssign(typ *abi.MapType, hash uintptr, key un
 
 			t.growthLeft--
 			t.used++
+			t.record(typ, g, i, 0)
 			g.ctrls().set(i, ctrl(h2(hash)))
 			return slotElem
 		}
@@ -1193,6 +1200,13 @@ func (it *Iter) Next() {
 				}
 			}
 
+			// A replay snapshot needs the exact slot just yielded. Advance
+			// one slot and let the next call skip holes.
+			if goexperiment.Onethread && (simulationMode || goexperiment.BubbleReplay && inBubble()) {
+				it.entryIdx++
+				it.key, it.elem = key, elem
+				return
+			}
 			// Jump ahead to the next full slot or next group.
 			groupMatch = groupMatch.removeFirst()
 			if groupMatch == 0 {
@@ -1292,7 +1306,7 @@ func (t *table) split(typ *abi.MapType, m *Map) {
 			} else {
 				newTable = right
 			}
-			newTable.uncheckedPutSlot(typ, hash, key, elem)
+			newTable.uncheckedPutSlot(typ, hash, key, elem, t.stamp(i*abi.MapGroupSlots+uint64(j)))
 		}
 	}
 
@@ -1328,7 +1342,7 @@ func (t *table) grow(typ *abi.MapType, m *Map, newCapacity uint16) {
 
 				hash := typ.Hasher(key, m.seed)
 
-				newTable.uncheckedPutSlot(typ, hash, key, elem)
+				newTable.uncheckedPutSlot(typ, hash, key, elem, t.stamp(i*abi.MapGroupSlots+uint64(j)))
 			}
 		}
 	}
@@ -1376,6 +1390,7 @@ func (t *table) clone(typ *abi.MapType) *table {
 	t2 := new(table)
 	*t2 = *t
 	t = t2
+	t.cloneOrder()
 
 	// We need to just deep copy the groups.data field.
 	oldGroups := t.groups

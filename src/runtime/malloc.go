@@ -292,9 +292,9 @@ const (
 	// as the heap is likely fragmented after a reduction in heap size.
 	minHeapForMetadataHugePages = 1 << 30
 
-	// randomizeHeapBase indicates if the heap base address should be randomized.
+	// canRandomizeHeapBase indicates whether this build supports randomized heap bases.
 	// See comment in mallocinit for how the randomization is performed.
-	randomizeHeapBase = goexperiment.RandomizedHeapBase64 && goarch.PtrSize == 8 && !isSbrkPlatform && !raceenabled && !msanenabled && !asanenabled
+	canRandomizeHeapBase = goexperiment.RandomizedHeapBase64 && goarch.PtrSize == 8 && !isSbrkPlatform && !raceenabled && !msanenabled && !asanenabled
 
 	// randHeapAddrBits is the number of address bits usable by the randomized
 	// heap base. heapAddrBits is 48 on most platforms, but we only use 47 of
@@ -356,6 +356,9 @@ func nextHeapRandBits(bits int) uintptr {
 	heapRandSeedBitsRemaining -= bits
 	return r
 }
+
+// Set by randinit before the first arena is reserved.
+var randomizeHeapBase = canRandomizeHeapBase
 
 func mallocinit() {
 	if gc.SizeClassToSize[tinySizeClass] != maxTinySize {

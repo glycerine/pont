@@ -483,7 +483,7 @@ func (m *Map) growTo(typ *abi.MapType, dirSize uint64, targetCapacity uintptr) {
 	// side of them: they skip the ranges of tables already visited.
 	orders := newGlobalDepth - m.globalDepth
 
-	putGroup := func(g groupReference, oldIndex int, oldDepth uint8) {
+	putGroup := func(g groupReference, oldIndex int, oldDepth uint8, old *table, gi uint64) {
 		base := uintptr(oldIndex) << orders
 		mask := uintptr(1)<<(newGlobalDepth-oldDepth) - 1
 		for j := uintptr(0); j < abi.MapGroupSlots; j++ {
@@ -504,7 +504,7 @@ func (m *Map) growTo(typ *abi.MapType, dirSize uint64, targetCapacity uintptr) {
 
 			hash := typ.Hasher(key, m.seed)
 			idx := base | hash>>(newGlobalShift&63)&mask
-			newDir[idx].uncheckedPutSlot(typ, hash, key, elem)
+			newDir[idx].uncheckedPutSlot(typ, hash, key, elem, old.stamp(gi*abi.MapGroupSlots+uint64(j)))
 		}
 	}
 
@@ -513,7 +513,7 @@ func (m *Map) growTo(typ *abi.MapType, dirSize uint64, targetCapacity uintptr) {
 		// Empty small map; nothing to move.
 	case m.dirLen == 0:
 		// Small map: a single group.
-		putGroup(groupReference{data: m.dirPtr}, 0, 0)
+		putGroup(groupReference{data: m.dirPtr}, 0, 0, nil, 0)
 	default:
 		var lastTab *table
 		for i := range m.dirLen {
@@ -524,7 +524,7 @@ func (m *Map) growTo(typ *abi.MapType, dirSize uint64, targetCapacity uintptr) {
 			lastTab = t
 
 			for gi := uint64(0); gi <= t.groups.lengthMask; gi++ {
-				putGroup(t.groups.group(typ, gi), t.index, t.localDepth)
+				putGroup(t.groups.group(typ, gi), t.index, t.localDepth, t, gi)
 			}
 
 			// Mark t stale, like table.grow/split, so a live
@@ -783,6 +783,10 @@ func (m *Map) putSlotSmall(typ *abi.MapType, hash uintptr, key unsafe.Pointer) u
 	}
 
 	i := match.first()
+	if uint64(i) != m.used && trackOrder(typ) {
+		// Reusing a hole would lose insertion order. Promote first.
+		return nil
+	}
 
 	slotKey := g.key(typ, i)
 	if typ.IndirectKey() {
@@ -840,7 +844,7 @@ func (m *Map) growToTable(typ *abi.MapType) *table {
 
 		hash := typ.Hasher(key, m.seed)
 
-		tab.uncheckedPutSlot(typ, hash, key, elem)
+		tab.uncheckedPutSlot(typ, hash, key, elem, uint64(i)+1)
 	}
 
 	directory := make([]*table, 1)

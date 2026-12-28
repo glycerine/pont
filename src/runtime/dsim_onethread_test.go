@@ -24,7 +24,7 @@ import (
 
 // Run each scenario in a fresh process so ResetDsimSeed cannot affect
 // other tests. An empty seed exercises entry from normal execution.
-func dsimChild(t *testing.T, seed string) bool {
+func dsimChild(t *testing.T, seed string, env ...string) bool {
 	t.Helper()
 	if os.Getenv("GO_DSIM_TEST_CHILD") == t.Name() {
 		if runtime.InSimulationMode() != (seed != "") {
@@ -35,6 +35,7 @@ func dsimChild(t *testing.T, seed string) bool {
 	testenv.MustHaveExec(t)
 	cmd := testenv.Command(t, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=5s")
 	cmd.Env = append(os.Environ(), "GO_DSIM_SEED="+seed, "GO_DSIM_TEST_CHILD="+t.Name())
+	cmd.Env = append(cmd.Env, env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -123,7 +124,8 @@ func TestDsimResetScheduling(t *testing.T) {
 }
 
 func TestDsimResetMapIteration(t *testing.T) {
-	if !dsimChild(t, "") {
+	// This assertion targets the default stable ordering policy.
+	if !dsimChild(t, "", "GO_DSIM_MAP_ORDER=") {
 		return
 	}
 	runtime.ResetDsimSeed(42)

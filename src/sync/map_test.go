@@ -5,6 +5,7 @@
 package sync_test
 
 import (
+	"internal/goexperiment"
 	isync "internal/sync"
 	"internal/testenv"
 	"math/rand"
@@ -235,6 +236,11 @@ func TestIssue40999(t *testing.T) {
 		m.Store(p, struct{}{})
 		m.Delete(p)
 		runtime.GC()
+		if goexperiment.Onethread {
+			// Collection queues cleanups. Yield so the worker can run
+			// even when the collector completes synchronously.
+			runtime.Gosched()
+		}
 	}
 }
 

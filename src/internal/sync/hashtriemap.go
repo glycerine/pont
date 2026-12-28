@@ -7,6 +7,7 @@ package sync
 import (
 	"internal/abi"
 	"internal/goarch"
+	"internal/goexperiment"
 	"sync/atomic"
 	"unsafe"
 )
@@ -149,6 +150,9 @@ func (ht *HashTrieMap[K, V]) LoadOrStore(key K, value V) (result V, loaded bool)
 		}
 	}
 	newEntry := newEntryNode(key, value)
+	for j := range newEntry.order {
+		newEntry.order[j] = insertionClock.Add(1)
+	}
 	if oldEntry == nil {
 		// Easy case: create a new entry and store it.
 		slot.Store(&newEntry.node)
@@ -261,6 +265,9 @@ func (ht *HashTrieMap[K, V]) Swap(key K, new V) (previous V, loaded bool) {
 	}
 	// The keys didn't compare, so we're doing an insertion.
 	newEntry := newEntryNode(key, new)
+	for j := range newEntry.order {
+		newEntry.order[j] = insertionClock.Add(1)
+	}
 	if oldEntry == nil {
 		// Easy case: create a new entry and store it.
 		slot.Store(&newEntry.node)
@@ -481,7 +488,7 @@ func (ht *HashTrieMap[K, V]) find(key K, hash uintptr, valEqual equalFunc, value
 func (ht *HashTrieMap[K, V]) All() func(yield func(K, V) bool) {
 	ht.init()
 	return func(yield func(key K, value V) bool) {
-		ht.iter(ht.root.Load(), yield)
+		ht.iter(ht.root.Load(), func(e *entry[K, V]) bool { return yield(e.key, e.value) })
 	}
 }
 
@@ -492,10 +499,23 @@ func (ht *HashTrieMap[K, V]) All() func(yield func(K, V) bool) {
 // It provides the same guarantees as sync.Map, and All.
 func (ht *HashTrieMap[K, V]) Range(yield func(K, V) bool) {
 	ht.init()
-	ht.iter(ht.root.Load(), yield)
+	ht.iter(ht.root.Load(), func(e *entry[K, V]) bool { return yield(e.key, e.value) })
 }
 
-func (ht *HashTrieMap[K, V]) iter(i *indirect[K, V], yield func(key K, value V) bool) bool {
+// RangeStamped supplies the immutable insertion stamp alongside each
+// entry for sync.Map replay. Replacements preserve the original stamp.
+func (ht *HashTrieMap[K, V]) RangeStamped(yield func(K, V, uint64) bool) {
+	ht.init()
+	ht.iter(ht.root.Load(), func(e *entry[K, V]) bool {
+		var stamp uint64
+		for _, n := range e.order {
+			stamp = n
+		}
+		return yield(e.key, e.value, stamp)
+	})
+}
+
+func (ht *HashTrieMap[K, V]) iter(i *indirect[K, V], yield func(*entry[K, V]) bool) bool {
 	for j := range i.children {
 		n := i.children[j].Load()
 		if n == nil {
@@ -509,7 +529,7 @@ func (ht *HashTrieMap[K, V]) iter(i *indirect[K, V], yield func(key K, value V) 
 		}
 		e := n.entry()
 		for e != nil {
-			if !yield(e.key, e.value) {
+			if !yield(e) {
 				return false
 			}
 			e = e.overflow.Load()
@@ -560,10 +580,15 @@ func (i *indirect[K, V]) empty() bool {
 	return nc == 0
 }
 
+// Only the relative order of live entries within a trie is observed.
+// Replacements keep their stamp, including when updating a collision chain.
+var insertionClock atomic.Uint64
+
 // entry is a leaf node in the hash-trie.
 type entry[K comparable, V any] struct {
 	node[K, V]
 	overflow atomic.Pointer[entry[K, V]] // Overflow for hash collisions.
+	order    [goexperiment.OnethreadInt]uint64
 	key      K
 	value    V
 }
@@ -604,6 +629,7 @@ func (head *entry[K, V]) swap(key K, new V) (*entry[K, V], V, bool) {
 	if head.key == key {
 		// Return the new head of the list.
 		e := newEntryNode(key, new)
+		e.order = head.order
 		if chain := head.overflow.Load(); chain != nil {
 			e.overflow.Store(chain)
 		}
@@ -614,6 +640,7 @@ func (head *entry[K, V]) swap(key K, new V) (*entry[K, V], V, bool) {
 	for e != nil {
 		if e.key == key {
 			eNew := newEntryNode(key, new)
+			eNew.order = e.order
 			eNew.overflow.Store(e.overflow.Load())
 			i.Store(eNew)
 			return head, e.value, true
@@ -633,6 +660,7 @@ func (head *entry[K, V]) compareAndSwap(key K, old, new V, valEqual equalFunc) (
 	if head.key == key && valEqual(unsafe.Pointer(&head.value), abi.NoEscape(unsafe.Pointer(&old))) {
 		// Return the new head of the list.
 		e := newEntryNode(key, new)
+		e.order = head.order
 		if chain := head.overflow.Load(); chain != nil {
 			e.overflow.Store(chain)
 		}
@@ -643,6 +671,7 @@ func (head *entry[K, V]) compareAndSwap(key K, old, new V, valEqual equalFunc) (
 	for e != nil {
 		if e.key == key && valEqual(unsafe.Pointer(&e.value), abi.NoEscape(unsafe.Pointer(&old))) {
 			eNew := newEntryNode(key, new)
+			eNew.order = e.order
 			eNew.overflow.Store(e.overflow.Load())
 			i.Store(eNew)
 			return head, true

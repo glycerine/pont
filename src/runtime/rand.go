@@ -39,9 +39,9 @@ var readRandomFailed bool
 // Keep the unused bytes from math/rand.Read with the stream that supplied
 // the word, even when an unrelated goroutine runs between two short reads.
 type simulationStreams struct {
-	choices, math, other chacha8rand.State
-	readVal              int64
-	readPos              int8
+	choices, math, other, traversal chacha8rand.State
+	readVal                         int64
+	readPos                         int8
 }
 
 var applicationStreams, callbackStreams simulationStreams
@@ -55,6 +55,8 @@ func seedSimulationChoices(n uint64) {
 		callbackStreams.choices.Init64([4]uint64{n, 3})
 		callbackStreams.math.Init64([4]uint64{n, 4})
 		callbackStreams.other.Init64([4]uint64{n, 5})
+		applicationStreams.traversal.Init64([4]uint64{n, 9})
+		callbackStreams.traversal.Init64([4]uint64{n, 10})
 		applicationStreams.readPos, callbackStreams.readPos = 0, 0
 		bubbleCounts = [2]uint64{}
 		// During startup the list is empty. ResetDsimSeed stops the
@@ -82,6 +84,7 @@ func (r *bubbleRandom) seed(n uint64) {
 	r.choices.Init64([4]uint64{n, 6, r.family, ordinal})
 	r.math.Init64([4]uint64{n, 7, r.family, ordinal})
 	r.other.Init64([4]uint64{n, 8, r.family, ordinal})
+	r.traversal.Init64([4]uint64{n, 11, r.family, ordinal})
 	r.readPos = 0
 }
 
@@ -181,6 +184,12 @@ func randinit() {
 		fatal("randinit twice")
 	}
 
+	if goexperiment.Onethread {
+		if getEnvEarly("GO_DSIM_FIXED_HEAP=") == "1" {
+			randomizeHeapBase = false
+		}
+		maps.SetSimulationOrder(getEnvEarly("GO_DSIM_MAP_ORDER="))
+	}
 	seed := &globalRand.seed
 
 	// GO_DSIM_SEED is a decimal seed stored
@@ -408,6 +417,11 @@ func rand() uint64 {
 		c.Refill()
 		mp.locks--
 	}
+}
+
+//go:linkname maps_traversalRand internal/runtime/maps.traversalRand
+func maps_traversalRand() uint64 {
+	return simulationNext(&getg().simulationStreams().traversal)
 }
 
 //go:linkname maps_inBubble internal/runtime/maps.inBubble

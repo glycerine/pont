@@ -897,7 +897,7 @@ func TestArenaHintChainGeneration(t *testing.T) {
 	// into duplicate hint addresses on most launches. The hint chain
 	// must hold pairwise-distinct addresses with at most one
 	// non-ascending step (the prefix byte's single mod-256 wrap).
-	if !RandomizeHeapBase {
+	if !RandomizeHeapBase() {
 		t.Skip("heap base randomization is disabled in this configuration")
 	}
 	addrs := ArenaHintAddrs()

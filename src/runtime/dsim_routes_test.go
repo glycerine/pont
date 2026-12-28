@@ -126,7 +126,8 @@ func TestDsimRouteReplay(t *testing.T) {
 // A subscriber set has no unique values to use as ordering tokens. Check
 // that broadcast order follows channel creation, even through an interface.
 func TestDsimSubscriberReplay(t *testing.T) {
-	if !dsimChild(t, "42") {
+	// This assertion targets the default stable ordering policy.
+	if !dsimChild(t, "42", "GO_DSIM_MAP_ORDER=") {
 		return
 	}
 	synctest.Test(t, func(t *testing.T) {

@@ -342,7 +342,8 @@ func TestDsimMapLayout(t *testing.T) {
 }
 
 func TestDsimIdentityMutation(t *testing.T) {
-	if !dsimChild(t, "42") {
+	// This assertion targets the default stable ordering policy.
+	if !dsimChild(t, "42", "GO_DSIM_MAP_ORDER=") {
 		return
 	}
 	var nodes [32]int
@@ -391,7 +392,7 @@ func TestDsimIdentityMutation(t *testing.T) {
 			t.Fatalf("pass %d: saw %d entries", pass, seen)
 		}
 	}
-	// Ties cannot identify distinct pointer keys. Native fallback must
+	// Ties require insertion stamps. The snapshot must
 	// still visit each live key exactly once.
 	for i := range nodes {
 		m[&nodes[i]] = 0

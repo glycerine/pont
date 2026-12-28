@@ -141,6 +141,10 @@ func (m *Map) putSlotSmallFast32(typ *abi.MapType, hash uintptr, key uint32) uns
 	}
 
 	i := match.first()
+	if uint64(i) != m.used && trackOrder(typ) {
+		// Reusing a hole would lose insertion order. Promote first.
+		return nil
+	}
 
 	slotKey := g.key(typ, i)
 	*(*uint32)(slotKey) = key
@@ -177,6 +181,7 @@ func (t *table) uncheckedPutSlotForAssignFast32(typ *abi.MapType, hash uintptr, 
 
 			t.growthLeft--
 			t.used++
+			t.record(typ, g, i, 0)
 			g.ctrls().set(i, ctrl(h2(hash)))
 			return slotElem
 		}
@@ -309,6 +314,7 @@ outer:
 				g.ctrls().set(i, ctrl(h2Hash))
 				t.growthLeft--
 				t.used++
+				t.record(typ, g, i, 0)
 				m.used++
 
 				t.checkInvariants(typ, m)
@@ -456,6 +462,7 @@ outer:
 				g.ctrls().set(i, ctrl(h2Hash))
 				t.growthLeft--
 				t.used++
+				t.record(typ, g, i, 0)
 				m.used++
 
 				t.checkInvariants(typ, m)
