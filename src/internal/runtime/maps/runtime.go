@@ -103,7 +103,7 @@ func runtime_mapaccess2(typ *abi.MapType, m *Map, key unsafe.Pointer) (unsafe.Po
 		fatal("concurrent map read and map write")
 	}
 
-	hash := typ.Hasher(key, m.seed)
+	hash := m.hashKey(typ, key)
 
 	if m.dirLen == 0 {
 		_, elem, ok := m.getWithKeySmall(typ, hash, key)
@@ -178,7 +178,8 @@ func runtime_mapassign(typ *abi.MapType, m *Map, key unsafe.Pointer) unsafe.Poin
 		fatal("concurrent map writes")
 	}
 
-	hash := typ.Hasher(key, m.seed)
+	m.prepareHash()
+	hash := m.hashKey(typ, key)
 
 	// Set writing after calling Hasher, since Hasher may panic, in which
 	// case we have not actually done a write.

@@ -19,6 +19,10 @@ const (
 )
 
 func memHashFallback(p unsafe.Pointer, seed, s uintptr) uintptr {
+	return memHashWithKey(p, seed, s, &hashkey)
+}
+
+func memHashWithKey(p unsafe.Pointer, seed, s uintptr, hashkey *[4]uintptr) uintptr {
 	var a, b uintptr
 	seed ^= hashkey[0]
 	switch {

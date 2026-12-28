@@ -22,6 +22,7 @@ package runtime
 
 import (
 	"internal/abi"
+	"internal/goexperiment"
 	"internal/runtime/atomic"
 	"internal/runtime/math"
 	"internal/runtime/sys"
@@ -73,6 +74,10 @@ type hchan struct {
 	// Direct operations become no-ops. Select cases are disabled.
 	// Published atomically for the unlocked fast paths.
 	deleted uint32
+
+	// Immutable hash input for channels created inside a single-thread
+	// bubble. The process-wide determkey still orders channel locks.
+	bubbleSeq uint32
 
 	// lock protects all fields in hchan, as well as several
 	// fields in waitingGs blocked on this channel.
@@ -146,6 +151,10 @@ func makechan(t *chantype, size int) *hchan {
 	c.dataqsiz = uint(size)
 	if b := getg().bubble; b != nil {
 		c.bubble = b
+		if goexperiment.Onethread {
+			b.random.channelSeq++
+			c.bubbleSeq = b.random.channelSeq
+		}
 	}
 	lockInit(&c.lock, lockRankHchan)
 

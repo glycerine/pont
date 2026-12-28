@@ -45,7 +45,7 @@ func (t *table) checkInvariants(typ *abi.MapType, m *Map) {
 				}
 
 				if _, ok := t.Get(typ, m, key); !ok {
-					hash := typ.Hasher(key, m.seed)
+					hash := m.hashKey(typ, key)
 					print("invariant failed: slot(", i, "/", j, "): key ")
 					dump(key, typ.Key.Size_)
 					print(" not found [hash=", hash, ", h2=", h2(hash), " h1=", h1(hash), "]\n")

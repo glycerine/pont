@@ -71,7 +71,9 @@ func runtime_mapaccess2_fast32(typ *abi.MapType, m *Map, key uint32) (unsafe.Poi
 	//
 	// Note: memHashAESImplemented is compile time constant. We use it to remove the useAeshash32 check
 	// for architectures where we don't have AES hashing implementations.
-	if memHashAESImplemented && useAeshash32 {
+	if goexperiment.Onethread && m.seed == 0 {
+		hash = SimulationTypeHash(typ.Key, unsafe.Pointer(&key), 0, false)
+	} else if memHashAESImplemented && useAeshash32 {
 		hash = memHash32AES(key, m.seed)
 	} else {
 		hash = memHash32Fallback(key, m.seed)
@@ -202,9 +204,12 @@ func runtime_mapassign_fast32(typ *abi.MapType, m *Map, key uint32) unsafe.Point
 		fatal("concurrent map writes")
 	}
 
+	m.prepareHash()
 	var hash uintptr
 	// See the related comment in runtime_mapaccess2_fast32
-	if memHashAESImplemented && useAeshash32 {
+	if goexperiment.Onethread && m.seed == 0 {
+		hash = SimulationTypeHash(typ.Key, unsafe.Pointer(&key), 0, false)
+	} else if memHashAESImplemented && useAeshash32 {
 		hash = memHash32AES(key, m.seed)
 	} else {
 		hash = memHash32Fallback(key, m.seed)
@@ -352,9 +357,12 @@ func runtime_mapassign_fast32ptr(typ *abi.MapType, m *Map, key unsafe.Pointer) u
 		fatal("concurrent map writes")
 	}
 
+	m.prepareHash()
 	var hash uintptr
 	// See the related comment in runtime_mapaccess2_fast32
-	if memHashAESImplemented && useAeshash32 {
+	if goexperiment.Onethread && m.seed == 0 {
+		hash = SimulationTypeHash(typ.Key, unsafe.Pointer(&key), 0, false)
+	} else if memHashAESImplemented && useAeshash32 {
 		hash = memHash32AES(uint32((uintptr)(key)), m.seed)
 	} else {
 		hash = memHash32Fallback(uint32((uintptr)(key)), m.seed)

@@ -8,6 +8,7 @@ package maps
 import (
 	"internal/abi"
 	"internal/runtime/atomic"
+	"unsafe"
 )
 
 // A single source of stamps avoids changing the compiler-visible map header.
@@ -81,3 +82,12 @@ func (t *table) record(typ *abi.MapType, g groupReference, i uintptr, stamp uint
 	group := (uintptr(g.data) - uintptr(t.groups.data)) / typ.GroupSize
 	t.stamps[group*abi.MapGroupSlots+i] = stamp
 }
+
+// SimulationHash uses the portable 64-bit map hash with fixed mixing
+// constants (hex digits of pi) and the caller's simulation seed. Keep
+// process hash keys intact for built-in maps and host maphash seeds.
+func SimulationHash(p unsafe.Pointer, seed, size uintptr) uintptr {
+	return memHashWithKey(p, seed, size, &simulationHashKey)
+}
+
+var simulationHashKey = [4]uintptr{0x243f6a8885a308d3, 0x13198a2e03707344, 0xa4093822299f31d0, 0x082efa98ec4e6c89}

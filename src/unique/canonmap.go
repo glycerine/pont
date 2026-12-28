@@ -7,6 +7,8 @@ package unique
 import (
 	"internal/abi"
 	"internal/goarch"
+	"internal/goexperiment"
+	"internal/runtime/maps"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -29,8 +31,12 @@ func newCanonMap[T comparable]() *canonMap[T] {
 
 	var m map[T]struct{}
 	mapType := abi.TypeOf(m).MapType()
-	cm.hash = mapType.Hasher
-	cm.seed = uintptr(runtime_rand())
+	if goexperiment.Onethread && maps.Replay() {
+		cm.hash = maps.SimulationHasher[T]
+	} else {
+		cm.hash = mapType.Hasher
+		cm.seed = uintptr(runtime_rand())
+	}
 	return cm
 }
 

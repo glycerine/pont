@@ -5,9 +5,23 @@
 package maps
 
 import (
+	"internal/abi"
 	"internal/goexperiment"
 	"unsafe"
 )
+
+// SimulationTypeHash is provided by the single-thread runtime. User
+// maphash NaNs draw separately from internal table operations.
+//
+//go:linkname SimulationTypeHash
+//go:noescape
+func SimulationTypeHash(t *abi.Type, p unsafe.Pointer, h uintptr, user bool) uintptr
+
+// SimulationHasher supplies a typed hash for simulated hash tries.
+// Install it once per trie so lookups can cross simulation boundaries.
+func SimulationHasher[K comparable](p unsafe.Pointer, h uintptr) uintptr {
+	return SimulationTypeHash(abi.TypeFor[K](), p, h, false)
+}
 
 //go:linkname inBubble
 func inBubble() bool
@@ -15,6 +29,23 @@ func inBubble() bool
 // Replay reports whether the current goroutine uses simulation map order.
 func Replay() bool {
 	return simulationMode || goexperiment.BubbleReplay && inBubble()
+}
+
+// Pont reserves a zero seed for the simulation hash. Select it at the
+// first insertion, including for compiler-created stack maps. Existing
+// entries must retain their original hash function across late resets,
+// bubble boundaries, growth and cloning.
+func (m *Map) prepareHash() {
+	if goexperiment.Onethread && m.used == 0 && Replay() {
+		m.seed = 0
+	}
+}
+
+func (m *Map) hashKey(typ *abi.MapType, key unsafe.Pointer) uintptr {
+	if goexperiment.Onethread && m.seed == 0 {
+		return SimulationTypeHash(typ.Key, key, 0, false)
+	}
+	return typ.Hasher(key, m.seed)
 }
 
 //go:linkname traversalRand

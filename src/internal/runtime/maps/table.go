@@ -149,7 +149,7 @@ func (t *table) Get(typ *abi.MapType, m *Map, key unsafe.Pointer) (unsafe.Pointe
 	// - One entry maps could just directly compare the single entry
 	//   without hashing.
 	// - String keys could do quick checks of a few bytes before hashing.
-	hash := typ.Hasher(key, m.seed)
+	hash := m.hashKey(typ, key)
 	_, elem, ok := t.getWithKey(typ, hash, key)
 	return elem, ok
 }
@@ -595,7 +595,7 @@ func (t *table) pruneTombstones(typ *abi.MapType, m *Map) {
 			}
 			// Walk probe sequence for this key.
 			// Each tombstone group we need to walk past is marked required.
-			hash := typ.Hasher(key, m.seed)
+			hash := m.hashKey(typ, key)
 			for seq := makeProbeSeq(h1(hash), t.groups.lengthMask); ; seq = seq.next() {
 				if seq.offset == i {
 					break // reached group of element in probe sequence
@@ -1292,7 +1292,7 @@ func (t *table) split(typ *abi.MapType, m *Map) {
 				elem = *((*unsafe.Pointer)(elem))
 			}
 
-			hash := typ.Hasher(key, m.seed)
+			hash := m.hashKey(typ, key)
 			var newTable *table
 			if hash&mask == 0 {
 				newTable = left
@@ -1333,7 +1333,7 @@ func (t *table) grow(typ *abi.MapType, m *Map, newCapacity uint16) {
 					elem = *((*unsafe.Pointer)(elem))
 				}
 
-				hash := typ.Hasher(key, m.seed)
+				hash := m.hashKey(typ, key)
 
 				newTable.uncheckedPutSlot(typ, hash, key, elem, t.stamp(i*abi.MapGroupSlots+uint64(j)))
 			}

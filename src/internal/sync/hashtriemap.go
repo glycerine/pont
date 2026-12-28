@@ -8,6 +8,7 @@ import (
 	"internal/abi"
 	"internal/goarch"
 	"internal/goexperiment"
+	"internal/runtime/maps"
 	"sync/atomic"
 	"unsafe"
 )
@@ -49,9 +50,17 @@ func (ht *HashTrieMap[K, V]) initSlow() {
 	var m map[K]V
 	mapType := abi.TypeOf(m).MapType()
 	ht.root.Store(newIndirectNode[K, V](nil))
-	ht.keyHash = mapType.Hasher
 	ht.valEqual = mapType.Elem.Equal
-	ht.seed = uintptr(runtime_rand())
+	// Choose once, so a host trie remains searchable after a late reset
+	// and a simulated trie keeps its shape across processes.
+	if goexperiment.Onethread && maps.Replay() {
+		// Match the fixed layout seed of simulated built-in maps.
+		ht.keyHash = maps.SimulationHasher[K]
+		ht.seed = 0
+	} else {
+		ht.keyHash = mapType.Hasher
+		ht.seed = uintptr(runtime_rand())
+	}
 
 	ht.inited.Store(1)
 }

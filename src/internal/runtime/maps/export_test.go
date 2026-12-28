@@ -121,7 +121,7 @@ func (m *Map) TableFor(typ *abi.MapType, key unsafe.Pointer) *table {
 		return nil
 	}
 
-	hash := typ.Hasher(key, m.seed)
+	hash := m.hashKey(typ, key)
 	idx := m.directoryIndex(hash)
 	return m.directoryAt(idx)
 }

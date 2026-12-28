@@ -6,7 +6,7 @@ Go version and compatibility defaults.
 ```sh
 tmp=$(mktemp -d)
 (cd src && taskset -c 0-7 ../bin/go test -onethread -c -o "$tmp/runtime.test" runtime)
-taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(Bubble.*|LateMap.*|FixedHeap|PointerOrder|PointerNaN|InsertionOrder|PermutationIsolation|RouteReplay|SubscriberReplay|MapLayout|IdentityMutation|MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCCallback.*|GCResume|GCResumeAfterReset|Scavenger)$'
+taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(Bubble.*|.*Routing.*|MapAllocationReplay|TrieAllocationNoise|LateMap.*|FixedHeap|PointerOrder|PointerNaN|InsertionOrder|PermutationIsolation|RouteReplay|SubscriberReplay|MapLayout|IdentityMutation|MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCCallback.*|GCResume|GCResumeAfterReset|Scavenger)$'
 taskset -c 0-7 python3 misc/dsim/replay.py "$tmp/runtime.test"
 (cd src && taskset -c 0-7 ../bin/go test -onethread -count=1 -timeout=7s ../misc/dsim/rpc_test.go)
 taskset -c 0-7 lean misc/dsim/SimulationQueue.lean
@@ -50,9 +50,11 @@ use the seeded map ordering described below. This costs extra space
 and CPU for iteration. Host randomness, process hash keys and
 `crypto/rand` retain their normal initialization.
 
-For workloads that make decisions from `hash/maphash` output, set
-`GO_DSIM_SEED` before starting the test process. Even a reproducible
-`maphash.MakeSeed()` cannot fix the process-specific hash function.
+Seeds created by `hash/maphash.MakeSeed` during simulation use a
+dedicated stream and a portable hash. A seed keeps its hash function
+across bubble boundaries and resets. Host seeds created before simulation
+still use the original process hash. For routing decisions, create the
+seed in the simulation or set `GO_DSIM_SEED` before launch.
 An explicit startup seed also enables the fork's simulated random bytes
 for the whole process. Use this only for simulation. An explicit zero
 and an absent seed can therefore produce different histories.
@@ -68,7 +70,7 @@ started by GC callbacks or their descendants have a separate counter.
 `ResetDsimSeed` restarts the counters and reseeds live bubbles in creation
 order, independent of which goroutine resumes first. The reset takes time
 proportional to the number of live bubbles. Each `-onethread` bubble keeps
-about 1 KiB of random state, including before a late reset.
+about 1.5 KiB of random state, including before a late reset.
 
 Keep bubble creation order reproducible. Shared mutable state, external
 events that change control flow and explicitly shared user generators can
@@ -101,6 +103,30 @@ layout. Numeric keys derived from process addresses can still vary.
 Iteration reloads ordinary values to observe updates and deletions.
 Keys containing NaN cannot be retrieved by lookup, so the snapshot
 retains their values. Clearing a built-in map ends its current traversal.
+
+### Table growth and routing
+
+Where hashes place entries affects table splits and GC pacing. Built-in
+maps first populated during simulation, hash tries initialized by
+`sync.Map` during simulation, and newly created per-type `unique` tables
+use a reproducible layout. Existing live maps and initialized tries keep
+their original hash function. Their iteration can replay even when their
+allocation histories differ.
+
+The simulation hash uses offsets for pointers into the main executable
+and creation order for channels inside each bubble. These choices let
+`time.Time` values referencing `time.Local` replay under PIE, and avoid
+using channel heap addresses for subscriber routing. Ordinary heap
+pointers, numeric addresses and externally allocated pointers can still
+vary. Use explicit node IDs when allocation history can change.
+
+`TestDsimMapAllocationReplay` compares allocation checkpoints in fresh
+processes. `TestDsimTrieAllocationNoise` varies cache misses. To exercise
+relocation of static data on Linux, run the following from the fork root.
+
+```sh
+(cd src && taskset -c 0-7 ../bin/go test -onethread -tags synctest -buildmode=pie -count=1 -run '^TestDsim.*Routing' runtime)
+```
 
 ### Insertion tracking and cost
 
@@ -154,7 +180,7 @@ which callbacks become eligible.
 Cleanup and finalizer workers and their goroutine descendants use
 separate simulation streams from application code for select permutations,
 fake timer ties, the default generators in both `math/rand` packages,
-and direct runtime random draws such as `sync.Map` and `maphash` seeds.
+map traversals, `maphash` seeds and internal random draws.
 The default `math/rand.Read` buffer also keeps separate leftover bytes.
 Shared state, work passed to an existing goroutine and explicit deadlines
 outside a bubble remain observable.

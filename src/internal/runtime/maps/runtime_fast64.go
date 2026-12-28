@@ -65,7 +65,9 @@ func runtime_mapaccess2_fast64(typ *abi.MapType, m *Map, key uint64) (unsafe.Poi
 
 	var hash uintptr
 	// See the related comment in runtime_mapaccess2_fast32
-	if memHashAESImplemented && useAeshash64 {
+	if goexperiment.Onethread && m.seed == 0 {
+		hash = SimulationTypeHash(typ.Key, unsafe.Pointer(&key), 0, false)
+	} else if memHashAESImplemented && useAeshash64 {
 		hash = memHash64AES(key, m.seed)
 	} else {
 		hash = memHash64Fallback(key, m.seed)
@@ -197,9 +199,12 @@ func runtime_mapassign_fast64(typ *abi.MapType, m *Map, key uint64) unsafe.Point
 		fatal("concurrent map writes")
 	}
 
+	m.prepareHash()
 	var hash uintptr
 	// See the related comment in runtime_mapaccess2_fast32
-	if memHashAESImplemented && useAeshash64 {
+	if goexperiment.Onethread && m.seed == 0 {
+		hash = SimulationTypeHash(typ.Key, unsafe.Pointer(&key), 0, false)
+	} else if memHashAESImplemented && useAeshash64 {
 		hash = memHash64AES(key, m.seed)
 	} else {
 		hash = memHash64Fallback(key, m.seed)
@@ -421,9 +426,12 @@ func runtime_mapassign_fast64ptr(typ *abi.MapType, m *Map, key unsafe.Pointer) u
 		fatal("concurrent map writes")
 	}
 
+	m.prepareHash()
 	var hash uintptr
 	// See the related comment in runtime_mapaccess2_fast32
-	if memHashAESImplemented && useAeshash64 {
+	if goexperiment.Onethread && m.seed == 0 {
+		hash = SimulationTypeHash(typ.Key, unsafe.Pointer(&key), 0, false)
+	} else if memHashAESImplemented && useAeshash64 {
 		hash = memHash64AES(uint64((uintptr)(key)), m.seed)
 	} else {
 		hash = memHash64Fallback(uint64((uintptr)(key)), m.seed)

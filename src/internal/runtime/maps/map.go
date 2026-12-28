@@ -503,7 +503,7 @@ func (m *Map) growTo(typ *abi.MapType, dirSize uint64, targetCapacity uintptr) {
 				elem = *((*unsafe.Pointer)(elem))
 			}
 
-			hash := typ.Hasher(key, m.seed)
+			hash := m.hashKey(typ, key)
 			idx := base | hash>>(newGlobalShift&63)&mask
 			newDir[idx].uncheckedPutSlot(typ, hash, key, elem, old.stamp(gi*abi.MapGroupSlots+uint64(j)))
 		}
@@ -623,7 +623,7 @@ func (m *Map) getWithKey(typ *abi.MapType, key unsafe.Pointer) (unsafe.Pointer, 
 		fatal("concurrent map read and map write")
 	}
 
-	hash := typ.Hasher(key, m.seed)
+	hash := m.hashKey(typ, key)
 
 	if m.dirLen == 0 {
 		return m.getWithKeySmall(typ, hash, key)
@@ -642,7 +642,7 @@ func (m *Map) getWithoutKey(typ *abi.MapType, key unsafe.Pointer) (unsafe.Pointe
 		fatal("concurrent map read and map write")
 	}
 
-	hash := typ.Hasher(key, m.seed)
+	hash := m.hashKey(typ, key)
 
 	if m.dirLen == 0 {
 		_, elem, ok := m.getWithKeySmall(typ, hash, key)
@@ -698,7 +698,8 @@ func (m *Map) PutSlot(typ *abi.MapType, key unsafe.Pointer) unsafe.Pointer {
 		fatal("concurrent map writes")
 	}
 
-	hash := typ.Hasher(key, m.seed)
+	m.prepareHash()
+	hash := m.hashKey(typ, key)
 
 	// Set writing after calling Hasher, since Hasher may panic, in which
 	// case we have not actually done a write.
@@ -843,7 +844,7 @@ func (m *Map) growToTable(typ *abi.MapType) *table {
 			elem = *((*unsafe.Pointer)(elem))
 		}
 
-		hash := typ.Hasher(key, m.seed)
+		hash := m.hashKey(typ, key)
 
 		tab.uncheckedPutSlot(typ, hash, key, elem, uint64(i)+1)
 	}
@@ -872,7 +873,7 @@ func (m *Map) Delete(typ *abi.MapType, key unsafe.Pointer) {
 		fatal("concurrent map writes")
 	}
 
-	hash := typ.Hasher(key, m.seed)
+	hash := m.hashKey(typ, key)
 
 	// Set writing after calling Hasher, since Hasher may panic, in which
 	// case we have not actually done a write.

@@ -34,9 +34,7 @@ import (
 //
 // Each Seed value is local to a single process and cannot be serialized
 // or otherwise recreated in a different process.
-type Seed struct {
-	s uint64
-}
+type Seed seedData
 
 // Bytes returns the hash of b with the given seed.
 //
@@ -55,11 +53,11 @@ func Bytes(seed Seed, b []byte) uint64 {
 	if len(b) > bufSize {
 		b = b[:len(b):len(b)] // merge len and cap calculations when reslicing
 		for len(b) > bufSize {
-			state = rthash(b[:bufSize], state)
+			state = seed.hashBytes(b[:bufSize], state)
 			b = b[bufSize:]
 		}
 	}
-	return rthash(b, state)
+	return seed.hashBytes(b, state)
 }
 
 // String returns the hash of s with the given seed.
@@ -76,10 +74,10 @@ func String(seed Seed, s string) uint64 {
 		panic("maphash: use of uninitialized Seed")
 	}
 	for len(s) > bufSize {
-		state = rthashString(s[:bufSize], state)
+		state = seed.hashString(s[:bufSize], state)
 		s = s[bufSize:]
 	}
-	return rthashString(s, state)
+	return seed.hashString(s, state)
 }
 
 // A Hash computes a seeded hash of a byte sequence.
@@ -166,7 +164,7 @@ func (h *Hash) Write(b []byte) (int, error) {
 	if len(b) > bufSize {
 		h.initSeed()
 		for len(b) > bufSize {
-			h.state.s = rthash(b[:bufSize], h.state.s)
+			h.state.s = h.seed.hashBytes(b[:bufSize], h.state.s)
 			b = b[bufSize:]
 		}
 	}
@@ -193,7 +191,7 @@ func (h *Hash) WriteString(s string) (int, error) {
 	if len(s) > bufSize {
 		h.initSeed()
 		for len(s) > bufSize {
-			h.state.s = rthashString(s[:bufSize], h.state.s)
+			h.state.s = h.seed.hashString(s[:bufSize], h.state.s)
 			s = s[bufSize:]
 		}
 	}
@@ -236,7 +234,7 @@ func (h *Hash) flush() {
 		panic("maphash: flush of partially full buffer")
 	}
 	h.initSeed()
-	h.state.s = rthash(h.buf[:h.n], h.state.s)
+	h.state.s = h.seed.hashBytes(h.buf[:h.n], h.state.s)
 	h.n = 0
 }
 
@@ -249,7 +247,7 @@ func (h *Hash) flush() {
 // by using bit masking, shifting, or modular arithmetic.
 func (h *Hash) Sum64() uint64 {
 	h.initSeed()
-	return rthash(h.buf[:h.n], h.state.s)
+	return h.seed.hashBytes(h.buf[:h.n], h.state.s)
 }
 
 // MakeSeed returns a new random seed.
@@ -263,7 +261,7 @@ func MakeSeed() Seed {
 			break
 		}
 	}
-	return Seed{s: s}
+	return newSeed(s)
 }
 
 // Sum appends the hash's current 64-bit value to b.
@@ -325,7 +323,7 @@ func WriteComparable[T comparable](h *Hash, x T) {
 	writeComparable(h, x)
 }
 
-//go:linkname runtime_rand runtime.rand
+//go:linkname runtime_rand
 func runtime_rand() uint64
 
 //go:linkname runtime_memhash runtime.memhash
@@ -348,9 +346,9 @@ func rthash(buf []byte, seed uint64) uint64 {
 	return uint64(hi)<<32 | uint64(lo)
 }
 
-func rthashString(s string, state uint64) uint64 {
+func (seed Seed) hashString(s string, state uint64) uint64 {
 	buf := unsafe.Slice(unsafe.StringData(s), len(s))
-	return rthash(buf, state)
+	return seed.hashBytes(buf, state)
 }
 
 func randUint64() uint64 {
@@ -361,7 +359,11 @@ func comparableHash[T comparable](v T, seed Seed) uint64 {
 	s := seed.s
 	var m map[T]struct{}
 	mTyp := abi.TypeOf(m)
-	hasher := (*abi.MapType)(unsafe.Pointer(mTyp)).Hasher
+	mt := (*abi.MapType)(unsafe.Pointer(mTyp))
+	if v, ok := seed.hashSimulationValue(mt.Key, unsafe.Pointer(&v)); ok {
+		return v
+	}
+	hasher := mt.Hasher
 	if maps.Use64BitHash {
 		return uint64(hasher(abi.NoEscape(unsafe.Pointer(&v)), uintptr(s)))
 	}

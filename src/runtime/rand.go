@@ -39,9 +39,9 @@ var readRandomFailed bool
 // Keep the unused bytes from math/rand.Read with the stream that supplied
 // the word, even when an unrelated goroutine runs between two short reads.
 type simulationStreams struct {
-	choices, math, other, traversal chacha8rand.State
-	readVal                         int64
-	readPos                         int8
+	choices, math, other, traversal, routing chacha8rand.State
+	readVal                                  int64
+	readPos                                  int8
 }
 
 var applicationStreams, callbackStreams simulationStreams
@@ -57,6 +57,8 @@ func seedSimulationChoices(n uint64) {
 		callbackStreams.other.Init64([4]uint64{n, 5})
 		applicationStreams.traversal.Init64([4]uint64{n, 9})
 		callbackStreams.traversal.Init64([4]uint64{n, 10})
+		applicationStreams.routing.Init64([4]uint64{n, 12})
+		callbackStreams.routing.Init64([4]uint64{n, 13})
 		applicationStreams.readPos, callbackStreams.readPos = 0, 0
 		bubbleCounts = [2]uint64{}
 		// During startup the list is empty. ResetDsimSeed stops the
@@ -76,6 +78,7 @@ type bubbleRandom struct {
 	simulationStreams
 	prev, next *bubbleRandom
 	family     uint64
+	channelSeq uint32
 }
 
 func (r *bubbleRandom) seed(n uint64) {
@@ -85,6 +88,7 @@ func (r *bubbleRandom) seed(n uint64) {
 	r.math.Init64([4]uint64{n, 7, r.family, ordinal})
 	r.other.Init64([4]uint64{n, 8, r.family, ordinal})
 	r.traversal.Init64([4]uint64{n, 11, r.family, ordinal})
+	r.routing.Init64([4]uint64{n, 14, r.family, ordinal})
 	r.readPos = 0
 }
 
@@ -101,6 +105,9 @@ func (r *bubbleRandom) register(callback bool) {
 	lastBubbleRandom = r
 	if simulationMode || goexperiment.BubbleReplay {
 		r.seed(simulationModeSeed)
+		// Separate the starting points of sibling bubbles. Only hashes use
+		// this counter. Resetting live streams cannot renumber old channels.
+		r.channelSeq = uint32(bubbleCounts[r.family]*2+r.family) * 0x9e3779b9
 	}
 }
 
@@ -411,6 +418,17 @@ func rand() uint64 {
 		c.Refill()
 		mp.locks--
 	}
+}
+
+// Keep user-visible maphash seeds independent of lazy hash-trie
+// initialization, NaN hashes, and rehashing during map growth.
+//
+//go:linkname maphashRand hash/maphash.runtime_rand
+func maphashRand() uint64 {
+	if !goexperiment.Onethread || !InSimulationMode() {
+		return rand()
+	}
+	return simulationNext(&getg().simulationStreams().routing)
 }
 
 //go:linkname maps_traversalRand internal/runtime/maps.traversalRand
