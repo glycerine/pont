@@ -122,3 +122,62 @@ func TestDsimRouteReplay(t *testing.T) {
 		}
 	}
 }
+
+// A subscriber set has no unique values to use as ordering tokens. Check
+// that broadcast order follows channel creation, even through an interface.
+func TestDsimSubscriberReplay(t *testing.T) {
+	if !dsimChild(t, "42") {
+		return
+	}
+	synctest.Test(t, func(t *testing.T) {
+		type endpoint struct{ Out chan int }
+		subscribers := make(map[chan int]struct{})
+		var boxed sync.Map
+		var channels [64]chan int
+		for i := range channels {
+			channels[i] = make(chan int, 2)
+		}
+		for i := range channels {
+			ch := channels[(17*i)%len(channels)]
+			subscribers[ch] = struct{}{}
+			boxed.Store(endpoint{ch}, struct{}{})
+		}
+		subscribers[nil] = struct{}{}
+		boxed.Store(endpoint{}, struct{}{})
+		seq := 0
+		for ch := range subscribers {
+			if ch == nil {
+				if seq != 0 {
+					t.Fatal("nil channel did not sort first")
+				}
+				continue
+			}
+			ch <- seq
+			seq++
+		}
+		if seq != len(channels) {
+			t.Fatalf("broadcast to %d subscribers", seq)
+		}
+		seq = 0
+		boxed.Range(func(k, v any) bool {
+			out := k.(endpoint).Out
+			if out == nil {
+				if seq != 0 {
+					t.Fatal("boxed nil channel did not sort first")
+				}
+				return true
+			}
+			out <- seq
+			seq++
+			return true
+		})
+		if seq != len(channels) {
+			t.Fatalf("boxed broadcast to %d subscribers", seq)
+		}
+		for i, ch := range channels {
+			if a, b := <-ch, <-ch; a != i || b != i {
+				t.Fatalf("subscriber %d received broadcast positions %d and %d", i, a, b)
+			}
+		}
+	})
+}

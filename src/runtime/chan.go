@@ -103,6 +103,17 @@ func makechan64(t *chantype, size int64) *hchan {
 
 var chanSerialNumber atomic.Int64
 
+// Simulation maps use the same immutable creation order as select.
+// A nil channel sorts before any allocated channel.
+//
+//go:linkname maps_channelOrder internal/runtime/maps.channelOrder
+func maps_channelOrder(c *hchan) uintptr {
+	if c == nil {
+		return 0
+	}
+	return c.determkey
+}
+
 func makechan(t *chantype, size int) *hchan {
 	elem := t.Elem
 

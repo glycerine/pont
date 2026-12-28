@@ -21,6 +21,9 @@ func EnableLateSimulation() { lateSimulation = true }
 //go:linkname inBubble
 func inBubble() bool
 
+//go:noescape
+func channelOrder(c unsafe.Pointer) uintptr
+
 // LateSimulation reports whether map layout depends on pre-simulation state.
 func LateSimulation() bool {
 	// Unseeded bubbles keep the process hash keys. Even maps created
@@ -365,13 +368,17 @@ func compareBox(a, b any) int {
 		if t.Hash != u.Hash {
 			return compareScalar(t.Hash, u.Hash)
 		}
-		if c := compareScalar(typeString(t), typeString(u)); c != 0 {
-			return c
-		}
+		// Even if both metadata fields collide, never interpret one
+		// concrete type's data using another type's layout.
+		return compareScalar(typeString(t), typeString(u))
 	}
-	// A direct interface holds the pointer itself, not its address.
-	if t == nil || t.IsDirectIface() {
+	if t == nil {
 		return 0
+	}
+	// A direct interface stores a single pointer word inline. A channel
+	// can also be wrapped in a one-field struct or a one-element array.
+	if t.IsDirectIface() {
+		return compareValue(t, unsafe.Pointer(&x.Data), unsafe.Pointer(&y.Data))
 	}
 	return compareValue(t, x.Data, y.Data)
 }
@@ -393,7 +400,10 @@ func compareValue(t *abi.Type, p, q unsafe.Pointer) int {
 		return 0
 	}
 	switch t.Kind() {
-	case abi.Pointer, abi.UnsafePointer, abi.Chan:
+	case abi.Chan:
+		a, b := channelOrder(*(*unsafe.Pointer)(p)), channelOrder(*(*unsafe.Pointer)(q))
+		return compareScalar(uint64(a), uint64(b))
+	case abi.Pointer, abi.UnsafePointer:
 		return 0
 	case abi.Interface:
 		return compareBox(interfaceBox(t, p), interfaceBox(t, q))

@@ -6,7 +6,7 @@ Go version and compatibility defaults.
 ```sh
 tmp=$(mktemp -d)
 (cd src && taskset -c 0-7 ../bin/go test -onethread -c -o "$tmp/runtime.test" runtime)
-taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(Bubble.*|LateMap.*|MapLayout|IdentityMutation|MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCCallback.*|GCResume|GCResumeAfterReset|Scavenger)$'
+taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(Bubble.*|LateMap.*|RouteReplay|SubscriberReplay|MapLayout|IdentityMutation|MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCCallback.*|GCResume|GCResumeAfterReset|Scavenger)$'
 taskset -c 0-7 python3 misc/dsim/replay.py "$tmp/runtime.test"
 (cd src && taskset -c 0-7 ../bin/go test -onethread -count=1 -timeout=7s ../misc/dsim/rpc_test.go)
 taskset -c 0-7 lean misc/dsim/SimulationQueue.lean
@@ -83,25 +83,32 @@ varies between processes. Replacing that state would break existing maps.
 
 In late-entry mode with `-onethread`, range snapshots and sorts scalar
 keys, arrays and structs composed of supported fields, including named
-types. Empty-interface maps and `sync.Map.Range` can mix these types and
-nil. Comparisons ignore padding and blank fields. Signed integers and
+types. Interface keys with or without methods can mix concrete types
+and nil. This also works for interfaces inside structs and arrays, and for
+`sync.Map.Range`. Comparisons ignore padding and blank fields. Signed integers and
 floating-point components use unsigned bit order.
 
-Two cases need special handling even with a startup seed.
+Three cases need special handling even with a startup seed.
 
-* For top-level pointer and channel keys, the runtime orders entries by
-  their associated values when these are distinct and orderable. Stable
-  IDs work well. Changing the IDs can change the next traversal order.
-  The runtime never follows a pointer to inspect the target.
+* Channel keys use the same creation order as `select` uses for locking.
+  A nil channel sorts first among channels of the same type. Replaying
+  a subscriber set requires reproducible relative channel creation order.
+* For keys containing pointers, the runtime ignores addresses and compares
+  the remaining fields. For example, distinct simulated deadlines in a
+  `map[time.Time]struct{}` can be ordered by their timestamps. When keys
+  still tie, the associated values must be distinct and orderable within
+  that group. Stable integer IDs work well for `map[*Node]int`. The
+  runtime never follows a user pointer to inspect its target.
 * A NaN key never compares equal to itself. Entries with such keys retain
   their observed values to distinguish repeated bit patterns. Built-in map
   iteration stops when the map is cleared. For keys that compare equal
   to themselves, the iterator looks up each value again to see updates
   and deletions.
 
-Unsupported types, nested pointers and ties between pointer or channel
-values fall back to native order and can vary between processes. A
-numeric key derived from a process address can also vary between runs.
+Unresolved pointer ties, keys combining a NaN with a pointer or channel,
+and unsupported values needed for tie breaking cause the entire traversal
+to fall back to native order. Numeric keys derived from process addresses
+can also vary between runs.
 
 Snapshots cost O(n) extra space and O(n log n) time, even with an early
 exit. Startup-seeded integer and string maps keep native traversal.
@@ -109,7 +116,8 @@ exit. Startup-seeded integer and string maps keep native traversal.
 to decide whether a snapshot is needed. Startup and late-entry modes
 can produce different orders for the same seed.
 
-`TestDsimLateMapReplay` compares independent processes.
+`TestDsimLateMapReplay` and `TestDsimRouteReplay` compare independent processes.
+`TestDsimSubscriberReplay` checks broadcast order through both map types.
 `TestDsimMapLayout` varies allocation layout and unrelated random draws.
 `TestDsimIdentityMutation`, `TestDsimLateMapSnapshotGC` and
 `TestDsimLateMapMutation` exercise updates, growth, clear and GC.
