@@ -9,27 +9,19 @@ if [ ! -f make.bash ]; then
 	exit 1
 fi
 
-# jea: to solve the build failures that complain:
-#         error obtaining VCS status: exit status 128
-#         Use -buildvcs=false to disable VCS stamping.
-#
-# you must run all.bash after setting TMPDIR (in the shell where
-# you are about to run ./all.bash) to a directory that
-# does not cross filesystem boundaries (with respect to GOROOT)
-# so git stays happy.
-# Also, this TMPDIR must not be inside GOROOT as shown by "go env".
-#
-# cd go/src # the directory where all.bash resides.
-# export TMPDIR="$(cd ../.. && pwd)/go-tmp" ## must not be inside GOROOT
-# mkdir -p "$TMPDIR"
-# echo "set TMPDIR to $TMPDIR"
-# ./all.bash
+# Keep PWD consistent with the GOROOT inferred from the go executable.
+# A symlinked checkout can otherwise make nested builds treat even unsafe
+# as a package outside the standard library.
+cd -P .
 
-# Keep build/test scratch dirs on the same filesystem as the repo.
-# Without this, t.TempDir() can land on a different mount (e.g. /tmp),
-# and git's upward directory walk hits a filesystem boundary, producing
-# "error obtaining VCS status: exit status 128" in tests that shell out
-# to git from a temp build dir (see cmd/cgo/internal/testerrors/ptr_test.go).
+# Several tests build temporary modules with VCS stamping enabled. If the
+# default temp directory contains a .git marker, cmd/go can pick up unrelated
+# repository metadata. Honor an explicit TMPDIR outside that tree.
+if [[ -z ${TMPDIR:-} && -e /tmp/.git ]]; then
+	ponttmp=$(mktemp -d "$(cd ../.. && pwd)/pontbuild.XXXXXXXX")
+	export TMPDIR="$ponttmp"
+	trap 'rmdir "$ponttmp" 2>/dev/null || true' EXIT
+fi
 
 . ./make.bash "$@" --no-banner
 bash run.bash "$@" --no-rebuild

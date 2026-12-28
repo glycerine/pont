@@ -440,21 +440,20 @@ func (check *Checker) _Delete(z *operand, call *ast.CallExpr) {
 		return
 	}
 
-	if nargs == 1 && underIs(x.typ(), func(u Type) bool {
+	if underIs(x.typ(), func(u Type) bool {
 		_, ok := u.(*Chan)
 		return ok
 	}) {
+		if !check.argCount(call, nargs, 1, false) {
+			check.use(call.Args[1:]...)
+			return
+		}
 		z.mode_ = novalue
 		if check.recordTypes() {
 			check.recordBuiltinType(call.Fun, makeSig(nil, x.typ()))
 		}
 		return
 	}
-	if !check.argCount(call, nargs, 2, false) {
-		check.use(call.Args[1:]...)
-		return
-	}
-
 	// map_ must be a map type or a type parameter describing map types.
 	// The key cannot be a type parameter for now.
 	map_ := x.typ()
@@ -462,7 +461,7 @@ func (check *Checker) _Delete(z *operand, call *ast.CallExpr) {
 	if !underIs(map_, func(u Type) bool {
 		map_, _ := u.(*Map)
 		if map_ == nil {
-			check.errorf(x, InvalidDelete, invalidArg+"%s is not a map", x)
+			check.errorf(x, InvalidDelete, invalidArg+"%s is not a map or channel", x)
 			return false
 		}
 		if key != nil && !Identical(map_.key, key) {
@@ -475,6 +474,11 @@ func (check *Checker) _Delete(z *operand, call *ast.CallExpr) {
 		check.use(call.Args[1:]...)
 		return
 	}
+	if !check.argCount(call, nargs, 2, false) {
+		check.use(call.Args[1:]...)
+		return
+	}
+
 	if args == nil {
 		// call.ArgList[1] could be a generic function value
 		check.genericExpr(newTarget(key, "argument to delete"), x, call.Args[1])

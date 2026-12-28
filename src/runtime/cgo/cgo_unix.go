@@ -7,6 +7,7 @@
 package cgo
 
 import (
+	"internal/goexperiment"
 	"internal/goos"
 	"internal/runtime/atomic"
 	"internal/runtime/sys"
@@ -403,8 +404,11 @@ func cgoInit(g *g, _ uintptr, tlsg, tlsbase uintptr) {
 		cgoInitTLS(tlsg, tlsbase)
 	}
 	asmcgocallNoG(uintptr(libc_sigfillset), uintptr(unsafe.Pointer(&fullSigset)), 0, 0, 0, 0, 0)
-	lo, _ := cgoGetStackBound()
-	g.stacklo = lo
+	// Pont switches to its own g0 stack before cgo initialization.
+	// pthread reports the original launcher stack in this mode.
+	if !goexperiment.Onethread {
+		g.stacklo, _ = cgoGetStackBound()
+	}
 	if g.stacklo >= g.stackhi {
 		cgoFatal("runtime/cgo: bad stack bounds\n\x00")
 	}

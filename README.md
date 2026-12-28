@@ -647,16 +647,17 @@ LICENSE: BSD-3 clause, same as Go. See the LICENSE file.
 
 # installation
 
-This Github repository is a fork of the Go language
-v1.26.4 source code.
+This version of Pont is based on Go 1.28rc1. Building from source requires
+a bootstrap toolchain at Go 1.26.0 or later. Set `GOROOT_BOOTSTRAP` to its
+installation directory and run the full build and tests from `src`.
 
-Check out the `pont` branch to build Pont.
+```sh
+cd src
+GOROOT_BOOTSTRAP=/usr/local/go1.27.5 ./all.bash
+```
 
-[Follow the usual build from source directions](https://go.dev/doc/install/source), and 
-run ./all.bash from the src/ directory. 
-
-https://github.com/glycerine/pont/tree/pont
-
+For [single-thread simulation tests](misc/dsim/README.md), use the resulting
+`../bin/go` with `-onethread`.
 
 # FAQ
 
