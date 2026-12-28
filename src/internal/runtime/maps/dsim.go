@@ -17,6 +17,7 @@ func Replay() bool {
 	return simulationMode || goexperiment.BubbleReplay && inBubble()
 }
 
+//go:linkname traversalRand
 func traversalRand() uint64
 
 // Shuffle only after restoring insertion order, never using the absolute
