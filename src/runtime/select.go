@@ -128,7 +128,7 @@ func block() {
 // ordinal position of its respective select{recv,send,default} call.
 // Also, if the chosen scase was a receive operation, it reports whether
 // a value was received.
-func selectgo(cas0 *scase, order0 *uint16, pc0 *uintptr, nsends, nrecvs int, block bool) (int, bool) {
+func selectgo(cas0 *scase, order0 *uint16, pc0 *uintptr, nsends, nrecvs, nsticky int, block bool) (int, bool) {
 	gp := getg()
 	if debugSelect {
 		print("select: cas0=", cas0, "\n")
@@ -140,6 +140,7 @@ func selectgo(cas0 *scase, order0 *uint16, pc0 *uintptr, nsends, nrecvs int, blo
 	order1 := (*[1 << 17]uint16)(unsafe.Pointer(order0))
 
 	ncases := nsends + nrecvs
+	stickyStart := ncases - nsticky // compiler groups sticky receives last
 	scases := cas1[:ncases:ncases]
 	pollorder := order1[:ncases:ncases]
 	lockorder := order1[ncases:][:ncases:ncases]
@@ -296,6 +297,10 @@ retry:
 		c = cas.c
 
 		if casi >= nsends {
+			if casi >= stickyStart && c.closed != 0 {
+				selunlock(scases, lockorder)
+				panic(plainError("sticky-receive on closed channel would violate the immutability of the final channel value"))
+			}
 			wg = c.sendq.dequeue()
 			if wg != nil {
 				goto recv
@@ -341,6 +346,7 @@ retry:
 		wg := acquireWaitingG(waitingGTypeChan)
 		wg.g = gp
 		wg.isSelect = true
+		wg.stickyrecv = casi >= stickyStart
 		// No stack splits between assigning elem and enqueuing
 		// wg on gp.waiting where copystack can find it.
 		wg.elem.set(cas.elem)
@@ -485,10 +491,10 @@ bufrecv:
 	if cas.elem != nil {
 		typedmemmove(c.elemtype, cas.elem, qp)
 	}
-	// implement <- receive of sticky in select
-	const isStickyRecv = false
-
-	if c.sticky == 0 || c.sticky-1 != c.recvx || isStickyRecv {
+	if casi >= stickyStart && c.sticky == c.recvx+1 {
+		c.sticky = 0
+	}
+	if c.sticky == 0 || c.sticky-1 != c.recvx {
 		typedmemclr(c.elemtype, qp)
 		c.recvx++
 		if c.recvx == c.dataqsiz {
@@ -522,7 +528,7 @@ bufsend:
 
 recv:
 	// can receive from sleeping sender (wg)
-	recv(c, wg, cas.elem, func() { selunlock(scases, lockorder) }, 2, false)
+	recv(c, wg, cas.elem, func() { selunlock(scases, lockorder) }, 2, casi >= stickyStart)
 	if debugSelect {
 		print("syncrecv: cas0=", cas0, " c=", c, "\n")
 	}
@@ -649,7 +655,7 @@ func reflect_rselect(cases []runtimeSelect) (int, bool) {
 		pc0 = &pcs[0]
 	}
 
-	chosen, recvOK := selectgo(&sel[0], &order[0], pc0, nsends, nrecvs, dflt == -1)
+	chosen, recvOK := selectgo(&sel[0], &order[0], pc0, nsends, nrecvs, 0, dflt == -1)
 
 	// Translate chosen back to caller's ordering.
 	if chosen < 0 {

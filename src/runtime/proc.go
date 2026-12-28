@@ -579,7 +579,7 @@ func releaseWaitingG(wg *waitingG) {
 		throw("runtime: waitingG with non-nil c")
 	}
 	// A later select can reuse this record for an ordinary channel operation.
-	wg.stickysend, wg.finalsend = false, false
+	wg.sendKind = sendRegular
 	wg.stickyrecv, wg.piperecv = false, false
 	wg.typ = waitingGTypeNone
 	gp := getg()
@@ -1003,7 +1003,9 @@ func schedinit() {
 	lock(&sched.lock)
 	sched.lastpoll.Store(nanotime())
 	var procs int32
-	if goexperiment.Onethread {
+	// Match GOMAXPROCS even when the host passes a higher value at startup.
+	// WebAssembly has no newosproc implementation.
+	if goexperiment.Onethread || GOARCH == "wasm" || GOARCH == "wasm32" {
 		procs = 1
 		sched.customGOMAXPROCS = true
 	} else if n, err := strconv.ParseInt(gogetenv("GOMAXPROCS"), 10, 32); err == nil && n > 0 {

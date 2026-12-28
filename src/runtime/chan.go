@@ -497,8 +497,11 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr, sticky,
 	// No stack splits between assigning elem and enqueuing mywg
 	// on gp.waiting where copystack can find it.
 	mywg.elem.set(ep)
-	mywg.stickysend = sticky
-	mywg.finalsend = final
+	if final {
+		mywg.sendKind = sendFinal
+	} else if sticky {
+		mywg.sendKind = sendSticky
+	}
 
 	mywg.waitlink = nil
 	mywg.g = gp
@@ -640,7 +643,15 @@ func chansendHelperFirstSticky(c *hchan, ep unsafe.Pointer, block, final bool) (
 	// Copy same code from below. (jea)TODO: separate
 	// sticky logic into a separate chansendSticky()?
 
-	// Space is available in the channel buffer. Enqueue the element to send.
+	// A parked sticky receiver consumes the new value immediately. Hand it
+	// off under the channel lock without leaving a second copy in the buffer.
+	// Final values must stay available on the closed channel.
+	wg := c.recvq.dequeue()
+	if wg != nil && wg.stickyrecv && !final && c.qcount == 0 {
+		send(c, wg, ep, func() { unlock(&c.lock) }, 3)
+		return true, false
+	}
+
 	qp := chanbuf(c, c.sendx)
 	if raceenabled {
 		racenotify(c, c.sendx, nil)
@@ -667,20 +678,7 @@ func chansendHelperFirstSticky(c *hchan, ep unsafe.Pointer, block, final bool) (
 		//println("chansendHelperFirstSticky(): c.final = ", c.final)
 	}
 
-	// (jea) note: checking if c.qcount == 1 (was 0) is not a reliable way
-	// of knowing that you have no receivers; empirically
-	// the top level invariant does not hold here.
-	// When we tried to rely on that, we got spurious
-	// deadlocks in simple (test/sticky3.go) code.
-
-	if wg := c.recvq.dequeue(); wg != nil {
-		//println("Found a waiting receiver.")
-
-		// They should get the next read in the queue,
-		// which is not us, because the we know here
-		// that the queue was not empty before we came.
-
-		// 3 calls to send() including select.go:529
+	if wg != nil {
 		send(c, wg, ep, func() { unlock(&c.lock) }, 3) // call B to send()
 		return
 	}
@@ -1279,7 +1277,7 @@ func recv(c *hchan, wg *waitingG, ep unsafe.Pointer, unlockf func(), skip int, s
 
 		if c.sticky > 0 {
 			// we have a sticky value somewhere in the queue.
-			finalSend := wg.finalsend
+			finalSend := wg.sendKind == sendFinal
 			if finalSend {
 				if c.closed == 0 {
 					c.closed = 1
@@ -1298,9 +1296,8 @@ func recv(c *hchan, wg *waitingG, ep unsafe.Pointer, unlockf func(), skip int, s
 				// Note: stickyrecv only matters for these
 				// next two cases -- when the sticky value
 				// is at the head. Otherwise it is just
-				// like a regular receive. In fact it negatives
-				// the wg.stickysend.
-				stickySend := wg.stickysend
+				// like a regular receive.
+				stickySend := wg.sendKind != sendRegular
 				if stickySend && stickyrecv {
 					//println("recv: no more sticky wickets: stickyrecv true")
 					stickySend = false

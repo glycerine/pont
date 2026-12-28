@@ -29,6 +29,8 @@ func (b *builder) stmt(_s ast.Stmt) {
 start:
 	switch s := _s.(type) {
 	case *ast.BadStmt,
+		*ast.SendStmtSticky,
+		*ast.SendStmtFinal,
 		*ast.SendStmt,
 		*ast.IncDecStmt,
 		*ast.GoStmt,

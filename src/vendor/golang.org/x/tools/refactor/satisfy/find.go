@@ -563,6 +563,14 @@ func (f *Finder) expr(e ast.Expr) types.Type {
 	return tv.Type
 }
 
+func (f *Finder) send(channel, value ast.Expr) {
+	ch := f.expr(channel)
+	val := f.expr(value)
+	if c := hasUnderlyingTermOf[*types.Chan](ch); c != nil {
+		f.assign(c.Elem(), val)
+	}
+}
+
 func (f *Finder) stmt(s ast.Stmt) {
 	switch s := s.(type) {
 	case *ast.BadStmt,
@@ -585,11 +593,11 @@ func (f *Finder) stmt(s ast.Stmt) {
 		f.expr(s.X)
 
 	case *ast.SendStmt:
-		ch := f.expr(s.Chan)
-		val := f.expr(s.Value)
-		if c := hasUnderlyingTermOf[*types.Chan](ch); c != nil {
-			f.assign(c.Elem(), val)
-		}
+		f.send(s.Chan, s.Value)
+	case *ast.SendStmtSticky:
+		f.send(s.Chan, s.Value)
+	case *ast.SendStmtFinal:
+		f.send(s.Chan, s.Value)
 
 	case *ast.IncDecStmt:
 		f.expr(s.X)

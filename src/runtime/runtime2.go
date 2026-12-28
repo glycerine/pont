@@ -395,6 +395,15 @@ func (p *maybeTraceableChan) get() *hchan {
 // used with.
 type waitingGType uint8
 
+// A final send is always sticky, so these three states fit in one byte.
+type chanSendKind uint8
+
+const (
+	sendRegular chanSendKind = iota
+	sendSticky
+	sendFinal
+)
+
 const (
 	waitingGTypeNone waitingGType = iota
 
@@ -430,8 +439,7 @@ type waitingG struct {
 	// For semaphores, all fields are only accessed when holding a semaRoot
 	// lock.
 
-	stickysend bool
-	finalsend  bool
+	sendKind   chanSendKind
 	stickyrecv bool
 	piperecv   bool
 

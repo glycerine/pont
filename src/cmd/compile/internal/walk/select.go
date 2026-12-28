@@ -43,6 +43,7 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 	// convert case value arguments to addresses.
 	// this rewrite is used by both the general code and the next optimization.
 	var dflt *ir.CommClause
+	nsticky := 0
 	for _, cas := range cases {
 		ir.SetPos(cas)
 		n := cas.Comm
@@ -79,6 +80,7 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 				n.Lhs[0] = typecheck.Expr(w.curfunc, n.Lhs[0])
 			}
 			cas.StickyRecv = true
+			nsticky++
 
 		case ir.OSELRECV2_PIPE:
 			n := n.(*ir.AssignListStmt)
@@ -216,6 +218,7 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 	}
 
 	// register cases
+	stickyLeft := nsticky
 	for _, cas := range cases {
 		ir.SetPos(cas)
 
@@ -237,29 +240,19 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 			nsends++
 			c = n.Chan
 			elem = n.Value
-		case ir.OSELRECV2:
+		case ir.OSELRECV2, ir.OSELRECV2_PIPE, ir.OSELRECV2_STICKY:
 			n := n.(*ir.AssignListStmt)
-			nrecvs++
-			i = ncas - nrecvs
-			recv := n.Rhs[0].(*ir.UnaryExpr)
-			c = recv.X
+			// Keep sticky receives in a suffix so ordinary selects retain
+			// their two-pointer scase and need no per-case metadata.
+			if n.Op() == ir.OSELRECV2_STICKY {
+				i = ncas - stickyLeft
+				stickyLeft--
+			} else {
+				nrecvs++
+				i = ncas - nsticky - nrecvs
+			}
+			c = n.Rhs[0].(*ir.UnaryExpr).X
 			elem = n.Lhs[0]
-		case ir.OSELRECV2_STICKY:
-			n := n.(*ir.AssignListStmt)
-			nrecvs++
-			i = ncas - nrecvs
-			recv := n.Rhs[0].(*ir.UnaryExpr)
-			c = recv.X
-			elem = n.Lhs[0]
-			cas.StickyRecv = true
-		case ir.OSELRECV2_PIPE:
-			n := n.(*ir.AssignListStmt)
-			nrecvs++
-			i = ncas - nrecvs
-			recv := n.Rhs[0].(*ir.UnaryExpr)
-			c = recv.X
-			elem = n.Lhs[0]
-			cas.PipeRecv = true
 		}
 
 		casorder[i] = cas
@@ -283,7 +276,8 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 			init = append(init, r)
 		}
 	}
-	if nsends+nrecvs != ncas {
+	nrecvs += nsticky
+	if nsends+nrecvs != ncas || stickyLeft != 0 {
 		base.Fatalf("walkSelectCases: miscount: %v + %v != %v", nsends, nrecvs, ncas)
 	}
 
@@ -295,7 +289,7 @@ func (w *walkState) walkSelectCases(cases []*ir.CommClause) []ir.Node {
 	r.Lhs = []ir.Node{chosen, recvOK}
 	fn := typecheck.LookupRuntime("selectgo")
 	var fnInit ir.Nodes
-	r.Rhs = []ir.Node{w.mkcall1(fn, fn.Type().ResultsTuple(), &fnInit, bytePtrToIndex(w.curfunc, selv, 0), bytePtrToIndex(w.curfunc, order, 0), pc0, ir.NewInt(base.Pos, int64(nsends)), ir.NewInt(base.Pos, int64(nrecvs)), ir.NewBool(base.Pos, dflt == nil))}
+	r.Rhs = []ir.Node{w.mkcall1(fn, fn.Type().ResultsTuple(), &fnInit, bytePtrToIndex(w.curfunc, selv, 0), bytePtrToIndex(w.curfunc, order, 0), pc0, ir.NewInt(base.Pos, int64(nsends)), ir.NewInt(base.Pos, int64(nrecvs)), ir.NewInt(base.Pos, int64(nsticky)), ir.NewBool(base.Pos, dflt == nil))}
 	init = append(init, fnInit...)
 	init = append(init, typecheck.Stmt(w.curfunc, r))
 

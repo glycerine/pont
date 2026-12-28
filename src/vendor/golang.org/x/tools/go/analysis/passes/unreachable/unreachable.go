@@ -88,6 +88,8 @@ func (d *deadState) findLabels(stmt ast.Stmt) {
 		*ast.GoStmt,
 		*ast.IncDecStmt,
 		*ast.ReturnStmt,
+		*ast.SendStmtSticky,
+		*ast.SendStmtFinal,
 		*ast.SendStmt:
 		// no statements inside
 
@@ -221,6 +223,8 @@ func (d *deadState) findDead(stmt ast.Stmt) {
 		*ast.EmptyStmt,
 		*ast.GoStmt,
 		*ast.IncDecStmt,
+		*ast.SendStmtSticky,
+		*ast.SendStmtFinal,
 		*ast.SendStmt:
 		// no control flow
 
