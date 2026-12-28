@@ -20,20 +20,8 @@ import (
 )
 
 func TestDsimFixedHeap(t *testing.T) {
-	if os.Getenv("GO_DSIM_TEST_CHILD") == t.Name() {
-		if runtime.RandomizeHeapBase() {
-			t.Fatal("heap base randomization is still enabled")
-		}
-		return
-	}
-	if !runtime.RandomizeHeapBase() {
-		t.Skip("heap already fixed")
-	}
-	testenv.MustHaveExec(t)
-	cmd := testenv.CleanCmdEnv(testenv.Command(t, os.Args[0], "-test.run=^"+t.Name()+"$"))
-	cmd.Env = append(cmd.Env, "GO_DSIM_TEST_CHILD="+t.Name(), "GO_DSIM_FIXED_HEAP=1")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%v: %s", err, out)
+	if runtime.RandomizeHeapBase {
+		t.Fatal("heap base randomization is still enabled")
 	}
 }
 
@@ -90,18 +78,29 @@ func TestDsimPointerOrder(t *testing.T) {
 			set[&nodes[i]] = struct{}{}
 		}
 		runtime.GC()
-		seeded := os.Getenv("GO_DSIM_MAP_ORDER") == "seeded"
+
 		replay := func(seed uint64) (traces [][]int) {
+			// Replay the same stream on a dense reference map to verify
+			// insertion history independently of slot layout and key type.
+			ref := make(map[int]struct{}, n)
+			for i := range n {
+				ref[i] = struct{}{}
+			}
+			var orders [][]int
 			runtime.ResetDsimSeed(seed)
 			synctest.Test(t, func(t *testing.T) {
-				check := func(name string, got, expected []int) {
-					traces = append(traces, got)
-					if seeded {
-						got = slices.Clone(got)
-						slices.Sort(got)
-						expected = slices.Clone(expected)
-						slices.Sort(expected)
+				for range 8 {
+					orders = append(orders, slices.Collect(maps.Keys(ref)))
+				}
+			})
+			runtime.ResetDsimSeed(seed)
+			synctest.Test(t, func(t *testing.T) {
+				check := func(name string, got, inserted []int) {
+					expected := make([]int, n)
+					for i, j := range orders[len(traces)] {
+						expected[i] = inserted[j]
 					}
+					traces = append(traces, got)
 					if !slices.Equal(got, expected) {
 						t.Errorf("%s: got %d keys starting %v, want %v", name, len(got), got[:min(5, len(got))], expected[:5])
 					}
@@ -131,12 +130,10 @@ func TestDsimPointerOrder(t *testing.T) {
 			return
 		}
 		first := replay(42)
-		if seeded {
-			second, third := replay(42), replay(43)
-			for i := range first {
-				if !slices.Equal(first[i], second[i]) || slices.Equal(first[i], third[i]) || slices.Equal(first[i], first[(i+4)%8]) {
-					t.Fatalf("trace %d failed seeded replay or exploration", i)
-				}
+		second, third := replay(42), replay(43)
+		for i := range first {
+			if !slices.Equal(first[i], second[i]) || slices.Equal(first[i], third[i]) || slices.Equal(first[i], first[(i+4)%8]) {
+				t.Fatalf("trace %d failed seeded replay or exploration", i)
 			}
 		}
 		for _, trace := range first {
@@ -145,28 +142,25 @@ func TestDsimPointerOrder(t *testing.T) {
 		return
 	}
 	testenv.MustHaveExec(t)
-	for _, mode := range []string{"", "insertion", "seeded"} {
-		t.Run("order="+mode, func(t *testing.T) {
-			run := func() []byte {
-				cmd := testenv.CleanCmdEnv(testenv.Command(t, os.Args[0], "-test.run=^TestDsimPointerOrder$"))
-				cmd.Env = append(cmd.Env, "GO_DSIM_TEST_CHILD=TestDsimPointerOrder", "GO_DSIM_SEED=", "GO_DSIM_MAP_ORDER="+mode)
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Fatalf("%v: %s", err, out)
-				}
-				return out
-			}
-			if !bytes.Equal(run(), run()) {
-				t.Fatal("fresh processes diverged")
-			}
-		})
+
+	run := func() []byte {
+		cmd := testenv.CleanCmdEnv(testenv.Command(t, os.Args[0], "-test.run=^TestDsimPointerOrder$"))
+		cmd.Env = append(cmd.Env, "GO_DSIM_TEST_CHILD=TestDsimPointerOrder", "GO_DSIM_SEED=")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return out
+	}
+	if !bytes.Equal(run(), run()) {
+		t.Fatal("fresh processes diverged")
 	}
 }
 
 // Check fast scalar assignment paths, including promotion from a small
-// map with a hole. The iteration policy is chosen before map creation.
+// map with a hole. Compare with a map built in the expected final order.
 func TestDsimInsertionOrder(t *testing.T) {
-	if !dsimChild(t, "42", "GO_DSIM_MAP_ORDER=insertion") {
+	if !dsimChild(t, "42") {
 		return
 	}
 	checkInsertionOrder(t, func(i int) uint32 { return uint32(i) })
@@ -188,24 +182,25 @@ func checkInsertionOrder[K comparable](t *testing.T, key func(int) K) {
 	for i := range 128 {
 		m[key(i)] = i
 	}
-	pos := 0
-	for _, v := range m {
-		want := pos
-		if pos < 5 {
-			want = [5]int{0, 2, 3, 4, 1}[pos]
+	ref := make(map[int]int, 128)
+	for i := range 128 {
+		v := i
+		if i < 5 {
+			v = [5]int{0, 2, 3, 4, 1}[i]
 		}
-		if v != want {
-			t.Fatalf("%T entry %d: got %d, want %d", m, pos, v, want)
-		}
-		pos++
+		ref[i] = v
 	}
-	if pos != 128 {
-		t.Fatalf("%T: saw %d entries", m, pos)
+	runtime.ResetDsimSeed(42)
+	want := slices.Collect(maps.Values(ref))
+	runtime.ResetDsimSeed(42)
+	got := slices.Collect(maps.Values(m))
+	if len(got) != 128 || !slices.Equal(got, want) {
+		t.Fatalf("%T: insertion history changed permutation", m)
 	}
 }
 
 func TestDsimPermutationIsolation(t *testing.T) {
-	if !dsimChild(t, "42", "GO_DSIM_MAP_ORDER=seeded") {
+	if !dsimChild(t, "42") {
 		return
 	}
 	m := make(map[int]int)
@@ -228,9 +223,9 @@ func TestDsimPermutationIsolation(t *testing.T) {
 }
 
 // A non-reflexive key cannot be looked up after the snapshot, even
-// using the identical key bits. Keep its value when switching to stamps.
+// using the identical key bits. Preserve its value across the shuffle.
 func TestDsimPointerNaN(t *testing.T) {
-	if !dsimChild(t, "42", "GO_DSIM_MAP_ORDER=") {
+	if !dsimChild(t, "42") {
 		return
 	}
 	type key struct {
@@ -245,22 +240,22 @@ func TestDsimPointerNaN(t *testing.T) {
 		m[k] = []int{i}
 		shared.Store(k, []int{i})
 	}
-	n := 0
+	var seen [64]bool
 	check := func(k key, v []int) {
-		if k.P != &nodes[n] || len(v) != 1 || v[0] != n {
-			t.Fatalf("entry %d: got %v", n, v)
+		if len(v) != 1 || v[0] < 0 || v[0] >= len(nodes) || k.P != &nodes[v[0]] || seen[v[0]] {
+			t.Fatalf("wrong or duplicate entry %v", v)
 		}
-		n++
+		seen[v[0]] = true
 	}
 	for k, v := range m {
 		check(k, v)
 	}
-	if n != len(nodes) {
-		t.Fatalf("map visited %d entries", n)
+	if slices.Contains(seen[:], false) {
+		t.Fatal("map lost entries")
 	}
-	n = 0
+	clear(seen[:])
 	shared.Range(func(k, v any) bool { check(k.(key), v.([]int)); return true })
-	if n != len(nodes) {
-		t.Fatalf("sync.Map visited %d entries", n)
+	if slices.Contains(seen[:], false) {
+		t.Fatal("sync.Map lost entries")
 	}
 }

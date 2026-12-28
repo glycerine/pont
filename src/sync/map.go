@@ -115,7 +115,7 @@ func (m *Map) CompareAndDelete(key, old any) (deleted bool) {
 // Range may be O(N) with the number of elements in the map even if f returns
 // false after a constant number of calls.
 func (m *Map) Range(f func(key, value any) bool) {
-	if goexperiment.Onethread && m.needsSimulationOrder() {
+	if goexperiment.Onethread && maps.Replay() {
 		// Do not hold a lock across callbacks. Recheck each mapping so a
 		// callback can update or delete a key that has yet to be visited.
 		var entries []maps.SimulationEntry
@@ -139,22 +139,4 @@ func (m *Map) Range(f func(key, value any) bool) {
 		return
 	}
 	m.m.Range(f)
-}
-
-func (m *Map) needsSimulationOrder() bool {
-	if maps.LateSimulation() {
-		return true
-	}
-	if !maps.StartupSimulation() {
-		return false
-	}
-	if maps.SimulationOrder() {
-		return true
-	}
-	sensitive := false
-	m.m.Range(func(k, v any) bool {
-		sensitive = maps.LayoutSensitive(k)
-		return !sensitive
-	})
-	return sensitive
 }

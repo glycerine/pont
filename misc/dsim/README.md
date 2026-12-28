@@ -46,7 +46,7 @@ With both flags and no startup seed, bubble streams default to seed zero.
 `runtime.InSimulationMode()` is true inside the bubble. Outside the
 bubble it stays false. Scheduling and synchronous GC apply to the entire
 binary because the run queues and collector are shared. Unseeded bubbles
-use the late-entry map ordering described below. This costs extra space
+use the seeded map ordering described below. This costs extra space
 and CPU for iteration. Host randomness, process hash keys and
 `crypto/rand` retain their normal initialization.
 
@@ -77,68 +77,30 @@ activity, reset, callback-created bubbles and out-of-order completion.
 
 ## Map replay
 
-Set these options before launching an `-onethread` binary. Use `-count=1`
-with `go test` so a cached result cannot hide changes between runs.
+With `-onethread`, simulated built-in maps and `sync.Map.Range` use a
+seeded shuffle. Use `-count=1` to avoid cached test results.
 
 ```sh
-GO_DSIM_SEED=42 GO_DSIM_MAP_ORDER=seeded go test -onethread -tags synctest -count=1 ./...
-GO_DSIM_MAP_ORDER=insertion go test -onethread -tags synctest -count=1 ./...
-GO_DSIM_FIXED_HEAP=1 GO_DSIM_SEED=42 go test -onethread -tags synctest -count=1 ./...
+GO_DSIM_SEED=42 go test -onethread -tags synctest -count=1 ./...
 ```
 
-| `GO_DSIM_MAP_ORDER` | Built-in maps and `sync.Map.Range` during simulation |
-| --- | --- |
-| unset | Preserve the existing key and value ordering rules. Resolve ambiguous traversals by insertion order. |
-| `insertion` | Visit live entries in insertion order, including scalar keys. |
-| `seeded` | Shuffle insertion order on each traversal using a dedicated simulation random stream. |
+Each traversal restores insertion order and then applies a Fisher–Yates
+shuffle. Successive ranges may differ. Replaying the same seed, writes
+and traversal sequence reproduces the permutations. Each bubble has its
+own traversal stream, so host and sibling ranges do not advance it.
+Extra ranges inside the same bubble can change later permutations.
+Resetting the seed restarts the stream. Shuffling leaves timer, select
+and application random draws unchanged.
 
-The seeded policy uses a Fisher–Yates shuffle. Replaying the same seed and
-sequence of traversals reproduces the permutations. Successive traversals
-may differ. Each bubble has a separate stream, so host and sibling ranges
-do not advance it. Extra traversals inside the same bubble can change
-later permutations. Resetting the seed restarts the stream. Shuffling
-does not consume timer, select or application random draws.
+Single-thread builds disable Go's heap base randomization at startup,
+including before a late seed reset. Linux ASLR stays enabled. Address
+hints can fail and allocation history can shift addresses. Map traversal
+uses relative insertion order independently of key addresses and hash
+layout. Numeric keys derived from process addresses can still vary.
 
-`GO_DSIM_FIXED_HEAP=1` disables Go's heap base randomization before arena
-reservation for this process. Linux ASLR stays enabled. Address hints can
-fail, and allocation history can still shift addresses. The ordering
-policies work with heap randomization enabled. Use the fixed heap only
-for simulation diagnostics.
-
-### Default ordering
-
-Prefer setting `GO_DSIM_SEED` before launch. If a process instead enters
-simulation through `runtime.ResetDsimSeed`, its original map hash state
-varies between processes. Replacing that state would break existing maps.
-
-In late-entry mode with `-onethread`, range snapshots and sorts scalar
-keys, arrays and structs composed of supported fields, including named
-types. Interface keys with or without methods can mix concrete types
-and nil. This also works for interfaces inside structs and arrays, and for
-`sync.Map.Range`. Comparisons ignore padding and blank fields. Signed integers and
-floating-point components use unsigned bit order.
-
-Three cases need special handling even with a startup seed.
-
-* Channel keys use the same creation order as `select` uses for locking.
-  A nil channel sorts first among channels of the same type. Replaying
-  a subscriber set requires reproducible relative channel creation order.
-* For keys containing pointers, the runtime ignores addresses and compares
-  the remaining fields. For example, distinct simulated deadlines in a
-  `map[time.Time]struct{}` can be ordered by their timestamps. When keys
-  still tie, the runtime compares their values when possible. Stable
-  integer IDs work well for `map[*Node]int`. The runtime never follows
-  a user pointer to inspect its target.
-* A NaN key never compares equal to itself. Entries with such keys retain
-  their observed values to distinguish repeated bit patterns. Built-in map
-  iteration stops when the map is cleared. For keys that compare equal
-  to themselves, the iterator looks up each value again to see updates
-  and deletions.
-
-Unresolved pointer ties, keys combining a NaN with a pointer or channel,
-and unsupported values needed for tie breaking switch the entire traversal
-to insertion order. Numeric keys derived from process addresses can still
-vary between runs. Replaying insertion order requires reproducible writes.
+Iteration reloads ordinary values to observe updates and deletions.
+Keys containing NaN cannot be retrieved by lookup, so the snapshot
+retains their values. Clearing a built-in map ends its current traversal.
 
 ### Insertion tracking and cost
 
@@ -149,19 +111,13 @@ counter supplies stamps, but only relative order within each map matters.
 The runtime tracks slots without keeping deleted keys or their targets alive.
 
 Small maps use slot order and promote to a table before reusing a hole.
-Tracked tables use eight extra bytes per capacity slot plus a slice header.
-By default the runtime tracks tables whose key type can contain identities,
-interfaces or NaNs. Explicit policies track all tables. Hash-trie entries
-carry one additional 64-bit stamp under `-onethread`.
-
-Snapshots cost O(n) extra space and O(n log n) time, even with an early
-exit. In the default mode, startup-seeded integer and string maps keep native traversal.
-`sync.Map` and maps that can hold NaNs or boxed keys may do an extra scan
-to decide whether a snapshot is needed. Startup and late-entry modes
-can produce different orders for the same seed.
+Each table and its stamps share one allocation. The stamps cost eight
+bytes per capacity slot plus a slice header per table. Hash-trie entries
+carry one extra 64-bit stamp under `-onethread`. Snapshots cost O(n)
+extra space and O(n log n) time, even with an early exit.
 
 `TestDsimLateMapReplay` and `TestDsimRouteReplay` compare independent processes.
-`TestDsimPointerOrder` checks all three policies with late seeding and GC.
+`TestDsimPointerOrder` checks seeded permutations with late seeding and GC.
 `TestDsimInsertionOrder` exercises scalar assignments and
 `TestDsimPermutationIsolation` checks stream isolation.
 `TestDsimSubscriberReplay` checks broadcast order through both map types.

@@ -124,10 +124,9 @@ func TestDsimRouteReplay(t *testing.T) {
 }
 
 // A subscriber set has no unique values to use as ordering tokens. Check
-// that broadcast order follows channel creation, even through an interface.
+// that the same seed replays a broadcast, even through an interface.
 func TestDsimSubscriberReplay(t *testing.T) {
-	// This assertion targets the default stable ordering policy.
-	if !dsimChild(t, "42", "GO_DSIM_MAP_ORDER=") {
+	if !dsimChild(t, "42") {
 		return
 	}
 	synctest.Test(t, func(t *testing.T) {
@@ -145,38 +144,38 @@ func TestDsimSubscriberReplay(t *testing.T) {
 		}
 		subscribers[nil] = struct{}{}
 		boxed.Store(endpoint{}, struct{}{})
+		runtime.ResetDsimSeed(42)
 		seq := 0
+		nilPos := -1
 		for ch := range subscribers {
 			if ch == nil {
-				if seq != 0 {
-					t.Fatal("nil channel did not sort first")
-				}
+				nilPos = seq
 				continue
 			}
 			ch <- seq
 			seq++
 		}
-		if seq != len(channels) {
-			t.Fatalf("broadcast to %d subscribers", seq)
+		if seq != len(channels) || nilPos < 0 {
+			t.Fatal("incomplete broadcast")
 		}
+		runtime.ResetDsimSeed(42)
 		seq = 0
+		boxedNil := -1
 		boxed.Range(func(k, v any) bool {
 			out := k.(endpoint).Out
 			if out == nil {
-				if seq != 0 {
-					t.Fatal("boxed nil channel did not sort first")
-				}
+				boxedNil = seq
 				return true
 			}
 			out <- seq
 			seq++
 			return true
 		})
-		if seq != len(channels) {
-			t.Fatalf("boxed broadcast to %d subscribers", seq)
+		if seq != len(channels) || boxedNil != nilPos {
+			t.Fatal("boxed broadcast changed membership or nil position")
 		}
 		for i, ch := range channels {
-			if a, b := <-ch, <-ch; a != i || b != i {
+			if a, b := <-ch, <-ch; a != b {
 				t.Fatalf("subscriber %d received broadcast positions %d and %d", i, a, b)
 			}
 		}

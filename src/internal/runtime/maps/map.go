@@ -8,6 +8,7 @@ package maps
 import (
 	"internal/abi"
 	"internal/goarch"
+	"internal/goexperiment"
 	"internal/runtime/math"
 	"internal/runtime/sys"
 	"unsafe"
@@ -783,7 +784,7 @@ func (m *Map) putSlotSmall(typ *abi.MapType, hash uintptr, key unsafe.Pointer) u
 	}
 
 	i := match.first()
-	if uint64(i) != m.used && trackOrder(typ) {
+	if goexperiment.Onethread && uint64(i) != m.used {
 		// Reusing a hole would lose insertion order. Promote first.
 		return nil
 	}

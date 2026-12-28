@@ -9,7 +9,7 @@ import "internal/abi"
 
 type tableOrder struct{}
 
-func (*table) initOrder(*abi.MapType)                               {}
-func (*table) cloneOrder()                                          {}
+func newTableStorage(uint64) *table                                 { return new(table) }
+func (*table) copyOrder(*table)                                     {}
 func (*table) stamp(uint64) uint64                                  { return 0 }
 func (*table) record(*abi.MapType, groupReference, uintptr, uint64) {}

@@ -79,11 +79,6 @@ func newTable(typ *abi.MapType, capacity uint64, index int, localDepth uint8) *t
 		capacity = abi.MapGroupSlots
 	}
 
-	t := &table{
-		index:      index,
-		localDepth: localDepth,
-	}
-
 	if capacity > maxTableCapacity {
 		panic("initial table capacity too large")
 	}
@@ -95,6 +90,9 @@ func newTable(typ *abi.MapType, capacity uint64, index int, localDepth uint8) *t
 		panic("rounded-up capacity overflows uint64")
 	}
 
+	t := newTableStorage(capacity)
+	t.index = index
+	t.localDepth = localDepth
 	t.reset(typ, uint16(capacity))
 
 	return t
@@ -106,7 +104,6 @@ func (t *table) reset(typ *abi.MapType, capacity uint16) {
 	groupCount := uint64(capacity) / abi.MapGroupSlots
 	t.groups = newGroups(typ, groupCount)
 	t.capacity = capacity
-	t.initOrder(typ)
 	t.growthLeft = t.maxGrowthLeft()
 
 	for i := uint64(0); i <= t.groups.lengthMask; i++ {
@@ -761,7 +758,7 @@ func (it *Iter) Init(typ *abi.MapType, m *Map) {
 	}
 
 	it.m = m
-	replay := simulationMode || goexperiment.BubbleReplay && inBubble()
+	replay := Replay()
 	if replay {
 		it.entryOffset = 0
 		it.dirOffset = 0
@@ -773,7 +770,7 @@ func (it *Iter) Init(typ *abi.MapType, m *Map) {
 	it.dirIdx = dirIdx
 	it.group = groupSmall
 	if goexperiment.Onethread && replay && m.used > 1 {
-		it.snapshotKeys()
+		it.snapshotEntries()
 	}
 	it.clearSeq = m.clearSeq
 }
@@ -901,10 +898,6 @@ func (it *Iter) Next() {
 
 	if goexperiment.Onethread && it.dirIdx == entrySnapshotDir {
 		it.nextEntrySnapshot()
-		return
-	}
-	if goexperiment.Onethread && it.dirIdx == snapshotDir {
-		it.nextSnapshot()
 		return
 	}
 	if it.dirIdx < 0 {
@@ -1202,7 +1195,7 @@ func (it *Iter) Next() {
 
 			// A replay snapshot needs the exact slot just yielded. Advance
 			// one slot and let the next call skip holes.
-			if goexperiment.Onethread && (simulationMode || goexperiment.BubbleReplay && inBubble()) {
+			if goexperiment.Onethread && Replay() {
 				it.entryIdx++
 				it.key, it.elem = key, elem
 				return
@@ -1386,11 +1379,13 @@ func (s probeSeq) next() probeSeq {
 }
 
 func (t *table) clone(typ *abi.MapType) *table {
-	// Shallow copy the table structure.
-	t2 := new(table)
+	// Copy metadata and give the clone independent insertion stamps.
+	t2 := newTableStorage(uint64(t.capacity))
+	order := t2.tableOrder
 	*t2 = *t
+	t2.tableOrder = order
+	t2.copyOrder(t)
 	t = t2
-	t.cloneOrder()
 
 	// We need to just deep copy the groups.data field.
 	oldGroups := t.groups

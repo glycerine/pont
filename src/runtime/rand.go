@@ -184,12 +184,6 @@ func randinit() {
 		fatal("randinit twice")
 	}
 
-	if goexperiment.Onethread {
-		if getEnvEarly("GO_DSIM_FIXED_HEAP=") == "1" {
-			randomizeHeapBase = false
-		}
-		maps.SetSimulationOrder(getEnvEarly("GO_DSIM_MAP_ORDER="))
-	}
 	seed := &globalRand.seed
 
 	// GO_DSIM_SEED is a decimal seed stored
@@ -623,9 +617,6 @@ func ResetDsimSeed(n uint64) {
 	seedSimulationChoices(n)
 	simulationMode = true
 	maps.SetSimulationMode()
-	if enteringSimulation {
-		maps.EnableLateSimulation()
-	}
 	if goexperiment.Onethread {
 		// findRunnable checks the global queue every tenth tick. Don't
 		// let scheduling before the reset determine the next check.

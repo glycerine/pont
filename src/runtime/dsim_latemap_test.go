@@ -342,8 +342,7 @@ func TestDsimMapLayout(t *testing.T) {
 }
 
 func TestDsimIdentityMutation(t *testing.T) {
-	// This assertion targets the default stable ordering policy.
-	if !dsimChild(t, "42", "GO_DSIM_MAP_ORDER=") {
+	if !dsimChild(t, "42") {
 		return
 	}
 	var nodes [32]int
@@ -353,27 +352,33 @@ func TestDsimIdentityMutation(t *testing.T) {
 		m[&nodes[i]] = i
 		shared.Store(&nodes[i], i)
 	}
-	// Values determine initial order, but callbacks must see later changes.
+	// The first callback mutates all remaining entries. Check against
+	// the permutation from the same seed, including after GC.
+	runtime.ResetDsimSeed(42)
+	var order []*int
+	for k := range m {
+		order = append(order, k)
+	}
 	for pass := range 2 {
+		runtime.ResetDsimSeed(42)
 		seen := 0
 		visit := func(k *int, v int) {
 			if seen == 0 {
-				if k != &nodes[0] || v != 0 {
-					t.Fatalf("pass %d: first value %d", pass, v)
+				if k != order[0] || v < 0 || v >= len(nodes) || k != &nodes[v] {
+					t.Fatalf("pass %d: bad first entry %d", pass, v)
 				}
-				for i := 1; i < len(nodes); i++ {
+				for i := 1; i < len(order); i++ {
+					key := order[i]
 					if i%2 == 0 {
-						delete(m, &nodes[i])
-						shared.Delete(&nodes[i])
+						delete(m, key)
+						shared.Delete(key)
 					} else {
-						m[&nodes[i]] = -i
-						if pass == 1 {
-							shared.Store(&nodes[i], -i)
-						}
+						m[key] = -i
+						shared.Store(key, -i)
 					}
 				}
 				runtime.GC()
-			} else if i := 2*seen - 1; i >= len(nodes) || k != &nodes[i] || v != -i {
+			} else if i := 2*seen - 1; i >= len(order) || k != order[i] || v != -i {
 				t.Fatalf("pass %d: stale entry at %d: %d", pass, seen, v)
 			}
 			seen++
@@ -382,10 +387,11 @@ func TestDsimIdentityMutation(t *testing.T) {
 			for k, v := range m {
 				visit(k, v)
 			}
-		} else {
+			shared.Clear()
 			for i := range nodes {
 				shared.Store(&nodes[i], i)
 			}
+		} else {
 			shared.Range(func(k, v any) bool { visit(k.(*int), v.(int)); return true })
 		}
 		if seen != 17 {

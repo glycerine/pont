@@ -136,7 +136,7 @@ func (m *Map) putSlotSmallFast64(typ *abi.MapType, hash uintptr, key uint64) uns
 	}
 
 	i := match.first()
-	if uint64(i) != m.used && trackOrder(typ) {
+	if goexperiment.Onethread && uint64(i) != m.used {
 		// Reusing a hole would lose insertion order. Promote first.
 		return nil
 	}
@@ -358,7 +358,7 @@ func (m *Map) putSlotSmallFastPtr(typ *abi.MapType, hash uintptr, key unsafe.Poi
 	}
 
 	i := match.first()
-	if uint64(i) != m.used && trackOrder(typ) {
+	if goexperiment.Onethread && uint64(i) != m.used {
 		// Reusing a hole would lose insertion order. Promote first.
 		return nil
 	}
