@@ -19,8 +19,14 @@ cd -P .
 # repository metadata. Honor an explicit TMPDIR outside that tree.
 if [[ -z ${TMPDIR:-} && -e /tmp/.git ]]; then
 	ponttmp=$(mktemp -d "$(cd ../.. && pwd)/pontbuild.XXXXXXXX")
+	readonly ponttmp
 	export TMPDIR="$ponttmp"
-	trap 'rmdir "$ponttmp" 2>/dev/null || true' EXIT
+	cleanup_pont_tmp() {
+		# Module cache directories created by dist tests can be read-only.
+		find "$ponttmp" -type d -exec chmod u+w {} +
+		rm -rf -- "$ponttmp"
+	}
+	trap cleanup_pont_tmp EXIT
 fi
 
 . ./make.bash "$@" --no-banner
