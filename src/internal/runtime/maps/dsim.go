@@ -33,7 +33,7 @@ func StartupSimulation() bool { return simulationMode && !lateSimulation }
 
 // LayoutSensitive reports whether a boxed key can depend on heap addresses
 // or random placement of non-reflexive keys.
-func LayoutSensitive(key any) bool { return identityType(abi.TypeOf(key)) || key != key }
+func LayoutSensitive(key any) bool { return !orderedBox(key) || key != key }
 
 // A distinct directory index lets us reuse the iterator's GC-visible group
 // pointer for the snapshot, preserving the compiler's iterator layout.
@@ -66,16 +66,15 @@ func (it *Iter) snapshotKeys() {
 }
 
 // Keep ordinary startup-seeded maps on the native iteration path. Only
-// inspect entries if their type can actually contain a NaN or boxed key.
+// inspect entries if their type can actually contain a NaN, identity, or boxed key.
 func (it *Iter) hasLayoutSensitiveKey() bool {
 	k := it.typ.Key
-	if !mayContainNaN(k) {
+	if !mayDependOnLayout(k) {
 		return false
 	}
-	emptyInterface := k.Kind() == abi.Interface && k.InterfaceType().NumMethod() == 0
 	scan := *it
 	for scan.Next(); scan.key != nil; scan.Next() {
-		if emptyInterface && identityType(abi.TypeOf(*(*any)(scan.key))) {
+		if !orderedValue(k, scan.key) {
 			return true
 		}
 		if !k.Equal(scan.key, scan.key) {
@@ -85,15 +84,15 @@ func (it *Iter) hasLayoutSensitiveKey() bool {
 	return false
 }
 
-func mayContainNaN(t *abi.Type) bool {
+func mayDependOnLayout(t *abi.Type) bool {
 	switch t.Kind() {
-	case abi.Interface, abi.Float32, abi.Float64, abi.Complex64, abi.Complex128:
+	case abi.Interface, abi.Pointer, abi.UnsafePointer, abi.Chan, abi.Float32, abi.Float64, abi.Complex64, abi.Complex128:
 		return true
 	case abi.Array:
-		return mayContainNaN(t.ArrayType().Elem)
+		return mayDependOnLayout(t.ArrayType().Elem)
 	case abi.Struct:
 		for _, f := range t.StructType().Fields {
-			if !f.Name.IsBlank() && mayContainNaN(f.Typ) {
+			if !f.Name.IsBlank() && mayDependOnLayout(f.Typ) {
 				return true
 			}
 		}
@@ -159,34 +158,25 @@ func identityType(t *abi.Type) bool {
 
 func (it *Iter) snapshotEntries() {
 	kt, et := it.typ.Key, it.typ.Elem
-	identity := identityType(kt)
-	if identity && et.Kind() != abi.Interface && !orderedType(et) {
-		return
-	}
-	if kt.Kind() != abi.Interface && !identity && !orderedType(kt) {
-		return
-	}
-	if kt.Kind() == abi.Interface && kt.InterfaceType().NumMethod() != 0 {
-		return
-	}
 	entries := make([]snapshotEntry, 0, it.m.used)
 	keys := newarray(kt, int(it.m.used))
 	identities := 0
 	scan := *it
 	for scan.Next(); scan.key != nil; scan.Next() {
-		if kt.Kind() == abi.Interface {
-			boxed := *(*any)(scan.key)
-			identity = identityType(abi.TypeOf(boxed))
-			if !identity && !orderedBox(boxed) {
-				return
-			}
+		// A comparable but non-orderable key contains an identity (possibly
+		// nested in a struct or interface). Its value can break ties.
+		// Non-reflexive keys also need their value for iteration after sorting.
+		identity := !orderedValue(kt, scan.key)
+		if identity && !kt.Equal(scan.key, scan.key) {
+			return
 		}
 		e := snapshotEntry{key: add(keys, uintptr(len(entries))*kt.Size_)}
 		typedmemmove(kt, e.key, scan.key)
 		if identity || !kt.Equal(e.key, e.key) {
-			if !orderedValue(et, scan.elem) {
+			if !identity && !orderedValue(et, scan.elem) {
 				return
 			}
+			// Small maps may be stack allocated. Never retain a slot pointer.
 			e.value = newobject(et)
 			typedmemmove(et, e.value, scan.elem)
 		}
@@ -198,11 +188,12 @@ func (it *Iter) snapshotEntries() {
 	}
 	if identities > 0 {
 		ids := entries[:identities]
-		sortKeys(ids, func(a, b snapshotEntry) bool { return compareValue(et, a.value, b.value) < 0 })
-		for i := 1; i < len(ids); i++ {
-			if compareValue(et, ids[i-1].value, ids[i].value) == 0 {
-				return
-			}
+		if !sortIdentities(ids,
+			func(a, b snapshotEntry) int { return compareValue(kt, a.key, b.key) },
+			func(e snapshotEntry) bool { return orderedValue(et, e.value) },
+			func(a, b snapshotEntry) int { return compareValue(et, a.value, b.value) },
+		) {
+			return
 		}
 		// Ordinary lookups must observe updates and deletes after sorting.
 		for i := range ids {
@@ -244,16 +235,13 @@ type SimulationEntry struct{ Key, Value any }
 func SortSimulationEntries(entries []SimulationEntry) bool {
 	identities := 0
 	for i, e := range entries {
-		if identityType(abi.TypeOf(e.Key)) {
-			if !orderedBox(e.Value) {
+		if !orderedBox(e.Key) {
+			if e.Key != e.Key {
 				return false
 			}
 			entries[i], entries[identities] = entries[identities], e
 			identities++
 			continue
-		}
-		if !orderedBox(e.Key) {
-			return false
 		}
 		if e.Key == e.Key {
 			entries[i].Value = nil // reload ordinary values during Range
@@ -262,11 +250,12 @@ func SortSimulationEntries(entries []SimulationEntry) bool {
 		}
 	}
 	ids := entries[:identities]
-	sortKeys(ids, func(a, b SimulationEntry) bool { return compareBox(a.Value, b.Value) < 0 })
-	for i := 1; i < len(ids); i++ {
-		if compareBox(ids[i-1].Value, ids[i].Value) == 0 {
-			return false
-		}
+	if !sortIdentities(ids,
+		func(a, b SimulationEntry) int { return compareBox(a.Key, b.Key) },
+		func(e SimulationEntry) bool { return orderedBox(e.Value) },
+		func(a, b SimulationEntry) int { return compareBox(a.Value, b.Value) },
+	) {
+		return false
 	}
 	for i := range ids {
 		ids[i].Value = nil
@@ -280,31 +269,77 @@ func SortSimulationEntries(entries []SimulationEntry) bool {
 	return true
 }
 
-func orderedBox(v any) bool {
-	t := abi.TypeOf(v)
-	return t == nil || (!t.IsDirectIface() && orderedType(t))
-}
-
-func orderedValue(t *abi.Type, p unsafe.Pointer) bool {
-	if t.Kind() == abi.Interface {
-		return t.InterfaceType().NumMethod() == 0 && orderedBox(*(*any)(p))
+// Ignore addresses when ordering composite keys. Distinct timestamps, for
+// example, can be ordered even though time.Time contains a location pointer.
+// Only ties need a unique, stable value. If a tie remains, keep native iteration.
+func sortIdentities[E any](ids []E, key func(E, E) int, ordered func(E) bool, value func(E, E) int) bool {
+	sortKeys(ids, func(a, b E) bool { return key(a, b) < 0 })
+	for len(ids) > 1 {
+		n := 1
+		for n < len(ids) && key(ids[0], ids[n]) == 0 {
+			n++
+		}
+		if n > 1 {
+			for _, e := range ids[:n] {
+				if !ordered(e) {
+					return false
+				}
+			}
+			sortKeys(ids[:n], func(a, b E) bool { return value(a, b) < 0 })
+			for i := 1; i < n; i++ {
+				if value(ids[i-1], ids[i]) == 0 {
+					return false
+				}
+			}
+		}
+		ids = ids[n:]
 	}
-	return orderedType(t)
+	return true
 }
 
-// Only inspect declared fields. Padding, pointer addresses and the
-// contents of blank fields are not part of Go value equality.
-func orderedType(t *abi.Type) bool {
+// interfaceBox reads a value of the declared interface type t. Interfaces
+// with methods store an itab where an empty interface stores the type.
+func interfaceBox(t *abi.Type, p unsafe.Pointer) any {
+	if t.InterfaceType().NumMethod() == 0 {
+		return *(*any)(p)
+	}
+	x := (*abi.NonEmptyInterface)(p)
+	if x.ITab == nil {
+		return nil
+	}
+	v := abi.EmptyInterface{Type: x.ITab.Type, Data: x.Data}
+	return *(*any)(unsafe.Pointer(&v))
+}
+
+func orderedBox(v any) bool {
+	x := (*abi.EmptyInterface)(unsafe.Pointer(&v))
+	return x.Type == nil || (!x.Type.IsDirectIface() && orderedValue(x.Type, x.Data))
+}
+
+// Check dynamic components before sorting. Never dereference user pointers
+// or include padding or blank fields in the comparison.
+func orderedValue(t *abi.Type, p unsafe.Pointer) bool {
 	switch t.Kind() {
+	case abi.Interface:
+		return orderedBox(interfaceBox(t, p))
 	case abi.Bool, abi.Int, abi.Int8, abi.Int16, abi.Int32, abi.Int64,
 		abi.Uint, abi.Uint8, abi.Uint16, abi.Uint32, abi.Uint64, abi.Uintptr, abi.String,
 		abi.Float32, abi.Float64, abi.Complex64, abi.Complex128:
 		return true
 	case abi.Array:
-		return orderedType(t.ArrayType().Elem)
+		a := t.ArrayType()
+		if t.Size_ == 0 {
+			return true
+		}
+		for i := range a.Len {
+			if !orderedValue(a.Elem, add(p, i*a.Elem.Size_)) {
+				return false
+			}
+		}
+		return true
 	case abi.Struct:
 		for _, f := range t.StructType().Fields {
-			if !f.Name.IsBlank() && !orderedType(f.Typ) {
+			if !f.Name.IsBlank() && !orderedValue(f.Typ, add(p, f.Offset)) {
 				return false
 			}
 		}
@@ -334,7 +369,8 @@ func compareBox(a, b any) int {
 			return c
 		}
 	}
-	if t == nil {
+	// A direct interface holds the pointer itself, not its address.
+	if t == nil || t.IsDirectIface() {
 		return 0
 	}
 	return compareValue(t, x.Data, y.Data)
@@ -357,8 +393,10 @@ func compareValue(t *abi.Type, p, q unsafe.Pointer) int {
 		return 0
 	}
 	switch t.Kind() {
+	case abi.Pointer, abi.UnsafePointer, abi.Chan:
+		return 0
 	case abi.Interface:
-		return compareBox(*(*any)(p), *(*any)(q))
+		return compareBox(interfaceBox(t, p), interfaceBox(t, q))
 	case abi.String:
 		return compareScalar(*(*string)(p), *(*string)(q))
 	case abi.Array:
