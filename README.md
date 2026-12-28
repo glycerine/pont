@@ -2,6 +2,9 @@
 
 * News 2026 December 27: rebased Pont onto go1.28rc1.
 
+Plus we increased the determinism significantly by eliminating
+many cases of internal runtime randomization.
+
 * If building with `src/all.bash` gives vet test failures 
 like FAIL: `TestVet/unused`, then you
 have a polluted vet cache. Assuming your pont is checked
