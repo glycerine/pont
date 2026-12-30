@@ -9,7 +9,11 @@
 package runtime_test
 
 import (
+	"bytes"
 	"internal/abi"
+	"internal/goexperiment"
+	"internal/testenv"
+	"os"
 	"runtime"
 	"testing"
 	"time"
@@ -26,6 +30,16 @@ func newOSProcCreated() {
 // Can't be run with -race, -asan, or -msan because it inserts calls into newOSProcCreated()
 // that require a valid G/M.
 func TestNewOSProc0(t *testing.T) {
+	if goexperiment.Onethread && os.Getenv("PONT_NEWOSPROC0_CHILD") != "1" {
+		// This runtime must reject even a direct request for another OS thread.
+		cmd := testenv.Command(t, os.Args[0], "-test.run=^TestNewOSProc0$")
+		cmd.Env = append(os.Environ(), "PONT_NEWOSPROC0_CHILD=1")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !bytes.Contains(out, []byte("fatal error: newosproc0 in onethread mode")) {
+			t.Fatalf("expected newosproc0 rejection: %v\n%s", err, out)
+		}
+		return
+	}
 	runtime.NewOSProc0(0x800000, unsafe.Pointer(abi.FuncPCABIInternal(newOSProcCreated)))
 	check := time.NewTicker(100 * time.Millisecond)
 	defer check.Stop()

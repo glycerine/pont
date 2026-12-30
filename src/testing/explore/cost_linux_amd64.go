@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 type campaignTrial struct {
@@ -18,6 +20,8 @@ type campaignTrial struct {
 }
 
 type costStats struct {
+	PromotionNS, ReusedPrefixNS, RootOverheadNS        int64
+	FailedPromotions, UnprofitableEvictions            int
 	Seed                                               uint64
 	Policy                                             string
 	WallLimitReached                                   bool
@@ -75,6 +79,8 @@ type retention struct {
 	candidates          []pricedBoundary
 	active              pricedBoundary
 	overhead, budgetKiB int64
+	admissionNS         int64
+	resumesAtAdmission  int
 	stats               costStats
 }
 
@@ -82,6 +88,13 @@ func (p *retention) prepare(c *Checkpoint, pending []campaignTrial) error {
 	if c.cache != nil {
 		if p.active.matches(pending[0]) {
 			return nil
+		}
+		// Stop buying this boundary if the last group ended before its
+		// actual admission cost was recovered. Other boundaries still compete.
+		saved := int64(p.stats.Resumes-p.resumesAtAdmission) * p.active.ns
+		if saved < p.admissionNS {
+			p.stats.UnprofitableEvictions++
+			p.forget(p.active)
 		}
 		if err := c.release(); err != nil {
 			return err
@@ -111,20 +124,39 @@ func (p *retention) prepare(c *Checkpoint, pending []campaignTrial) error {
 	if gain <= 0 {
 		return nil
 	}
+	start := monotonic()
 	if err := c.promote(p.base, best.index); err != nil {
+		p.stats.FailedPromotions++
+		// The root remains usable after a resource-limited fork. Never
+		// suppress a failed prefix comparison or a broken control channel.
+		if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOMEM) {
+			p.candidates = nil
+			return nil
+		}
 		return err
 	}
 	p.active = best
 	p.stats.Promotions++
 	dirty, err := privateDirty(c.box.server)
+	p.admissionNS = monotonic() - start
+	p.resumesAtAdmission = p.stats.Resumes
+	p.stats.PromotionNS += p.admissionNS
 	if err != nil {
-		return err
+		// No accounting means no retention, including when the parked
+		// process exited between the acknowledgment and smaps read.
+		p.stats.FailedPromotions++
+		p.candidates = nil
+		return c.release()
 	}
 	p.stats.PeakPrivateDirtyKiB = max(p.stats.PeakPrivateDirtyKiB, dirty)
 	if dirty > p.budgetKiB {
 		p.stats.BudgetEvictions++
-		p.candidates = nil
+		p.forget(best)
 		return c.release()
 	}
 	return nil
+}
+
+func (p *retention) forget(b pricedBoundary) {
+	p.candidates = slices.DeleteFunc(p.candidates, func(other pricedBoundary) bool { return other.index == b.index })
 }

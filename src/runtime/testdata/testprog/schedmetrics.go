@@ -204,9 +204,9 @@ func SchedMetrics() {
 
 		// Now we can check our invariants.
 		run("created", func() {
-			// Look for count-1 goroutines because we read metrics
-			// *before* run goroutine was created for this sub-test.
-			checkEq(&s[created], createdAfterBase+count-1)
+			// run calls its closure synchronously. All count workers have
+			// signaled readiness by the time we take this sample.
+			checkEq(&s[created], createdAfterBase+count)
 		})
 		run("running", func() {
 			logMetrics(s[:])
@@ -223,6 +223,12 @@ func SchedMetrics() {
 	// we try really hard not to let things block in system calls.
 	// We have to drop to the syscall package to do this reliably.
 	run("not-in-go", func() {
+		if !testenv.HasParallelism() {
+			// Blocking the only M in syscall.Read would also stop the observer.
+			metrics.Read(s[:])
+			checkEq(&s[notInGo], 0)
+			return
+		}
 		// Block a bunch of goroutines on an OS pipe.
 		pr, pw, err := pipe()
 		if err != nil {

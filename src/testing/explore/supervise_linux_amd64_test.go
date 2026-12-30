@@ -176,3 +176,75 @@ func TestArchiveIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestLostPromotionDuringRelease(t *testing.T) {
+	runtime.ResetDsimSeed(42)
+	c, err := Freeze(func() { reordered(); Boundary(); reordered() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	r, err := c.RunPlan(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.promote(r, 0); err != nil {
+		t.Fatal(err)
+	}
+	pid := c.box.server
+	if pid <= 1 {
+		t.Fatal("missing promoted process")
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.release(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Replay(r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOverflowRecovery(t *testing.T) {
+	for _, kind := range []string{"trace", "choices", "events"} {
+		t.Run(kind, func(t *testing.T) {
+			runtime.ResetDsimSeed(42)
+			c, err := Freeze(func() {
+				if !reordered() {
+					Cover("clean")
+					return
+				}
+				switch kind {
+				case "trace":
+					for range 17000 {
+						reordered()
+					}
+				case "choices":
+					a, b := make(chan int, 1), make(chan int, 1)
+					for range 8200 {
+						select {
+						case a <- 1:
+							<-a
+						case b <- 2:
+							<-b
+						}
+					}
+				case "events":
+					Cover(string(make([]byte, 65536)))
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if _, err = c.Run(Action{0, 1}); err == nil || err.Error() != "explore: trace or event buffer exhausted" {
+				t.Fatalf("overflow result: %v", err)
+			}
+			r, err := c.RunPlan(nil)
+			if err != nil || r.Failed() || len(r.Events) != 1 || r.Events[0].Name != "clean" {
+				t.Fatalf("root reuse failed: %v", err)
+			}
+		})
+	}
+}

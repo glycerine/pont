@@ -5,9 +5,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/glycerine/pont/pontexplore/bugs"
 	"testing/explore"
@@ -85,4 +88,57 @@ func TestCampaignCorpus(t *testing.T) {
 		return
 	}
 	t.Fatal("missing reduced record")
+}
+
+func TestCampaignFlags(t *testing.T) {
+	d := t.TempDir()
+	binary := filepath.Join(d, "ordering.test")
+	if out, err := exec.Command("go", "test", "-c", "-o", binary, "./demo").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	s, err := bugs.Open(filepath.Join(d, "corpus"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	run := func(opts campaignOptions) error {
+		return opts.runWorkload(s, "campaign", binary, "TestOrdering", "", 42, 24, 30*time.Second)
+	}
+	for _, opts := range []campaignOptions{{policy: "typo"}, {checkpointKiB: -1}, {wall: -1}, {wall: time.Minute}} {
+		if run(opts) == nil {
+			t.Fatalf("accepted invalid opts %+v", opts)
+		}
+	}
+	t.Setenv("PONT_CHECKPOINT_KIB", "-1")
+	t.Setenv("PONT_POLICY", "typo")
+	t.Setenv("PONT_CAMPAIGN_WALL", "bad")
+	for _, mode := range []string{"fifo", "coverage", "hints", "uniform", "mixed", "ucb"} {
+		report := filepath.Join(d, "report.json")
+		for _, wall := range []time.Duration{time.Nanosecond, 0} {
+			opts := campaignOptions{policy: mode, checkpointKiB: 65536, wall: wall, report: report}
+			if err := run(opts); err != nil {
+				t.Fatal(err)
+			}
+			var stats struct {
+				Policy           string
+				Seed             uint64
+				Trials           int
+				WallLimitReached bool
+			}
+			b, err := os.ReadFile(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(b, &stats); err != nil {
+				t.Fatal(err)
+			}
+			want := 24
+			if wall > 0 {
+				want = 1
+			}
+			if stats.Seed != 42 || stats.Policy != mode || stats.Trials != want || stats.WallLimitReached != (wall > 0) {
+				t.Fatal(stats)
+			}
+		}
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"internal/abi"
 	"internal/asan"
+	"internal/goexperiment"
 	"internal/msan"
 	"internal/race"
 	"internal/testenv"
@@ -166,6 +167,9 @@ func TestHugeGCInfo(t *testing.T) {
 }
 
 func TestPeriodicGC(t *testing.T) {
+	if goexperiment.Onethread {
+		t.Skip("periodic collection requires the sysmon thread")
+	}
 	if runtime.GOARCH == "wasm" || runtime.GOARCH == "wasm32" {
 		t.Skip("no sysmon on wasm yet")
 	}

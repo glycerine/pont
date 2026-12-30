@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"internal/cfg"
 	"internal/goarch"
+	"internal/goexperiment"
 	"internal/platform"
 	"os"
 	"os/exec"
@@ -145,6 +146,9 @@ func MustHaveGoRun(t testing.TB) {
 // threads in parallel.
 // There is a copy of this function in cmd/dist/test.go.
 func HasParallelism() bool {
+	if goexperiment.Onethread {
+		return false
+	}
 	switch runtime.GOOS {
 	case "js", "wasip1":
 		return false

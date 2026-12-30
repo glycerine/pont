@@ -102,7 +102,10 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 			return costStats{}, errors.New("explore: invalid checkpoint budget")
 		}
 	}
-	defer func() { err = errors.Join(err, c.release()) }()
+	defer func() {
+		err = errors.Join(err, c.release())
+		stats.WallNS = monotonic() - startNS
+	}()
 	policy, err := newAllocator(os.Getenv("PONT_POLICY"), seed)
 	if err != nil {
 		return costStats{}, err
@@ -110,7 +113,7 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 	p.stats.Policy = policy.mode
 	queue := []campaignTrial{{parent: -1}}
 	capacity := budget
-	if policy.mode != "" && policy.mode != "fifo" {
+	if policy.mode != "fifo" {
 		capacity = min(100000, 4*budget)
 	}
 
@@ -132,6 +135,7 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		p.stats.Trials++
 		if resumed && c.cache != nil {
 			p.stats.Resumes++
+			p.stats.ReusedPrefixNS += p.active.ns
 		} else if resumed {
 			p.stats.LostPromotions++
 		}
@@ -139,6 +143,7 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 			p.base = r
 			p.candidates = prices(r, c.box)
 			p.overhead = max(1, elapsed-(c.box.finishNS-c.box.startNS))
+			p.stats.RootOverheadNS = p.overhead
 		}
 		if err == errChoice {
 			p.stats.Unreachable++
@@ -163,10 +168,6 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		}
 		queue = q.extend(queue, i, r, capacity)
 	}
-	if err := c.release(); err != nil {
-		return costStats{}, err
-	}
-	p.stats.WallNS = monotonic() - startNS
 	p.stats.DistinctFailures = len(failures)
 	p.stats.CoverPoints = len(policy.blocks) + len(policy.events)
 	return p.stats, nil

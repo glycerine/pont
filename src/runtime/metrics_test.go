@@ -886,7 +886,8 @@ func TestSchedPauseMetrics(t *testing.T) {
 			},
 		},
 		{
-			name: "runtime.GOMAXPROCS",
+			name:   "runtime.GOMAXPROCS",
+			isNone: goexperiment.Onethread, // The processor count is fixed, so this call never stops the world.
 			fn: func(t *testing.T) {
 				if runtime.GOARCH == "wasm" || runtime.GOARCH == "wasm32" {
 					t.Skip("GOMAXPROCS >1 not supported on wasm")

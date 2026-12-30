@@ -71,6 +71,11 @@ func (c *Checkpoint) release() error {
 		c.box.release = false
 	}
 	c.cache = nil
+	// ESTALE is the root acknowledging a suffix request after reaping an
+	// idle checkpoint. In a release request that already achieves our goal.
+	if err == errLost {
+		return nil
+	}
 	if err == nil && c.box.status != 0 {
 		return errors.New("explore: promoted checkpoint exited abnormally")
 	}

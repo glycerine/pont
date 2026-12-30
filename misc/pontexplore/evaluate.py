@@ -2,10 +2,10 @@
 """Run the held-out workload matrix with a local Pont build and Tube checkout."""
 import argparse
 import hashlib
-import platform
-from collections import defaultdict
 import json
 import os
+import platform
+from collections import defaultdict
 from pathlib import Path
 import subprocess
 import time
@@ -74,13 +74,17 @@ def main():
                     command = runner + ["-bin", output / binary, "-test", test,
                                         "-timeout", "60s", "-seed", str(seed)]
                     log = output / f"{test}-{seed}-{mode}.log"
+                    report = log.with_suffix(".json")
                     start = time.monotonic_ns()
                     with log.open("w") as stream:
-                        run = subprocess.run(command + ["-policy", mode, "-trials", "24", "campaign"],
+                        run = subprocess.run(command + ["-policy", mode, "-trials", "24",
+                                                        "-report", report, "campaign"],
                                              cwd=output, env=env, stderr=stream,
                                              stdout=subprocess.PIPE, check=True)
                     elapsed = time.monotonic_ns() - start
-                    stats = json.loads(log.read_text().splitlines()[-1])
+                    stats = json.loads(report.read_text())
+                    if stats["Seed"] != seed or stats["Policy"] != mode or stats["Trials"] != 24:
+                        raise RuntimeError(f"unexpected campaign budget or identity in {report}")
                     findings = {}
                     for bug in json.loads(run.stdout):
                         meta = json.loads(subprocess.check_output(runner + ["inspect", bug], env=env))
@@ -90,6 +94,8 @@ def main():
                                 replay = subprocess.run(command + ["replay", bug], env=env,
                                                         stdout=stream, stderr=stream)
                             findings[signature] = {"id": bug, "replayed": replay.returncode == 0}
+                    if len(findings) != stats["DistinctFailures"]:
+                        raise RuntimeError(f"missing archived signature in {report}")
                     row = dict(test=test, seed=seed, policy=mode, elapsedNS=elapsed,
                                findings=findings, **stats)
                     print(json.dumps(row), file=ledger)

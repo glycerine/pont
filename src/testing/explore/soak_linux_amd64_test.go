@@ -64,7 +64,11 @@ func TestCheckpointSoak(t *testing.T) {
 			t.Fatal(err)
 		}
 		if count%13 == 0 {
-			if err = syscall.Kill(c.box.server, syscall.SIGKILL); err != nil {
+			pid := c.box.server
+			if pid <= 1 {
+				t.Fatal("missing promoted process")
+			}
+			if err = syscall.Kill(pid, syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
 			if err = c.Replay(reference); err != nil {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"testing"
 )
@@ -45,7 +46,7 @@ func TestCostRetention(t *testing.T) {
 	}{
 		{0, 1, 0, 0}, {1 << 20, 1 << 60, 0, 0}, {1, 1, 1, 0}, {1 << 20, 1, 0, 3},
 	} {
-		p := retention{base: base, candidates: candidates, overhead: tc.overhead, budgetKiB: tc.budget}
+		p := retention{base: base, candidates: slices.Clone(candidates), overhead: tc.overhead, budgetKiB: tc.budget}
 		var results []Result
 		for i, q := range pending {
 			if err := p.prepare(c, pending[i:]); err != nil {

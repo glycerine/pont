@@ -18,6 +18,7 @@ import (
 	"internal/abi"
 	"internal/asan"
 	"internal/msan"
+	"internal/testenv"
 	"math"
 	"os"
 	"regexp"
@@ -32,6 +33,7 @@ func startDebugCallWorker(t *testing.T) (g *runtime.G, after func()) {
 	// This can deadlock if run under a debugger because it
 	// depends on catching SIGTRAP, which is usually swallowed by
 	// a debugger.
+	testenv.MustHaveParallelism(t)
 	skipUnderDebugger(t)
 
 	// asan/msan instrumentation interferes with tests since we might
@@ -248,6 +250,7 @@ func debugCallUnsafePointWorker(gpp **runtime.G, ready, stop *uint32) {
 }
 
 func TestDebugCallUnsafePoint(t *testing.T) {
+	testenv.MustHaveParallelism(t)
 	skipUnderDebugger(t)
 
 	// This can deadlock if there aren't enough threads or if a GC
@@ -277,6 +280,7 @@ func TestDebugCallUnsafePoint(t *testing.T) {
 }
 
 func TestDebugCallPanic(t *testing.T) {
+	testenv.MustHaveParallelism(t)
 	skipUnderDebugger(t)
 
 	// This can deadlock if there aren't enough threads.
