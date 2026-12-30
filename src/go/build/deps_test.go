@@ -916,7 +916,7 @@ var depsRules = `
 	< internal/coverage/cfile
 	< runtime/coverage;
 
-	FMT, compress/gzip, encoding/json, internal/coverage/cfile
+	FMT, compress/gzip, crypto/sha256, encoding/json, internal/coverage/cfile
 	< testing/explore;
 
 	internal/coverage/cfile, internal/fuzz, internal/testlog, runtime/pprof, regexp

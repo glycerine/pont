@@ -43,6 +43,9 @@ func decisions(trace []uint64) int {
 // Its trace prefix stays in the mailbox. Suffix workers inherit events
 // and compiler counters through copy-on-write.
 func (c *Checkpoint) promote(r Result, boundary int) error {
+	if c.box.limits.Processes < 3 {
+		return errors.New("explore: promotion exceeds process budget")
+	}
 	plan := r.Plan()
 	words := r.Boundaries[boundary]
 	p := &prefix{plan: plan, words: words, position: decisions(r.Trace[:words])}
@@ -64,7 +67,9 @@ func (c *Checkpoint) release() error {
 	}
 	c.box.release = true
 	err := c.exchange()
-	c.box.release = false
+	if c.box != nil {
+		c.box.release = false
+	}
 	c.cache = nil
 	if err == nil && c.box.status != 0 {
 		return errors.New("explore: promoted checkpoint exited abnormally")
@@ -181,7 +186,7 @@ func (c *Checkpoint) searchTree(budget, depth int, promote bool) (out Campaign, 
 			// Reuse the latest boundary between the last squeeze and
 			// the next one. A squeeze in progress has a live target
 			// and cannot be restarted from its middle.
-			if promote && c.cache == nil && parent > 0 && n.available() && budget-step >= 2 {
+			if promote && c.box.limits.Processes == 3 && c.cache == nil && parent > 0 && n.available() && budget-step >= 2 {
 				r := out.Trials[parent]
 				last := n.plan[len(n.plan)-1]
 				next := plan[len(plan)-1]
@@ -274,18 +279,28 @@ func (c *Checkpoint) Minimize(r Result, budget int) (Result, error) {
 	if err := c.Replay(r); err != nil {
 		return r, err
 	}
-	failures := func(r Result) (names []string) {
-		for _, e := range r.Events {
-			if e.Kind == "failure" {
-				names = append(names, e.Name)
-			}
-		}
-		return
-	}
-	want := failures(r)
+	want := r.Signature()
 	for budget > 0 {
 		plan := r.Plan()
 		changed := false
+		for i := range r.Overrides {
+			candidate := slices.Delete(slices.Clone(r.Overrides), i, i+1)
+			budget--
+			got, err := c.RunChoices(plan, candidate)
+			if err != nil && err != errChoice {
+				return r, err
+			}
+			if err == nil && got.Signature() == want {
+				r, changed = got, true
+				break
+			}
+			if budget == 0 {
+				break
+			}
+		}
+		if changed {
+			continue
+		}
 		for i, a := range plan {
 			for d := 0; d < a.Duration && budget > 0; d++ {
 				candidate := slices.Clone(plan)
@@ -302,7 +317,7 @@ func (c *Checkpoint) Minimize(r Result, budget int) (Result, error) {
 				if err != nil {
 					return r, err
 				}
-				if got.Status == r.Status && slices.Equal(want, failures(got)) {
+				if got.Signature() == want {
 					r, changed = got, true
 					break
 				}

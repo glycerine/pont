@@ -35,45 +35,62 @@ type Action struct{ Start, Duration int }
 // Trace consists of repeated [count, chosen, candidate IDs...].
 // Status is the raw Linux wait status. A crash may leave a partial trace.
 type Result struct {
-	Choices    []Choice
-	Overrides  []Override
-	Action     Action   // first squeeze, or zero for FIFO
-	Then       []Action // remaining squeezes in absolute decision order
-	Blocks     []uint64 // compiler coverage, with -covermode=atomic
-	Boundaries []int    // trace word offsets at Boundary calls
-	Trace      []uint64
-	Events     []Event
-	Status     syscall.WaitStatus
+	Choices              []Choice
+	Overrides            []Override
+	Action               Action   // first squeeze, or zero for FIFO
+	Then                 []Action // remaining squeezes in absolute decision order
+	Blocks               []uint64 // compiler coverage, with -covermode=atomic
+	Boundaries           []int    // trace word offsets at Boundary calls
+	Trace                []uint64
+	Events               []Event
+	Status               syscall.WaitStatus
+	TimedOut             bool
+	PanicSite            uint64
+	MinorFaults, PeakKiB int64 `json:"-"`
 }
 
 // Shared only for transport. The socket transfers exclusive ownership.
 // No Go pointers may be stored here.
 type mailbox struct {
-	choices         branch.Buffer
-	plan            [32][2]int
-	n, position     int
-	promote         int // one-based boundary requested, zero for normal execution
-	parked, release bool
-	status          int32
-	errno           uintptr
-	used, size      int
-	trace           [65536]uint64
-	data            [65536]byte
+	limits                   Limits
+	server                   int
+	suffix, serving, timeout bool
+	faults, rss              int64
+	choices                  branch.Buffer
+	plan                     [32][2]int
+	n, position              int
+	promote                  int // one-based boundary requested, zero for normal execution
+	parked, release          bool
+	status                   int32
+	errno                    uintptr
+	used, size               int
+	trace                    [65536]uint64
+	data                     [65536]byte
 }
 
 // Checkpoint is a frozen process. Use serially and always call Close.
 type Checkpoint struct {
-	pid, fd int
-	mem     []byte
-	box     *mailbox
-	cache   *prefix
+	pid, fd  int
+	mem      []byte
+	box      *mailbox
+	cache    *prefix
+	expected *Result
 }
 
 // Freeze snapshots the current heap and goroutines. Call runtime.ResetDsimSeed
 // before setup or start with GO_DSIM_SEED. Each worker starts by calling fn.
-func Freeze(fn func()) (*Checkpoint, error) {
+func Freeze(fn func()) (*Checkpoint, error) { return FreezeWith(Limits{}, fn) }
+
+// FreezeWith takes a snapshot under explicit controller limits.
+func FreezeWith(l Limits, fn func()) (*Checkpoint, error) {
 	if recording || fn == nil || !runtime.InSimulationMode() {
 		return nil, errors.New("explore: need a simulation and callback")
+	}
+	if err := l.check(); err != nil {
+		return nil, err
+	}
+	if err := checkResources(); err != nil {
+		return nil, err
 	}
 	mem, err := syscall.Mmap(-1, 0, int(unsafe.Sizeof(mailbox{})), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED|syscall.MAP_ANON)
 	if err != nil {
@@ -85,10 +102,15 @@ func Freeze(fn func()) (*Checkpoint, error) {
 		return nil, err
 	}
 	c := &Checkpoint{fd: fds[0], mem: mem, box: (*mailbox)(unsafe.Pointer(&mem[0]))}
+	c.box.limits = l
 	runtime.GC()
 	pid, errno := fork(false)
 	if pid == 0 {
 		syscall.Close(fds[0])
+		c.box.errno = uintptr(limitChild(l.AddressSpace))
+		if !signalByte(fds[1], syscall.SYS_WRITE) || c.box.errno != 0 {
+			syscall.Exit(1)
+		}
 		serve(fds[1], c.box, fn)
 		syscall.Exit(0)
 	}
@@ -102,6 +124,13 @@ func Freeze(fn func()) (*Checkpoint, error) {
 		return nil, errors.New("explore: unsafe checkpoint (requires idle GC, pure Go, single thread, no tracing, watchdog or poll waiters)")
 	}
 	c.pid = pid
+	ready, pollErr := waitReady(c.fd, -1, monotonic()+int64(l.Timeout))
+	if pollErr != 0 || !ready || !signalByte(c.fd, syscall.SYS_READ) || c.box.errno != 0 {
+		err := c.box.errno
+		c.Close()
+		return nil, fmt.Errorf("explore: checkpoint initialization failed (%d)", err)
+	}
+	mailboxes[c.fd] = uintptr(unsafe.Pointer(c.box))
 	return c, nil
 }
 
@@ -121,7 +150,16 @@ func signalByte(fd int, op uintptr) bool {
 // latter owns it, the root is blocked in wait4. Only a new child returns
 // true. On EOF releasing a promoted process also wakes its parent.
 func awaitWorker(fd int, b *mailbox) bool {
+	isSuffix := b.server != 0
 	for signalByte(fd, syscall.SYS_READ) {
+		if isSuffix != b.suffix {
+			b.errno = uintptr(syscall.ESTALE)
+			if !signalByte(fd, syscall.SYS_WRITE) {
+				return false
+			}
+			continue
+		}
+		b.serving = isSuffix
 		if b.release {
 			return false
 		}
@@ -133,14 +171,20 @@ func awaitWorker(fd int, b *mailbox) bool {
 			errno = uintptr(syscall.EBUSY)
 		}
 		if pid > 0 {
-			for {
-				_, _, e := syscall.RawSyscall6(syscall.SYS_WAIT4, uintptr(pid), uintptr(unsafe.Pointer(&b.status)), 0, 0, 0, 0)
-				if e != syscall.EINTR {
-					errno = uintptr(e)
-					break
+			errno = uintptr(supervise(pid, fd, b))
+			if b.server == pid {
+				b.server = 0
+				// The controller has no pending request if the
+				// promoted checkpoint died between runs.
+				if !b.serving {
+					continue
+				}
+				if !b.release {
+					errno = uintptr(syscall.ESTALE)
 				}
 			}
 		}
+		b.serving = false
 		b.errno = errno
 		if !signalByte(fd, syscall.SYS_WRITE) {
 			break
@@ -189,7 +233,7 @@ func Boundary() {
 		return
 	}
 	schedule(nil, nil, nil, 0, nil)
-	syscall.RawSyscall(syscall.SYS_ALARM, 0, 0, 0)
+	b.server = syscall.Getpid()
 	b.parked = true
 	if !signalByte(worker.fd, syscall.SYS_WRITE) || !awaitWorker(worker.fd, b) {
 		syscall.Exit(0)
@@ -198,8 +242,19 @@ func Boundary() {
 }
 
 func (c *Checkpoint) exchange() error {
-	if !signalByte(c.fd, syscall.SYS_WRITE) || !signalByte(c.fd, syscall.SYS_READ) {
+	c.box.suffix = c.cache != nil
+	if !signalByte(c.fd, syscall.SYS_WRITE) {
+		c.Close()
 		return errors.New("explore: lost checkpoint")
+	}
+	ready, e := waitReady(c.fd, -1, monotonic()+int64(c.box.limits.Timeout)+1000000000)
+	if e != 0 || !ready || !signalByte(c.fd, syscall.SYS_READ) {
+		c.Close()
+		return errors.New("explore: lost checkpoint")
+	}
+	if c.box.errno == uintptr(syscall.ESTALE) {
+		c.cache = nil
+		return errLost
 	}
 	if c.box.errno != 0 {
 		return syscall.Errno(c.box.errno)
@@ -243,10 +298,20 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 		}
 	}
 	x := &b.choices
+	x.PanicSite = 0
+	rp := &x.Replay
+	rp.Enabled = c.expected != nil
+	rp.Offset, rp.Index, rp.Size, rp.Diverged = 0, 0, 0, false
+	if rp.Enabled {
+		if err := prepareReplay(rp, *c.expected); err != nil {
+			return r, err
+		}
+	}
 	x.N = copy(x.Overrides[:], overrides)
 	x.Used, x.Count, x.Applied, x.Invalid = 0, 0, 0, false
 	b.used, b.position, b.size, b.status, b.errno = 0, 0, 0, 0, 0
 	b.parked, b.promote = false, promote
+	b.timeout = false
 	suffix := plan
 	if p := c.cache; p != nil {
 		if !p.matches(plan) {
@@ -254,6 +319,16 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 		}
 		b.used, b.position = p.words, p.position
 		x.Used, x.Count = p.choiceWords, p.contests
+		if rp.Enabled {
+			prefix, err := encodeStream(Result{Trace: b.trace[:p.words], Choices: decodeChoices(x)}, nil)
+			if err != nil {
+				return r, err
+			}
+			if rp.Size < len(prefix) || !slices.Equal(prefix, rp.Words[:len(prefix)]) {
+				return r, errors.New("explore: replay differs before promoted boundary")
+			}
+			rp.Index, rp.Offset = p.position+p.contests, len(prefix)
+		}
 		suffix = plan[len(p.plan):]
 	}
 	b.n = len(suffix)
@@ -261,6 +336,9 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 		b.plan[i] = [2]int{a.Start, a.Duration}
 	}
 	if err := c.exchange(); err != nil {
+		if err == errLost && promote == 0 {
+			return c.run(plan, overrides, 0)
+		}
 		return r, err
 	}
 	if b.used < 0 || b.size < 0 || x.Used < 0 {
@@ -269,6 +347,10 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 	if promote > 0 && !b.parked {
 		return r, errors.New("explore: promotion boundary not reached")
 	}
+	if rp.Enabled && (rp.Diverged || rp.Offset != rp.Size) {
+		return r, decisionMismatch(rp, b)
+	}
+	r.PanicSite = x.PanicSite
 	if b.status == 0 && !b.parked {
 		if err := json.Unmarshal(b.data[:b.size], &r); err != nil {
 			return r, fmt.Errorf("explore: missing worker report: %w", err)
@@ -283,6 +365,8 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 	r.Overrides = slices.Clone(overrides)
 	r.Choices = decodeChoices(x)
 	r.Status = syscall.WaitStatus(b.status)
+	r.TimedOut = b.timeout
+	r.MinorFaults, r.PeakKiB = b.faults, b.rss
 	r.Trace = slices.Clone(b.trace[:b.used])
 	return r, nil
 }
@@ -295,11 +379,19 @@ func (c *Checkpoint) Close() error {
 	if c.box == nil {
 		return nil
 	}
+	delete(mailboxes, c.fd)
 	c.box = nil
 	// Later checkpoints may still hold a duplicate of this descriptor.
 	syscall.Shutdown(c.fd, syscall.SHUT_WR)
 	syscall.Close(c.fd)
 	defer syscall.Munmap(c.mem)
+	if fd, e := pidfd(c.pid); e == 0 {
+		ok, _ := waitReady(fd, -1, monotonic()+1000000000)
+		syscall.Close(fd)
+		if !ok {
+			syscall.Kill(c.pid, syscall.SIGKILL)
+		}
+	}
 	var status syscall.WaitStatus
 	for {
 		_, err := syscall.Wait4(c.pid, &status, 0, nil)

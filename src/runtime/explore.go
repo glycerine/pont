@@ -90,6 +90,9 @@ func exploreRunq(pp *p, h, t uint32) {
 	e.position++
 	record[1] = exploreActor(q[head].ptr())
 	*e.used += len(record)
+	if !e.choices.Replay.Check(branch.Schedule, record) {
+		exit(124)
+	}
 }
 
 // Mirror waitq.dequeue without claiming a waiter or unlinking a losing
@@ -138,6 +141,9 @@ func exploreSelect(cases []scase, order []uint16, sends int, pc uintptr) {
 		}
 	}
 	pick := b.Commit(branch.Select, exploration.position, uint64(pc-firstmoduledata.text), exploreActor(getg()), count)
+	if b.Replay.Diverged {
+		exit(124)
+	}
 	if pick != 0 {
 		for i, v := range order {
 			if uint64(v) == ids[pick] {
@@ -188,6 +194,9 @@ func (ts *timers) exploreTimer(root timerWhen) {
 		}
 	}
 	pick := b.Commit(branch.Timer, exploration.position, uint64(root.when), 0, count)
+	if b.Replay.Diverged {
+		exit(124)
+	}
 	if pick != 0 {
 		for i, tw := range ts.heap {
 			if tw.timer.exploreID == ids[pick] {

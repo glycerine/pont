@@ -883,6 +883,9 @@ func gopanic(e any) {
 	// Because it is unsafe to call arbitrary user code after freezing
 	// the world, we call preprintpanics to invoke all necessary Error
 	// and String methods to prepare the panic strings before startpanic.
+	if exploration.choices != nil {
+		exploration.choices.PanicSite = uint64(sys.GetCallerPC() - firstmoduledata.text)
+	}
 	preprintpanics(&p)
 
 	fatalpanic(&p)   // should not return

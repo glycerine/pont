@@ -7,25 +7,45 @@ package explore
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"runtime"
+	"sync"
 )
 
 // Archive stores a root-relative result with the caller's simulation seed
 // and setup identifier. Keep the matching executable and setup inputs.
 // Only decode trusted local artifacts.
 type Archive struct {
-	Seed   uint64
-	Setup  string
-	Result Result
+	Version                         int
+	Executable, SetupHash, Settings string
+	Seed                            uint64
+	Setup                           string
+	Result                          Result
 }
 
-const archiveHeader = "PONT1\n"
+const archiveHeader = "PONT2\n"
 const archiveLimit = 16 << 20
 
 // MarshalBinary compresses repeated candidate lists and observations.
 func (a Archive) MarshalBinary() ([]byte, error) {
+	if a.Version == 0 {
+		a.Version = 2
+		var err error
+		a.Executable, err = executable()
+		if err != nil {
+			return nil, err
+		}
+		a.Settings = settings()
+		a.SetupHash = a.digest()
+	}
+	if err := a.Validate(a.Seed, a.Setup); err != nil {
+		return nil, err
+	}
 	data, err := json.Marshal(a)
 	if err != nil {
 		return nil, err
@@ -47,6 +67,20 @@ func (a Archive) MarshalBinary() ([]byte, error) {
 
 // UnmarshalBinary checks the format and compressed stream before replacing a.
 func (a *Archive) UnmarshalBinary(b []byte) error {
+	var decoded Archive
+	if err := decoded.Inspect(b); err != nil {
+		return err
+	}
+	if err := decoded.Validate(decoded.Seed, decoded.Setup); err != nil {
+		return err
+	}
+	*a = decoded
+	return nil
+}
+
+// Inspect decodes an artifact from another executable for offline indexing.
+// It never authorizes replay. Validate against the workload before execution.
+func (a *Archive) Inspect(b []byte) error {
 	data, ok := bytes.CutPrefix(b, []byte(archiveHeader))
 	if !ok {
 		return errors.New("explore: unknown archive version")
@@ -67,6 +101,61 @@ func (a *Archive) UnmarshalBinary(b []byte) error {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return err
 	}
+	if decoded.Version != 2 || decoded.Executable == "" || decoded.Setup == "" || decoded.digest() != decoded.SetupHash {
+		return errors.New("explore: malformed archive metadata")
+	}
+	if _, err := encodeStream(decoded.Result, nil); err != nil {
+		return err
+	}
 	*a = decoded
 	return nil
+}
+
+// Hash the executable once in the controller. /proc/self/exe still
+// refers to the mapped executable if its pathname has been replaced.
+var executable = sync.OnceValues(func() (string, error) {
+	f, err := os.Open("/proc/self/exe")
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err = io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+})
+
+func settings() string {
+	s := runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH
+	for _, key := range []string{"GODEBUG", "GOGC", "GOMEMLIMIT", "GO_DSIM_SEED", "GOMAXPROCS"} {
+		s += fmt.Sprintf(" %s=%q", key, os.Getenv(key))
+	}
+	return s
+}
+func (a Archive) digest() string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d:%s", a.Seed, a.Setup))))
+}
+
+// Validate checks the caller's actual seed and canonical setup inputs
+// before running any simulation code. Include all workload parameters in setup.
+func (a Archive) Validate(seed uint64, setup string) error {
+	if a.Version != 2 {
+		return errors.New("explore: unsupported stream version")
+	}
+	if setup == "" || a.Setup != setup || a.Seed != seed || a.SetupHash != a.digest() {
+		return errors.New("explore: incompatible seed or setup")
+	}
+	if a.Settings != settings() {
+		return errors.New("explore: runtime settings differ")
+	}
+	exe, err := executable()
+	if err != nil {
+		return err
+	}
+	if a.Executable != exe {
+		return errors.New("explore: executable differs")
+	}
+	_, err = encodeStream(a.Result, nil)
+	return err
 }

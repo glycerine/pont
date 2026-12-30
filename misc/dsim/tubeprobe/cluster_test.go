@@ -7,7 +7,10 @@
 package tubeprobe
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"strconv"
 	"testing"
 	"testing/explore"
 	"testing/synctest"
@@ -38,6 +41,14 @@ func TestCluster(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
+		if seed, err := strconv.ParseUint(os.Getenv("GO_DSIM_SEED"), 10, 64); err == nil {
+			if handled, err := c.Control(seed, "tube-isolation-v1"); handled {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		}
 		for _, plan := range [][]explore.Action{nil, {{Start: 0, Duration: 2}}} {
 			rs, err := c.SearchChoices(plan, 8)
 			if err != nil {
@@ -90,4 +101,57 @@ func observe(c *tube.TubeCluster, initial, before int64, stage string) {
 		explore.Always("one leader after healing", len(leaders) == 1)
 		explore.Sometimes("post-partition progress", commit > before)
 	}
+}
+
+// TestRecovery snapshots a live client session with an acknowledged write.
+func TestRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := tube.NewTubeConfigTest(3, t.Name(), true)
+		cluster, name, leader, term := tube.SetupTestClusterWithCustomConfig(cfg, t, 3, 0, 0)
+		defer cluster.Close()
+		clientCfg := *cfg
+		clientCfg.PeerServiceName = tube.TUBE_CLIENT
+		client := tube.NewTubeNode("client710", &clientCfg)
+		if err := client.InitAndStart(); err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		ctx := context.Background()
+		session, _, err := client.CreateNewSession(ctx, name, cluster.Nodes[leader].URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = session.Write(ctx, "", "a", []byte("acknowledged"), 0, "", 0, false); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Second)
+		before := cluster.Nodes[leader].Inspect().State.CommitIndex
+		c, err := explore.Freeze(func() {
+			cluster.Nodes[leader].SimCrash()
+			time.Sleep(10 * time.Second)
+			cluster.SimBoot(leader)
+			time.Sleep(20 * time.Second)
+			observe(cluster, term, before, "healed")
+			read, err := session.Read(ctx, "", "a", 0)
+			explore.Always("acknowledged value survives leader restart", err == nil && read != nil && string(read.Val) == "acknowledged")
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		seed, _ := strconv.ParseUint(os.Getenv("GO_DSIM_SEED"), 10, 64)
+		if handled, err := c.Control(seed, "tube-client-recovery-v1"); handled {
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		r, err := c.RunPlan(nil)
+		if err != nil || r.Failed() {
+			t.Fatalf("recovery %s %v", r.Signature(), err)
+		}
+		if err = c.Replay(r); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

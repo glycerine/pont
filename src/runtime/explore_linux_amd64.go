@@ -18,29 +18,39 @@ import (
 func exploreFork(worker bool) (int, uintptr) {
 	mp := getg().m
 	if !goexperiment.Onethread || !InSimulationMode() || iscgo || mp != &m0 ||
-		mp.locks != 0 || mp.incgo || gcphase != _GCoff || traceEnabled() ||
+		prof.hz.Load() != 0 || mp.locks != 0 || mp.incgo || gcphase != _GCoff || traceEnabled() ||
 		onethreadWatchdogOn || netpollAnyWaiters() || exploration.log != nil {
 		return -1, 0
 	}
+	for _, mask := range sig.wanted {
+		if mask != 0 {
+			return -1, 0
+		}
+	}
 	const sysFork = 57 // linux/amd64
+	parent := getpid()
 	syscall_runtime_BeforeFork()
 	pid, _, errno := linux.Syscall6(sysFork, 0, 0, 0, 0, 0, 0)
 	if pid == 0 {
 		mp.procid = uint64(gettid())
 	}
 	syscall_runtime_AfterFork()
-	if pid == 0 && worker {
-		if netpollinited() {
+	if pid == 0 {
+		// A worker must not continue if its checkpoint supervisor
+		// disappears. Check the race between fork and prctl.
+		const sysPrctl, prSetPdeathsig = 157, 1
+		if _, _, e := linux.Syscall6(sysPrctl, prSetPdeathsig, _SIGKILL, 0, 0, 0, 0); e != 0 {
+			exit(125)
+		}
+		if p, _, _ := linux.Syscall6(110, 0, 0, 0, 0, 0, 0); int(p) != parent {
+			exit(125)
+		}
+		if worker && netpollinited() {
 			linux.Close(int(epfd))
 			linux.Close(int(netpollEventFd))
 			netpollWakeSig.Store(0)
 			netpollinit()
 		}
-		// Last resort for non-yielding or deadlocked branches.
-		const sysAlarm = 37
-		setsig(_SIGALRM, _SIG_DFL)
-		unblocksig(_SIGALRM)
-		linux.Syscall6(sysAlarm, 10, 0, 0, 0, 0, 0)
 	}
 	return int(pid), errno
 }

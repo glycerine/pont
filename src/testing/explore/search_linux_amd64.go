@@ -46,22 +46,14 @@ func (r Result) Failed() bool {
 // Replay reruns the intervention and checks every recorded alternative,
 // choice, observation and exit status, including trace length.
 func (c *Checkpoint) Replay(want Result) error {
+	c.expected = &want
+	defer func() { c.expected = nil }()
 	got, err := c.RunChoices(want.Plan(), want.Overrides)
 	if err != nil {
 		return err
 	}
-	if !slices.Equal(got.Trace, want.Trace) {
-		i := 0
-		for i < len(got.Trace) && i < len(want.Trace) && got.Trace[i] == want.Trace[i] {
-			i++
-		}
-		return fmt.Errorf("explore: schedule diverged at word %d", i)
-	}
-	if !sameChoices(got.Choices, want.Choices) {
-		return fmt.Errorf("explore: select or timer decisions diverged")
-	}
-	if !slices.Equal(got.Blocks, want.Blocks) || !slices.Equal(got.Boundaries, want.Boundaries) || !slices.Equal(got.Events, want.Events) || got.Status != want.Status {
-		return fmt.Errorf("explore: observations or worker status diverged")
+	if err := compareReport(want, got); err != nil {
+		return err
 	}
 	return nil
 }
@@ -165,4 +157,21 @@ func (f feedback) score(r Result) float64 {
 		}
 	}
 	return min(1, reward)
+}
+
+// Signature identifies the ordered assertion failures or worker outcome.
+func (r Result) Signature() string {
+	if r.TimedOut {
+		return "timeout"
+	}
+	if r.Status != 0 {
+		return fmt.Sprintf("exit:%d@%x", r.Status, r.PanicSite)
+	}
+	var names string
+	for _, ev := range r.Events {
+		if ev.Kind == "failure" {
+			names += fmt.Sprintf("%q", ev.Name)
+		}
+	}
+	return names
 }

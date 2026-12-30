@@ -19,6 +19,8 @@ type Override struct {
 }
 
 type Buffer struct {
+	PanicSite            uint64
+	Replay               Replay
 	Words                [65536]uint64
 	Used, Count, Applied int
 	Overrides            [32]Override
@@ -50,7 +52,48 @@ func (b *Buffer) Commit(kind, pos int, site, actor uint64, n int) int {
 	}
 	w := b.Words[b.Used:]
 	w[0], w[1], w[2], w[3], w[4], w[5] = uint64(kind), uint64(pos), site, actor, uint64(pick), uint64(n)
+	b.Replay.Check(kind, w[:Header+n])
 	b.Count++
 	b.Used += Header + n
 	return pick
+}
+
+// Schedule is followed by the candidate count, winner and ordered actors.
+// Select and Timer use their existing six-word header (including the tag).
+const Schedule = 3
+
+// Replay is prepared by the controller. The hooks check the same stream
+// in chronological order, including the ordering of unlike decision kinds.
+type Replay struct {
+	Words               [2*65536 + 16384]uint64
+	Size, Offset, Index int
+	Enabled, Diverged   bool
+}
+
+// Check runs under scheduler or channel locks. Never allocate or print.
+func (r *Replay) Check(kind int, record []uint64) bool {
+	if !r.Enabled {
+		return true
+	}
+	i := r.Offset
+	if kind == Schedule {
+		if i >= r.Size || r.Words[i] != Schedule {
+			r.Diverged = true
+			return false
+		}
+		i++
+	}
+	if len(record) > r.Size-i {
+		r.Diverged = true
+		return false
+	}
+	for j, v := range record {
+		if r.Words[i+j] != v {
+			r.Diverged = true
+			return false
+		}
+	}
+	r.Offset = i + len(record)
+	r.Index++
+	return true
 }

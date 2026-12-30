@@ -1,5 +1,74 @@
 # Fork exploration on pont_only1thread
 
+## Linux runner and bug corpus
+
+Build the explorer with this branch of Pont on Linux/amd64. The runner
+launches a fresh workload executable for each campaign, replay or reduction.
+Its YogaDB directory survives process exit. Each immutable value is a
+versioned Greenpack record keyed by the SHA-256 of its exact bytes. It
+contains the original compressed decision archive, seed, setup identifier,
+executable digest, failure signature and optional original finding ID.
+Export returns the bytes stored in YogaDB. Archive extraction preserves
+the original compressed bytes too. Keep the workload executable for replay.
+
+From the Pont root, the following runs the planted three-decision failure.
+
+```sh
+export GOROOT="$PWD" CGO_ENABLED=0
+export PATH="$GOROOT/bin:$PATH"
+cd misc/pontexplore
+go build -o /tmp/pontexplore .
+go test -c -o /tmp/ordering.test ./demo
+p=/tmp/pontexplore
+"$p" -db ./bugs.db -bin /tmp/ordering.test -test TestOrdering -trials 128 campaign
+"$p" -db ./bugs.db list
+# Set id to an ID in the JSON output.
+"$p" -db ./bugs.db -bin /tmp/ordering.test -test TestOrdering replay "$id"
+"$p" -db ./bugs.db -bin /tmp/ordering.test -test TestOrdering reduce "$id"
+"$p" -db ./bugs.db inspect "$id"
+"$p" -db ./bugs.db export "$id" finding.greenpack
+sha256sum finding.greenpack
+"$p" -db ./bugs.db archive "$id" finding.pont
+```
+
+Integrate a workload by calling `c.Control(seed, setup)` immediately after
+`Freeze` and performing normal parent cleanup when it reports handled.
+The campaign enumerates bounded combinations of one-decision squeezes,
+immediate select alternatives and timer ties. Completed findings go into
+individual spool files as they occur. The runner imports them when the
+workload exits, including on failure, and retains the spool on error.
+Use `record FILE` and `replay FILE` for successful branches as well.
+The separate Go module keeps YogaDB and generated Greenpack code outside
+the runtime. Its store also provides Capture, Verify and Reduce for custom
+controllers that need synchronous persistence after each failing branch.
+
+At seed 42, the demo produced four failing records. Reduction of a
+two-squeeze finding retained one squeeze, one select override and one timer
+override. Separate workload processes reproduced the saved failure. Exported
+Greenpack bytes hashed to their original key. A reopen test also retrieved a
+132,915-byte record intact. Fresh processes replayed the FIFO RPC and
+three-node Tube isolation archives. A second Tube probe wrote through a
+live client session before freezing, crashed the leader, booted it again,
+checked convergence and read the acknowledged value. Its seed-42 FIFO
+archive also replayed in a fresh process.
+
+PONT2 archives bind the executable SHA-256, Pont version, runtime settings,
+seed and setup digest. Replay checks the interleaved decisions while the
+worker runs and reports the first mismatch. Linux pidfd supervision enforces
+a wall-clock deadline and records timeouts, wait status, panic location,
+minor faults and peak worker RSS. Limits cover descendant count and virtual
+address space. Tests kill a promoted checkpoint, time out noncooperative
+workers, reuse the root, count descriptors and check reaping. The runtime
+and controller reject unsupported thread, profiling, signal, mapping and
+poller state. Workloads still need simulated I/O and deterministic inputs.
+A worker crash can lose buffered observations.
+
+The experimental release gates below remain active. The bounded runner
+currently searches from the root. The existing promotion and UCB experiments
+remain available via the SDK. Cost-based promotion, campaign-level private
+memory accounting, held-out adaptive-policy selection and long-duration
+release qualification remain open.
+
 ## Third iteration results
 
 The explorer now controls immediately ready select cases and equal-deadline
@@ -7,7 +76,7 @@ virtual timers as well as runnable goroutines. A three-node Tube cluster
 survived 30 branches and 30 replays from live snapshots. A separate test
 replayed a combined failure-search schedule and choice overrides in a
 new process. See the [implementation plan](#implementation-plan) for
-the proposed path to a supported Linux/amd64 explorer.
+the approved path to a supported Linux/amd64 explorer.
 
 ### Tube leader isolation
 
@@ -245,7 +314,7 @@ a heuristic with changing rewards and a growing set of arms.
 The controller holds at most one extra live snapshot. When a prefix
 has more suffixes to try, the controller can rerun it to the latest
 marked boundary between squeezes. It verifies the recorded schedule
-prefix. The worker cancels its alarm, waits on the control socket and
+prefix. The worker waits on the control socket and
 forks suffix workers. The root waits for that worker to exit. Each
 suffix inherits the heap, events and compiler counters. Its trace
 appends to the saved prefix. Switching to an incompatible plan releases
@@ -348,8 +417,7 @@ to recompute.
 Use trusted, pure Go, in-memory workloads only. No real I/O, shared
 mappings, signal handling, profiling, tracing, watchdogs or foreign
 threads. Guards reject several unsafe states but cannot check all these
-conditions. Inherited descriptors share kernel state. The worker reserves
-SIGALRM for a ten-second emergency exit. Abnormal exits retain wait status
+conditions. Inherited descriptors share kernel state. The supervisor enforces a ten-second default worker deadline. Abnormal exits retain wait status
 and completed trace records, but may lose events. The mailbox holds
 65,536 trace words and 64 KiB of JSON. Overflow returns an error.
 Use checkpoints serially, join worker work and close each snapshot.
@@ -357,11 +425,11 @@ Do not call testing.T methods in workers to report findings to the parent.
 
 ## Implementation plan
 
-The first supported target should be pure Go on Linux/amd64 with one
+The explorer targets Linux only. The supported configuration is pure Go on Linux/amd64 with one
 seeded synctest bubble, simulated resources and one controller. Keep
 `Freeze`, `Always`, `Sometimes`, `Cover` and `Boundary` as the application
 surface. Move search policy, budgeting and corpus persistence into the
-controller. Treat these milestones and gates as proposals.
+controller. The following milestones are approved. Keep the experimental label until the gates pass.
 
 1. **Make a replay failure actionable.** Define a versioned decision
    stream shared by schedule, select and timer hooks. Add executable
@@ -410,7 +478,7 @@ controller. Treat these milestones and gates as proposals.
    recovery. Include the RPC and Tube probes as integration gates, with
    Tube supplied as an optional local dependency. Run a long soak and
    the supported toolchain test matrix before removing the experimental
-   label. Consider parallel controllers and other platforms afterwards.
+   label. Consider parallel Linux controllers afterwards.
 
 The first deliverable should combine milestones 1 and 2 in a replay-only
 runner. A search result needs to survive process loss and distinguish

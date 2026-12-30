@@ -8,8 +8,10 @@ package dsim_test
 
 import (
 	"fmt"
+	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"testing"
 	"testing/explore"
 	"testing/synctest"
@@ -17,7 +19,15 @@ import (
 
 // Freeze after a quarter of the replies, with live pipes and timers.
 func TestForkRPC(t *testing.T) {
-	runtime.ResetDsimSeed(42)
+	seed := uint64(42)
+	if value := os.Getenv("GO_DSIM_SEED"); value != "" {
+		var err error
+		seed, err = strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.ResetDsimSeed(seed)
 	synctest.Test(t, func(t *testing.T) {
 		results := startRPC(t)
 		const prefix = clients * steps / 4
@@ -38,6 +48,15 @@ func TestForkRPC(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
+		if handled, err := c.Control(seed, "rpc-v1"); handled {
+			for range suffix {
+				<-results
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
 		base, err := c.Run(explore.Action{})
 		if err != nil || base.Failed() || len(base.Events) != suffix {
 			t.Fatalf("FIFO status %v events %d err %v", base.Status, len(base.Events), err)
