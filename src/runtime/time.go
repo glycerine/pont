@@ -67,8 +67,9 @@ type timer struct {
 	isChan bool         // timer has a channel; immutable; can be read without lock
 	isFake bool         // timer is using fake time; immutable; can be read without lock
 
-	blocked uint32 // number of goroutines blocked on timer's channel
-	rand    uint32 // randomizes order of timers at same instant; only set when isFake
+	blocked   uint32 // number of goroutines blocked on timer's channel
+	exploreID uint64 // registration order within one fake timer heap
+	rand      uint32 // randomizes order of timers at same instant; only set when isFake
 
 	// Timer wakes up at when, and then at when+period, ... (period > 0 only)
 	// each time calling f(arg, seq, delay) in the timer goroutine, so f must be
@@ -140,7 +141,8 @@ type timers struct {
 
 	// heap is the set of timers, ordered by heap[i].when.
 	// Must hold lock to access.
-	heap []timerWhen
+	heap       []timerWhen
+	exploreSeq uint64
 
 	// len is an atomic copy of len(heap).
 	len atomic.Uint32
@@ -714,6 +716,8 @@ func (t *timer) maybeAdd() {
 			// We could do this for all timers, but unbubbled timers are highly
 			// unlikely to have the same when.
 			t.rand = choiceRand()
+			ts.exploreSeq++
+			t.exploreID = ts.exploreSeq
 		}
 		t.state |= timerHeaped
 		when = t.when
@@ -1062,6 +1066,10 @@ Redo:
 		return tw.when
 	}
 
+	if exploration.choices != nil && bubble != nil && tw.when <= now && t.astate.Load()&(timerModified|timerZombie) == 0 {
+		ts.exploreTimer(tw)
+		t = ts.heap[0].timer
+	}
 	t.lock()
 	if t.updateHeap() {
 		t.unlock()

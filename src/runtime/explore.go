@@ -4,11 +4,16 @@
 
 package runtime
 
-import _ "unsafe" // for go:linkname
+import (
+	"internal/runtime/branch"
+	_ "unsafe" // for go:linkname
+)
 
 // Only set in a single-threaded exploration worker. The scheduler runs on
 // g0 and must never allocate, invoke user code or park for trace space.
 var exploration struct {
+	choices         *branch.Buffer
+	bubble          *synctestBubble
 	log             []uint64
 	used            *int
 	plan            [][2]int
@@ -17,7 +22,12 @@ var exploration struct {
 }
 
 //go:linkname exploreSchedule testing/explore.schedule
-func exploreSchedule(log []uint64, used *int, plan [][2]int, position int) {
+func exploreSchedule(log []uint64, used *int, plan [][2]int, position int, choices *branch.Buffer) {
+	exploration.choices = choices
+	exploration.bubble = nil
+	if choices != nil {
+		exploration.bubble = getg().bubble
+	}
 	exploration.log = log
 	exploration.used = used
 	exploration.plan = plan
@@ -26,7 +36,20 @@ func exploreSchedule(log []uint64, used *int, plan [][2]int, position int) {
 	exploration.target = 0
 }
 
-// Record [count, chosen goid, ordered candidate goids...] before dequeue.
+// Use local creation order inside the checkpoint bubble. The bubble
+// root and first child can both have bgid zero. Keep the root distinct
+// and leave unrelated host and runtime goroutine IDs unchanged.
+func exploreActor(gp *g) uint64 {
+	if b := exploration.bubble; b != nil && gp.bubble == b {
+		if gp == b.root {
+			return 1 << 62
+		}
+		return 1<<63 | gp.bgid
+	}
+	return gp.goid
+}
+
+// Record [count, chosen actor, ordered candidates...] before dequeue.
 // A squeeze delays the head of the selected contest, preserving FIFO order
 // among everyone else. Never hide a runnable G or advance virtual time.
 func exploreRunq(pp *p, h, t uint32) {
@@ -50,7 +73,7 @@ func exploreRunq(pp *p, h, t uint32) {
 	record := e.log[*e.used : *e.used+n+2]
 	record[0] = uint64(n)
 	for i := range n {
-		record[2+i] = q[(h+uint32(i))%uint32(len(q))].ptr().goid
+		record[2+i] = exploreActor(q[(h+uint32(i))%uint32(len(q))].ptr())
 	}
 	if e.index < len(e.plan) && e.position >= e.plan[e.index][0] {
 		if e.target == 0 {
@@ -65,6 +88,113 @@ func exploreRunq(pp *p, h, t uint32) {
 		}
 	}
 	e.position++
-	record[1] = q[head].ptr().goid
+	record[1] = exploreActor(q[head].ptr())
 	*e.used += len(record)
+}
+
+// Mirror waitq.dequeue without claiming a waiter or unlinking a losing
+// select. The channels are locked and Pont has exactly one execution thread.
+func exploreWaiting(q *waitq) bool {
+	for w := q.first; w != nil; w = w.next {
+		if !w.isSelect || w.g.selectDone.Load() == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func exploreReady(c *hchan, send bool) bool {
+	if c.closed != 0 {
+		return true
+	}
+	if send {
+		return c.qcount < c.dataqsiz || exploreWaiting(&c.recvq)
+	}
+	return c.qcount > 0 || exploreWaiting(&c.sendq)
+}
+
+// Leave the seeded permutation and all random draws intact except for
+// moving the chosen ready case first. Normal select code performs the op.
+func exploreSelect(cases []scase, order []uint16, sends int, pc uintptr) {
+	b := exploration.choices
+	count := 0
+	for _, i := range order {
+		if exploreReady(cases[i].c, int(i) < sends) {
+			count++
+		}
+	}
+	if count < 2 {
+		return
+	}
+	ids := b.Reserve(count)
+	if ids == nil {
+		return
+	}
+	j := 0
+	for _, i := range order {
+		if exploreReady(cases[i].c, int(i) < sends) {
+			ids[j] = uint64(i)
+			j++
+		}
+	}
+	pick := b.Commit(branch.Select, exploration.position, uint64(pc-firstmoduledata.text), exploreActor(getg()), count)
+	if pick != 0 {
+		for i, v := range order {
+			if uint64(v) == ids[pick] {
+				order[0], order[i] = order[i], order[0]
+				break
+			}
+		}
+	}
+}
+
+// The timers lock is held. Swap the entries AND their tie-break keys,
+// preserving the heap's exact ordering keys and every deadline. Exclude
+// pending modifications and stopped timers even if their old deadline ties.
+func (ts *timers) exploreTimer(root timerWhen) {
+	if len(ts.heap) < 2 {
+		return
+	}
+	// No descendant can tie for the minimum unless a child ties.
+	tied := false
+	for i := 1; i < len(ts.heap) && i <= timerHeapN; i++ {
+		if ts.heap[i].when == root.when {
+			tied = true
+			break
+		}
+	}
+	if !tied {
+		return
+	}
+	b := exploration.choices
+	count := 0
+	for _, tw := range ts.heap {
+		if tw.when == root.when && tw.timer.astate.Load()&(timerModified|timerZombie) == 0 {
+			count++
+		}
+	}
+	if count < 2 {
+		return
+	}
+	ids := b.Reserve(count)
+	if ids == nil {
+		return
+	}
+	j := 0
+	for _, tw := range ts.heap {
+		if tw.when == root.when && tw.timer.astate.Load()&(timerModified|timerZombie) == 0 {
+			ids[j] = tw.timer.exploreID
+			j++
+		}
+	}
+	pick := b.Commit(branch.Timer, exploration.position, uint64(root.when), 0, count)
+	if pick != 0 {
+		for i, tw := range ts.heap {
+			if tw.timer.exploreID == ids[pick] {
+				root.timer.rand, tw.timer.rand = tw.timer.rand, root.timer.rand
+				ts.heap[0], ts.heap[i] = tw, root
+				break
+			}
+		}
+	}
 }

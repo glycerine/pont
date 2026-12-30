@@ -1,5 +1,144 @@
 # Fork exploration on pont_only1thread
 
+## Third iteration results
+
+The explorer now controls immediately ready select cases and equal-deadline
+virtual timers as well as runnable goroutines. A three-node Tube cluster
+survived 30 branches and 30 replays from live snapshots. A separate test
+replayed a combined failure-search schedule and choice overrides in a
+new process. See the [implementation plan](#implementation-plan) for
+the proposed path to a supported Linux/amd64 explorer.
+
+### Tube leader isolation
+
+[The cluster probe](misc/dsim/tubeprobe/cluster_test.go) uses the real
+Tube test cluster, SimNet, NoDisk and a synctest bubble. It creates the
+snapshot after the initial leader commits its no-op. Each worker isolates
+that leader for three virtual seconds, heals the network, waits three
+more and samples the nodes. At each observation it checks for duplicate
+leaders in a term and a commit index below the checkpoint. After healing
+it also requires one leader and agreement on term, leader name and commit
+index. These are sampled checks. The deadline is an experimental bound.
+
+On rpc25519 revision 934beefd each of three startup seeds (42, 43, 44)
+ran FIFO and a two-decision squeeze at position zero. Each schedule
+offered two contested selects and two timer ties. We ran the seeded path
+and four single overrides per schedule and checked every result by root
+replay. All passed. The seeded paths observed node 0 leading in term 3
+at index 2 during isolation, followed by node 2 in term 4 at index 3
+after healing. This tests election and replication progress. It does
+not establish safety between observations or cover client writes,
+crashes, durable recovery or arbitrary partitions.
+
+From the Pont root, set RPC25519 to a local checkout and run
+
+```sh
+export GOROOT="$PWD" CGO_ENABLED=0
+work=$(mktemp -d)
+(cd "$RPC25519" && "$GOROOT/bin/go" test -tags=synctest -c \
+  -o "$work/cluster" "$GOROOT/misc/dsim/tubeprobe/cluster_test.go")
+for seed in 42 43 44; do
+  (cd "$work" && GO_DSIM_SEED=$seed ./cluster -test.v -test.timeout=45s)
+done
+```
+
+### Decision controls and replay
+
+`c.SearchChoices(plan, budget)` executes the seeded schedule and tries
+one alternative at a time in trace order. `c.RunChoices` combines up to
+32 ordered overrides with a squeeze plan. For example, after inspecting
+the base result, change the second contest if it is a timer tie.
+
+```go
+if len(base.Choices) > 1 && base.Choices[1].Kind == explore.Timer {
+    r, err := c.RunChoices(base.Plan(), []explore.Override{
+        {Index: 1, Kind: explore.Timer, Pick: 1},
+    })
+    if err != nil { t.Fatal(err) }
+    if err := c.Replay(r); err != nil { t.Fatal(err) }
+}
+```
+
+Index counts both kinds together from zero. Pick indexes the alternatives
+with the seeded winner first. Missing indices, kind mismatches or invalid
+picks return errors. Select recording visits ready cases in seeded poll
+order under the channel locks, skipping nil channels and stale waiters.
+It preserves normal channel operations and random draws. Blocking selects
+without an immediate contest still resolve through the wait queues.
+Virtual timers use per-heap registration numbers. Swapping tied entries
+and their tie-break keys leaves deadlines and heap priorities unchanged.
+Stopped and pending-modification entries are excluded.
+
+Replay compares contest kind, site, actor, schedule position, ordered
+candidates and pick as well as the existing trace and observations.
+The worker has a separate 65,536-word choice buffer. A promoted prefix
+keeps its choice records. SearchTree currently mutates squeezes only.
+Minimize preserves supplied overrides while reducing squeezes.
+
+`explore.Archive{Seed: seed, Setup: fixtureID, Result: r}.MarshalBinary()`
+writes versioned, compressed JSON. Load it with `UnmarshalBinary`,
+check the setup ID, seed the same executable and reconstruct the root
+before calling Replay. The decoder limits uncompressed data to 16 MiB.
+Save only trusted local artifacts. The format does not bind an executable
+or contain a memory image. For the 64-round fixture, 8,450 bytes of JSON
+compressed to about 920 bytes. The live campaign still holds full traces.
+
+Inside the checkpoint bubble, actors use bubble creation order with a
+separate tag for the root. Select sites use text-relative addresses.
+The independent-root test inserted 37 extra host goroutines in the replay
+process. Both regular and PIE executables passed when replaying artifacts
+from the same build. Host goroutine numbers, other bubbles, reflection
+and changed binaries can still invalidate identities.
+
+### How much did learning help?
+
+[TestPolicyComparison](src/testing/explore/experiment_linux_amd64_test.go)
+tries all 28 hidden pairs among eight independent arrival contests.
+Exactly those two reversals trigger a failure. The first reversal is a
+useful Sometimes hint. The misleading hint points to the next site instead.
+Each placement uses a different simulation seed. Every policy gets FIFO
+plus 12 trials. Uniform samples without replacement from eight singles
+and 28 pairs using a seeded PCG. The search space is small enough to
+audit the comparison.
+
+| Policy | Targets found out of 28 |
+| --- | ---: |
+| Previous tree with useful hint | 10 |
+| Uniform sample | 12 |
+| Revised tree with useful hint | 16 |
+| Revised tree without hints | 9 |
+| Revised tree with misleading hint | 9 |
+
+Backpropagation counted every result as a root visit, suppressing new
+starting sites. The revision reserves roughly a quarter of early trials
+for new starts unless the selected prefix gained a goal. A newly reached
+goal gets a bonus for up to three visits. Reserving half reached 20 with
+good hints but only 6 without them. The quarter setting trades some of
+that upside for less dependence on hints. These values were tuned on
+the fixture. They need independent validation. Uniform sampling remains
+a necessary baseline. For spans of at least 64 contests, bit-reversed
+order spreads probes through the suffix. The 128-site test reached site
+64 on trial three including FIFO.
+
+### Promotion economics
+
+BenchmarkCampaign includes Freeze, 16 trials, promotion work, release
+and Close. Ten campaigns per configuration on the same Linux/amd64 host
+produced the following per-campaign measurements.
+
+| Prefix | Promotion | Time | Minor faults | Resumes |
+| --- | --- | ---: | ---: | ---: |
+| Minimal | Off | 11.70 ms | 1,659 | 0 |
+| Minimal | On | 12.70 ms | 1,644 | 6 |
+| Four million arithmetic steps | Off | 64.55 ms | 1,731 | 0 |
+| Four million arithmetic steps | On | 48.67 ms | 1,646 | 6 |
+
+Promotion saved about 25% on the expensive prefix and cost about 9% on
+the short one. RUSAGE_CHILDREN reported a 5,060 KiB peak in this run.
+This cumulative high-water mark cannot distinguish simultaneous memory
+use or private dirty pages. Minor faults include causes other than COW.
+These results motivate measuring costs before promoting a prefix.
+
 ## Second iteration results
 
 `SearchTree` found a two-squeeze invariant violation on trial 5. The
@@ -10,7 +149,7 @@ removed that extra squeeze and shortened the final delay from six
 decisions to one. The resulting plan, serialized through JSON, reproduced
 the failure on 100 consecutive root replays.
 
-The 20-trial campaign promoted three checkpoints and resumed 12 trials
+The original 20-trial campaign promoted three checkpoints and resumed 12 trials
 from them. Every trial replayed from the original snapshot. A separate
 test exited a suffix worker with status 9, reused its promoted parent, then
 released the parent and reproduced the exit from the root.
@@ -33,6 +172,7 @@ export CGO_ENABLED=0
 ../bin/go test -v -count=1 ../misc/dsim/rpc_test.go ../misc/dsim/explore_test.go
 ../bin/go test -run '^$' -bench Branch -benchtime=20x testing/explore
 ../bin/go test -run '^$' -bench Promotion -benchtime=50x testing/explore
+../bin/go test -run '^$' -bench Campaign -benchtime=10x testing/explore
 ```
 
 [The SDK](src/testing/explore) works inside a seeded simulation. For
@@ -95,7 +235,8 @@ for i, r := range campaign.Trials {
 
 Each result retains the whole plan and trace. The campaign stores parent
 indices, with -1 for FIFO. A UCB score selects a prefix to extend. Each
-prefix tries single-decision delays at later sites before longer delays.
+prefix tries single-decision delays at later sites before longer delays. The third iteration spreads these
+probes across long traces.
 The immediate parent receives the full branch reward, then each earlier
 ancestor gets half as much as its child. Statistics and novelty sets
 span all prefixes of this search and reset on a new campaign. This is
@@ -141,7 +282,8 @@ cd "$RPC25519"
 
 With local rpc25519 revision 934beefd the probe passed 32 trials and
 32 root replays. It recorded 63 to 88 Tube counters per trial and 88
-distinct counters overall. Three promotions served 27 trials. Restricting
+distinct counters overall. The revised policy used ten promotions for 15
+resumes. In the second iteration, three promotions served 27 trials. Restricting
 promotion to the exact end of a squeeze served only 11. Allowing safe
 boundaries later in the gap improved reuse. The probe delivers competing
 appends to a single receiver, exercises Tube's TermsRLE append, truncate,
@@ -166,9 +308,9 @@ a real component, with no full cluster, network or persistent storage.
   The target stays runnable. No virtual clock changes or PRNG reseeding
   are needed. Replay repeats the action and compares ordered queue IDs,
   winners, events and exit status after execution. Global queues, overflow
-  beyond the local ring, individual select, allocation, GC and timer
-  decisions are outside this trace. Process-wide goroutine IDs may differ
-  across independently constructed snapshots.
+  beyond the local ring, allocation and individual GC decisions remain
+  outside this trace. Select and timer contests use the separate choice
+  buffer described above.
 * Search uses one UCB1 arm per FIFO decision. Repeating an identical
   intervention wasted the original budget, so each pull now extends the
   squeeze by one. An arm retires when a longer delay cannot change the
@@ -213,15 +355,66 @@ and completed trace records, but may lose events. The mailbox holds
 Use checkpoints serially, join worker work and close each snapshot.
 Do not call testing.T methods in workers to report findings to the parent.
 
-## Next experiments
+## Implementation plan
 
-Measure end-to-end campaigns with and without promotion, including setup,
-page faults and memory pressure. Compare the learned policy with a fixed
-budget of uniformly sampled plans across seeds. Long traces still need
-better site selection and compact storage. Extend recording to select and
-timer choices, then try a fully in-memory Tube cluster with controlled
-faults. Separate replay across independently constructed roots will need
-stable actor identities.
+The first supported target should be pure Go on Linux/amd64 with one
+seeded synctest bubble, simulated resources and one controller. Keep
+`Freeze`, `Always`, `Sometimes`, `Cover` and `Boundary` as the application
+surface. Move search policy, budgeting and corpus persistence into the
+controller. Treat these milestones and gates as proposals.
+
+1. **Make a replay failure actionable.** Define a versioned decision
+   stream shared by schedule, select and timer hooks. Add executable
+   build identity, setup digest, seed and runtime settings to the archive.
+   Check alternatives as execution proceeds and stop at the first
+   divergence with expected and actual records. Use stable call-site and
+   actor identities. Gate on independent-process replay of the RPC and
+   Tube workloads across host noise, deliberate per-field corruption and
+   fail-fast rejection of incompatible builds.
+2. **Harden fork and cleanup.** Audit the full runtime state inherited
+   by workers, including signals, poller registrations, entropy, profiling,
+   GC and descriptors. Reject unsupported configurations before the first
+   fork. Add controller-owned deadlines and child supervision, process and
+   memory caps, structured reporting of hangs and worker crashes, and
+   recovery when a promoted process dies. Exercise interrupted forks,
+   controller death, exhausted buffers and repeated promotion under load.
+   Gate on bounded teardown, no zombies or leaked descriptors, and no
+   changes to the parent simulation. Keep this work separate from policy.
+3. **Unify interventions and reduction.** Turn a trace into a queue of
+   candidate mutations across all three kinds, with bounded combinations
+   and prefix reuse. Keep the controller's randomness independent of the
+   simulation. Add compact append-only trace chunks shared by prefix,
+   sparse coverage deltas and streaming failure capture. Reduce both
+   overrides and squeezes while preserving an assertion ID or crash
+   signature. Gate on a planted bug requiring all three kinds, successful
+   reduction and replay from disk with the original controller gone.
+4. **Budget the corpus.** Measure fork cost, prefix time, suffix reuse,
+   peak concurrent RSS and private dirty pages on representative heaps.
+   Promote when expected saved work exceeds setup and retention cost.
+   Evict by measured reuse under a byte and process budget. Keep a
+   root-only mode. Compare identical plan sequences in both modes and
+   require equal decisions and outcomes. Measure whole campaigns including
+   cold setup, failed promotions, GC-heavy workers and controller memory.
+5. **Evaluate policies independently.** Keep a seeded uniform allocation
+   in every evaluation. Compare coverage-only, hints, UCB and a mixed
+   strategy under equal branch and wall-time budgets. Hold out workloads
+   and seeds before tuning. Report unique reproducible failures, trials
+   and time to first failure, replay divergence and cost per new state.
+   Include absent and misleading hints. Enable adaptive selection by
+   default only if it improves held-out discovery without sacrificing
+   baseline coverage on unhinted workloads.
+6. **Ship a bounded runner.** Add a command for campaign, replay,
+   reduction and corpus inspection, with machine-readable reports and
+   reproducible CI presets. Extend the three-node probe with client writes,
+   per-commit checks, repeated leader changes, simulated crashes and
+   recovery. Include the RPC and Tube probes as integration gates, with
+   Tube supplied as an optional local dependency. Run a long soak and
+   the supported toolchain test matrix before removing the experimental
+   label. Consider parallel controllers and other platforms afterwards.
+
+The first deliverable should combine milestones 1 and 2 in a replay-only
+runner. A search result needs to survive process loss and distinguish
+a real finding from infrastructure failure before scaling campaigns.
 
 ---
 

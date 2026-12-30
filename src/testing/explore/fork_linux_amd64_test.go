@@ -71,21 +71,27 @@ func TestBranches(t *testing.T) {
 // A publisher and eight readers race. The first early read is a hint.
 // Three early reads violate the safety property.
 func TestSearch(t *testing.T) {
-	with := firstFailure(t, true)
-	without := firstFailure(t, false)
-	t.Logf("first violation with hint at %d, without at %d", with, without)
-	if with >= without {
-		t.Fatal("hint did not prioritize the publisher")
-	}
+	runtime.ResetDsimSeed(42)
+	synctest.Test(t, func(t *testing.T) {
+		with := firstFailure(t, true)
+		without := firstFailure(t, false)
+		t.Logf("first violation with hint at %d, without at %d", with, without)
+		if with >= without {
+			t.Fatal("hint did not prioritize the publisher")
+		}
+	})
 }
 
 func firstFailure(t *testing.T, hint bool) int {
-	runtime.ResetDsimSeed(42)
 	c, err := Freeze(func() {
 		arrivals := make(chan int, 9)
 		for i := range 9 {
 			go func() { arrivals <- i }()
 		}
+		// Keep the observer out of the runnable set until all nine
+		// arrivals are queued. Otherwise its wakeup can give the two
+		// campaigns different numbers of eligible decisions.
+		synctest.Wait()
 		ready := false
 		early := 0
 		for range 9 {

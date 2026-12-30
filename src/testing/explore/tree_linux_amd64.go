@@ -7,6 +7,7 @@ package explore
 import (
 	"errors"
 	"math"
+	"math/bits"
 	"slices"
 )
 
@@ -19,8 +20,9 @@ func (r Result) Plan() []Action {
 }
 
 type prefix struct {
-	plan            []Action
-	words, position int
+	plan                  []Action
+	words, position       int
+	choiceWords, contests int
 }
 
 func (p *prefix) matches(plan []Action) bool {
@@ -43,13 +45,14 @@ func decisions(trace []uint64) int {
 func (c *Checkpoint) promote(r Result, boundary int) error {
 	plan := r.Plan()
 	words := r.Boundaries[boundary]
-	p := &prefix{plan, words, decisions(r.Trace[:words])}
-	got, err := c.run(plan, boundary+1)
+	p := &prefix{plan: plan, words: words, position: decisions(r.Trace[:words])}
+	got, err := c.run(plan, nil, boundary+1)
 	if err != nil {
 		return err
 	}
 	c.cache = p
-	if !slices.Equal(got.Trace, r.Trace[:words]) {
+	p.choiceWords, p.contests = c.box.choices.Used, len(got.Choices)
+	if p.contests > len(r.Choices) || !sameChoices(got.Choices, r.Choices[:p.contests]) || !slices.Equal(got.Trace, r.Trace[:words]) {
 		return errors.New("explore: promotion prefix diverged")
 	}
 	return nil
@@ -80,16 +83,37 @@ type Campaign struct {
 type node struct {
 	plan        []Action
 	next, limit int
+	cursor      uint
 	longer      []Action
 	visits      int
 	total       float64
+	goal        bool
 }
 
 func (n *node) available() bool { return n.next < n.limit || len(n.longer) > 0 }
 func (n *node) take() []Action {
 	var a Action
 	if n.next < n.limit {
-		a = Action{n.next, 1}
+		start := n.next
+		origin := 0
+		if len(n.plan) > 0 {
+			last := n.plan[len(n.plan)-1]
+			origin = last.Start + last.Duration
+		}
+		// On long traces, sample the start, midpoint, quarters, etc.
+		// Skip holes above the actual length in the next power of two.
+		if span := n.limit - origin; span >= 64 {
+			shift := bits.UintSize - bits.Len(uint(span-1))
+			for {
+				offset := int(bits.Reverse(n.cursor) >> shift)
+				n.cursor++
+				if offset < span {
+					start = origin + offset
+					break
+				}
+			}
+		}
+		a = Action{start, 1}
 		n.next++
 	} else {
 		a = n.longer[0]
@@ -102,7 +126,11 @@ func (n *node) take() []Action {
 // bandit arm. Novel outcomes reward its ancestors at half credit per hop.
 // A marked prefix may be promoted for a burst of suffix trials. Replay
 // always starts at the original checkpoint, even after a cache hit.
-func (c *Checkpoint) SearchTree(budget, depth int) (out Campaign, err error) {
+func (c *Checkpoint) SearchTree(budget, depth int) (Campaign, error) {
+	return c.searchTree(budget, depth, true)
+}
+
+func (c *Checkpoint) searchTree(budget, depth int, promote bool) (out Campaign, err error) {
 	if budget < 1 || depth < 1 || depth > 32 {
 		return out, errors.New("explore: invalid budget or depth")
 	}
@@ -124,9 +152,21 @@ func (c *Checkpoint) SearchTree(budget, depth int) (out Campaign, err error) {
 				}
 				v := float64(n.visits)
 				score := n.total/v + math.Sqrt(2*math.Log(float64(step+1))/v)
+				// Give a newly reached goal a short burst, then
+				// return to confidence-based allocation.
+				if n.goal && n.visits <= 3 {
+					score += 1
+				}
 				if score > best {
 					best, parent = score, i
 				}
+			}
+			// Backpropagation counts every trial as a root visit, even
+			// when no new starting site was sampled. Reserve a quarter of
+			// early trials for first squeezes unless the preferred
+			// prefix reached a new Sometimes goal.
+			if nodes[0].next < nodes[0].limit && nodes[0].next*4 < step && parent >= 0 && !nodes[parent].goal {
+				parent = 0
 			}
 			if parent < 0 {
 				break
@@ -141,7 +181,7 @@ func (c *Checkpoint) SearchTree(budget, depth int) (out Campaign, err error) {
 			// Reuse the latest boundary between the last squeeze and
 			// the next one. A squeeze in progress has a live target
 			// and cannot be restarted from its middle.
-			if c.cache == nil && parent > 0 && n.available() && budget-step >= 2 {
+			if promote && c.cache == nil && parent > 0 && n.available() && budget-step >= 2 {
 				r := out.Trials[parent]
 				last := n.plan[len(n.plan)-1]
 				next := plan[len(plan)-1]
@@ -164,6 +204,14 @@ func (c *Checkpoint) SearchTree(budget, depth int) (out Campaign, err error) {
 		out.Parent = append(out.Parent, parent)
 		reward := f.score(r)
 		n := node{plan: plan, visits: 1, total: reward}
+		if parent >= 0 {
+			for _, ev := range r.Events {
+				if ev.Kind == "sometimes" && !slices.Contains(out.Trials[parent].Events, ev) {
+					n.goal = true
+					break
+				}
+			}
+		}
 		if len(plan) < depth && !r.Failed() {
 			n.limit = decisions(r.Trace)
 		}
@@ -247,7 +295,10 @@ func (c *Checkpoint) Minimize(r Result, budget int) (Result, error) {
 					candidate[i].Duration = d
 				}
 				budget--
-				got, err := c.RunPlan(candidate)
+				got, err := c.RunChoices(candidate, r.Overrides)
+				if err == errChoice {
+					continue
+				}
 				if err != nil {
 					return r, err
 				}

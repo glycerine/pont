@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"internal/coverage/cfile"
+	"internal/runtime/branch"
 	"runtime"
 	"slices"
 	"syscall"
@@ -23,7 +24,7 @@ import (
 func fork(worker bool) (int, uintptr)
 
 //go:linkname schedule testing/explore.schedule
-func schedule(log []uint64, used *int, plan [][2]int, position int)
+func schedule(log []uint64, used *int, plan [][2]int, position int, choices *branch.Buffer)
 
 // Action delays the head of the local run queue for Duration contested
 // decisions, starting at zero-based Start. The zero value observes FIFO.
@@ -34,6 +35,8 @@ type Action struct{ Start, Duration int }
 // Trace consists of repeated [count, chosen, candidate IDs...].
 // Status is the raw Linux wait status. A crash may leave a partial trace.
 type Result struct {
+	Choices    []Choice
+	Overrides  []Override
 	Action     Action   // first squeeze, or zero for FIFO
 	Then       []Action // remaining squeezes in absolute decision order
 	Blocks     []uint64 // compiler coverage, with -covermode=atomic
@@ -46,6 +49,7 @@ type Result struct {
 // Shared only for transport. The socket transfers exclusive ownership.
 // No Go pointers may be stored here.
 type mailbox struct {
+	choices         branch.Buffer
 	plan            [32][2]int
 	n, position     int
 	promote         int // one-based boundary requested, zero for normal execution
@@ -158,9 +162,9 @@ func serve(fd int, b *mailbox, fn func()) {
 	worker.fd, worker.box = fd, b
 	recording = true
 	cfile.ExploreBlocks(true)
-	schedule(b.trace[:], &b.used, b.plan[:b.n], 0)
+	schedule(b.trace[:], &b.used, b.plan[:b.n], 0, &b.choices)
 	fn()
-	schedule(nil, nil, nil, 0)
+	schedule(nil, nil, nil, 0, nil)
 	out := Result{Events: events, Boundaries: worker.boundaries}
 	out.Blocks = cfile.ExploreBlocks(false)
 	data, err := json.Marshal(out)
@@ -184,13 +188,13 @@ func Boundary() {
 	if b.promote != len(worker.boundaries) || b.used < 0 {
 		return
 	}
-	schedule(nil, nil, nil, 0)
+	schedule(nil, nil, nil, 0, nil)
 	syscall.RawSyscall(syscall.SYS_ALARM, 0, 0, 0)
 	b.parked = true
 	if !signalByte(worker.fd, syscall.SYS_WRITE) || !awaitWorker(worker.fd, b) {
 		syscall.Exit(0)
 	}
-	schedule(b.trace[:], &b.used, b.plan[:b.n], b.position)
+	schedule(b.trace[:], &b.used, b.plan[:b.n], b.position, &b.choices)
 }
 
 func (c *Checkpoint) exchange() error {
@@ -214,10 +218,10 @@ func (c *Checkpoint) Run(a Action) (Result, error) {
 // RunPlan runs up to 32 nonoverlapping squeezes. Start always counts from
 // the root. The empty plan observes FIFO.
 func (c *Checkpoint) RunPlan(plan []Action) (Result, error) {
-	return c.run(plan, 0)
+	return c.run(plan, nil, 0)
 }
 
-func (c *Checkpoint) run(plan []Action, promote int) (Result, error) {
+func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Result, error) {
 	var r Result
 	if recording || c.box == nil || len(plan) > len(c.box.plan) {
 		return r, errors.New("explore: closed checkpoint or invalid plan")
@@ -230,6 +234,17 @@ func (c *Checkpoint) run(plan []Action, promote int) (Result, error) {
 		end = a.Start + a.Duration
 	}
 	b := c.box
+	if len(overrides) > len(b.choices.Overrides) {
+		return r, errors.New("explore: too many overrides")
+	}
+	for i, o := range overrides {
+		if o.Index < 0 || o.Pick < 0 || (o.Kind != Select && o.Kind != Timer) || i > 0 && overrides[i-1].Index >= o.Index {
+			return r, errors.New("explore: invalid choice override")
+		}
+	}
+	x := &b.choices
+	x.N = copy(x.Overrides[:], overrides)
+	x.Used, x.Count, x.Applied, x.Invalid = 0, 0, 0, false
 	b.used, b.position, b.size, b.status, b.errno = 0, 0, 0, 0, 0
 	b.parked, b.promote = false, promote
 	suffix := plan
@@ -238,6 +253,7 @@ func (c *Checkpoint) run(plan []Action, promote int) (Result, error) {
 			return r, errors.New("explore: plan outside promoted prefix")
 		}
 		b.used, b.position = p.words, p.position
+		x.Used, x.Count = p.choiceWords, p.contests
 		suffix = plan[len(p.plan):]
 	}
 	b.n = len(suffix)
@@ -247,7 +263,7 @@ func (c *Checkpoint) run(plan []Action, promote int) (Result, error) {
 	if err := c.exchange(); err != nil {
 		return r, err
 	}
-	if b.used < 0 || b.size < 0 {
+	if b.used < 0 || b.size < 0 || x.Used < 0 {
 		return r, errors.New("explore: trace or event buffer exhausted")
 	}
 	if promote > 0 && !b.parked {
@@ -261,6 +277,11 @@ func (c *Checkpoint) run(plan []Action, promote int) (Result, error) {
 	if len(plan) > 0 {
 		r.Action, r.Then = plan[0], slices.Clone(plan[1:])
 	}
+	if x.Invalid || x.Applied != x.N {
+		return r, errChoice
+	}
+	r.Overrides = slices.Clone(overrides)
+	r.Choices = decodeChoices(x)
 	r.Status = syscall.WaitStatus(b.status)
 	r.Trace = slices.Clone(b.trace[:b.used])
 	return r, nil

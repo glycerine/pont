@@ -46,7 +46,7 @@ func (r Result) Failed() bool {
 // Replay reruns the intervention and checks every recorded alternative,
 // choice, observation and exit status, including trace length.
 func (c *Checkpoint) Replay(want Result) error {
-	got, err := c.RunPlan(want.Plan())
+	got, err := c.RunChoices(want.Plan(), want.Overrides)
 	if err != nil {
 		return err
 	}
@@ -56,6 +56,9 @@ func (c *Checkpoint) Replay(want Result) error {
 			i++
 		}
 		return fmt.Errorf("explore: schedule diverged at word %d", i)
+	}
+	if !sameChoices(got.Choices, want.Choices) {
+		return fmt.Errorf("explore: select or timer decisions diverged")
 	}
 	if !slices.Equal(got.Blocks, want.Blocks) || !slices.Equal(got.Boundaries, want.Boundaries) || !slices.Equal(got.Events, want.Events) || got.Status != want.Status {
 		return fmt.Errorf("explore: observations or worker status diverged")

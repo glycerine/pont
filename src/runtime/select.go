@@ -285,6 +285,9 @@ retry:
 		nextp  **waitingG
 	)
 
+	if exploration.choices != nil && len(pollorder) > 1 {
+		exploreSelect(scases, pollorder, nsends, sys.GetCallerPC())
+	}
 	// pass 1 - look for something already waiting
 	var casi int
 	var cas *scase

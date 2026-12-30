@@ -135,7 +135,7 @@ func TestPromotedWorkerExit(t *testing.T) {
 	if err := c.promote(r, 0); err != nil {
 		t.Fatal(err)
 	}
-	crash, err := c.RunPlan([]Action{{0, 1}, {1, 1}})
+	crash, err := c.RunPlan([]Action{{0, 1}, {decisions(r.Trace[:r.Boundaries[0]]), 1}})
 	if err != nil || crash.Status.ExitStatus() != 9 {
 		t.Fatalf("worker %+v %v", crash, err)
 	}
@@ -170,16 +170,16 @@ func BenchmarkPromotion(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer c.Close()
-			plan := []Action{{0, 1}, {1, 1}}
+			r, err := c.Run(Action{0, 1})
+			if err != nil {
+				b.Fatal(err)
+			}
+			plan := []Action{{0, 1}, {decisions(r.Trace[:r.Boundaries[0]]), 1}}
 			want, err := c.RunPlan(plan)
 			if err != nil || want.Failed() {
 				b.Fatalf("%+v %v", want, err)
 			}
 			if name == "promoted" {
-				r, err := c.Run(plan[0])
-				if err != nil {
-					b.Fatal(err)
-				}
 				if err := c.promote(r, 0); err != nil {
 					b.Fatal(err)
 				}

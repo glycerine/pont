@@ -57,6 +57,7 @@ var depsRules = `
 	  internal/nettrace,
 	  internal/platform,
 	  internal/profilerecord,
+	  internal/runtime/branch,
 	  internal/runtime/pprof/label,
 	  internal/syslist,
 	  internal/trace/tracev2,
@@ -85,6 +86,7 @@ var depsRules = `
 	internal/goexperiment,
 	internal/goos,
 	internal/profilerecord,
+	internal/runtime/branch,
 	internal/runtime/pprof/label,
 	internal/strconv,
 	internal/trace/tracev2,
@@ -913,6 +915,9 @@ var depsRules = `
 	internal/coverage/pods
 	< internal/coverage/cfile
 	< runtime/coverage;
+
+	FMT, compress/gzip, encoding/json, internal/coverage/cfile
+	< testing/explore;
 
 	internal/coverage/cfile, internal/fuzz, internal/testlog, runtime/pprof, regexp
 	< testing/internal/testdeps;
