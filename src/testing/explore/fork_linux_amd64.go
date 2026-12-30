@@ -12,7 +12,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"internal/coverage/cfile"
 	"runtime"
+	"slices"
 	"syscall"
 	"unsafe"
 )
@@ -21,7 +23,7 @@ import (
 func fork(worker bool) (int, uintptr)
 
 //go:linkname schedule testing/explore.schedule
-func schedule(log []uint64, used *int, start, duration int)
+func schedule(log []uint64, used *int, plan [][2]int, position int)
 
 // Action delays the head of the local run queue for Duration contested
 // decisions, starting at zero-based Start. The zero value observes FIFO.
@@ -32,21 +34,27 @@ type Action struct{ Start, Duration int }
 // Trace consists of repeated [count, chosen, candidate IDs...].
 // Status is the raw Linux wait status. A crash may leave a partial trace.
 type Result struct {
-	Action Action
-	Trace  []uint64
-	Events []Event
-	Status syscall.WaitStatus
+	Action     Action   // first squeeze, or zero for FIFO
+	Then       []Action // remaining squeezes in absolute decision order
+	Blocks     []uint64 // compiler coverage, with -covermode=atomic
+	Boundaries []int    // trace word offsets at Boundary calls
+	Trace      []uint64
+	Events     []Event
+	Status     syscall.WaitStatus
 }
 
 // Shared only for transport. The socket transfers exclusive ownership.
 // No Go pointers may be stored here.
 type mailbox struct {
-	action     Action
-	status     int32
-	errno      uintptr
-	used, size int
-	trace      [65536]uint64
-	data       [65536]byte
+	plan            [32][2]int
+	n, position     int
+	promote         int // one-based boundary requested, zero for normal execution
+	parked, release bool
+	status          int32
+	errno           uintptr
+	used, size      int
+	trace           [65536]uint64
+	data            [65536]byte
 }
 
 // Checkpoint is a frozen process. Use serially and always call Close.
@@ -54,6 +62,7 @@ type Checkpoint struct {
 	pid, fd int
 	mem     []byte
 	box     *mailbox
+	cache   *prefix
 }
 
 // Freeze snapshots the current heap and goroutines. Call runtime.ResetDsimSeed
@@ -104,22 +113,17 @@ func signalByte(fd int, op uintptr) bool {
 	}
 }
 
-func serve(fd int, b *mailbox, fn func()) {
+// Both the root and a promoted worker serve the same socket. While the
+// latter owns it, the root is blocked in wait4. Only a new child returns
+// true. On EOF releasing a promoted process also wakes its parent.
+func awaitWorker(fd int, b *mailbox) bool {
 	for signalByte(fd, syscall.SYS_READ) {
+		if b.release {
+			return false
+		}
 		pid, errno := fork(true)
 		if pid == 0 {
-			syscall.Close(fd)
-			recording = true
-			schedule(b.trace[:], &b.used, b.action.Start, b.action.Duration)
-			fn()
-			schedule(nil, nil, 0, 0)
-			data, err := json.Marshal(events)
-			if err != nil || len(data) > len(b.data) {
-				b.size = -1
-			} else {
-				b.size = copy(b.data[:], data)
-			}
-			syscall.Exit(0)
+			return true
 		}
 		if pid < 0 && errno == 0 {
 			errno = uintptr(syscall.EBUSY)
@@ -135,35 +139,130 @@ func serve(fd int, b *mailbox, fn func()) {
 		}
 		b.errno = errno
 		if !signalByte(fd, syscall.SYS_WRITE) {
-			return
+			break
 		}
 	}
+	return false
+}
+
+var worker struct {
+	fd         int
+	box        *mailbox
+	boundaries []int
+}
+
+func serve(fd int, b *mailbox, fn func()) {
+	if !awaitWorker(fd, b) {
+		return
+	}
+	worker.fd, worker.box = fd, b
+	recording = true
+	cfile.ExploreBlocks(true)
+	schedule(b.trace[:], &b.used, b.plan[:b.n], 0)
+	fn()
+	schedule(nil, nil, nil, 0)
+	out := Result{Events: events, Boundaries: worker.boundaries}
+	out.Blocks = cfile.ExploreBlocks(false)
+	data, err := json.Marshal(out)
+	if err != nil || len(data) > len(b.data) {
+		b.size = -1
+	} else {
+		b.size = copy(b.data[:], data)
+	}
+	syscall.Exit(0)
+}
+
+// Boundary marks a safe checkpoint site in the simulation. It does not
+// yield. A requested promotion leaves this process waiting here, and only
+// suffix workers return to the callback. No squeeze may span the boundary.
+func Boundary() {
+	if !recording {
+		return
+	}
+	b := worker.box
+	worker.boundaries = append(worker.boundaries, b.used)
+	if b.promote != len(worker.boundaries) || b.used < 0 {
+		return
+	}
+	schedule(nil, nil, nil, 0)
+	syscall.RawSyscall(syscall.SYS_ALARM, 0, 0, 0)
+	b.parked = true
+	if !signalByte(worker.fd, syscall.SYS_WRITE) || !awaitWorker(worker.fd, b) {
+		syscall.Exit(0)
+	}
+	schedule(b.trace[:], &b.used, b.plan[:b.n], b.position)
+}
+
+func (c *Checkpoint) exchange() error {
+	if !signalByte(c.fd, syscall.SYS_WRITE) || !signalByte(c.fd, syscall.SYS_READ) {
+		return errors.New("explore: lost checkpoint")
+	}
+	if c.box.errno != 0 {
+		return syscall.Errno(c.box.errno)
+	}
+	return nil
 }
 
 // Run executes one independent branch. A nonzero Status is a finding.
 func (c *Checkpoint) Run(a Action) (Result, error) {
+	if a == (Action{}) {
+		return c.RunPlan(nil)
+	}
+	return c.RunPlan([]Action{a})
+}
+
+// RunPlan runs up to 32 nonoverlapping squeezes. Start always counts from
+// the root. The empty plan observes FIFO.
+func (c *Checkpoint) RunPlan(plan []Action) (Result, error) {
+	return c.run(plan, 0)
+}
+
+func (c *Checkpoint) run(plan []Action, promote int) (Result, error) {
 	var r Result
-	if recording || c.box == nil || a.Start < 0 || a.Duration < 0 {
-		return r, errors.New("explore: closed checkpoint or invalid action")
+	if recording || c.box == nil || len(plan) > len(c.box.plan) {
+		return r, errors.New("explore: closed checkpoint or invalid plan")
+	}
+	end := 0
+	for _, a := range plan {
+		if a.Start < end || a.Duration <= 0 || a.Start+a.Duration < a.Start {
+			return r, errors.New("explore: invalid or overlapping squeeze")
+		}
+		end = a.Start + a.Duration
 	}
 	b := c.box
-	b.action, b.used, b.size = a, 0, 0
-	if !signalByte(c.fd, syscall.SYS_WRITE) || !signalByte(c.fd, syscall.SYS_READ) {
-		return r, errors.New("explore: lost checkpoint")
+	b.used, b.position, b.size, b.status, b.errno = 0, 0, 0, 0, 0
+	b.parked, b.promote = false, promote
+	suffix := plan
+	if p := c.cache; p != nil {
+		if !p.matches(plan) {
+			return r, errors.New("explore: plan outside promoted prefix")
+		}
+		b.used, b.position = p.words, p.position
+		suffix = plan[len(p.plan):]
 	}
-	if b.errno != 0 {
-		return r, syscall.Errno(b.errno)
+	b.n = len(suffix)
+	for i, a := range suffix {
+		b.plan[i] = [2]int{a.Start, a.Duration}
 	}
-	r.Action, r.Status = a, syscall.WaitStatus(b.status)
+	if err := c.exchange(); err != nil {
+		return r, err
+	}
 	if b.used < 0 || b.size < 0 {
 		return r, errors.New("explore: trace or event buffer exhausted")
 	}
-	r.Trace = append([]uint64(nil), b.trace[:b.used]...)
-	if r.Status == 0 {
-		if err := json.Unmarshal(b.data[:b.size], &r.Events); err != nil {
+	if promote > 0 && !b.parked {
+		return r, errors.New("explore: promotion boundary not reached")
+	}
+	if b.status == 0 && !b.parked {
+		if err := json.Unmarshal(b.data[:b.size], &r); err != nil {
 			return r, fmt.Errorf("explore: missing worker report: %w", err)
 		}
 	}
+	if len(plan) > 0 {
+		r.Action, r.Then = plan[0], slices.Clone(plan[1:])
+	}
+	r.Status = syscall.WaitStatus(b.status)
+	r.Trace = slices.Clone(b.trace[:b.used])
 	return r, nil
 }
 

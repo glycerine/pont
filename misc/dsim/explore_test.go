@@ -29,6 +29,7 @@ func TestForkRPC(t *testing.T) {
 			for i := range suffix {
 				if i == suffix/2 {
 					runtime.GC()
+					explore.Boundary()
 				}
 				explore.Cover(fmt.Sprint(<-results))
 			}
@@ -55,11 +56,34 @@ func TestForkRPC(t *testing.T) {
 		if changed.Events == nil {
 			t.Fatal("no squeeze changed replies")
 		}
-		t.Logf("%d suffix replies, %d FIFO trace words, first changed action %+v", suffix, len(base.Trace), changed.Action)
+		// Start a second squeeze after the forced collection. Its
+		// decision index depends on the first intervention's schedule.
+		start := 0
+		for tr := changed.Trace[:changed.Boundaries[0]]; len(tr) > 0; tr = tr[2+tr[0]:] {
+			start++
+		}
+		var twice explore.Result
+		for i := range 32 {
+			r, err := c.RunPlan([]explore.Action{changed.Action, {Start: start + i, Duration: 3}})
+			if err != nil || r.Failed() || len(r.Events) != suffix {
+				t.Fatalf("second squeeze status %v events %d err %v", r.Status, len(r.Events), err)
+			}
+			if !slices.Equal(r.Events[:suffix/2], changed.Events[:suffix/2]) {
+				t.Fatal("second squeeze changed earlier replies")
+			}
+			if !slices.Equal(r.Events, changed.Events) {
+				twice = r
+				break
+			}
+		}
+		if twice.Events == nil {
+			t.Fatal("second squeeze never changed a later reply")
+		}
+		t.Logf("%d suffix replies, %d FIFO trace words, plan %+v", suffix, len(base.Trace), twice.Plan())
 		for i := range 100 {
-			for _, r := range []explore.Result{base, changed} {
+			for _, r := range []explore.Result{base, changed, twice} {
 				if err := c.Replay(r); err != nil {
-					t.Fatalf("replay %d %+v: %v", i, r.Action, err)
+					t.Fatalf("replay %d %+v: %v", i, r.Plan(), err)
 				}
 			}
 		}

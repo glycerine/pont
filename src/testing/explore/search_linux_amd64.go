@@ -46,7 +46,7 @@ func (r Result) Failed() bool {
 // Replay reruns the intervention and checks every recorded alternative,
 // choice, observation and exit status, including trace length.
 func (c *Checkpoint) Replay(want Result) error {
-	got, err := c.Run(want.Action)
+	got, err := c.RunPlan(want.Plan())
 	if err != nil {
 		return err
 	}
@@ -57,7 +57,7 @@ func (c *Checkpoint) Replay(want Result) error {
 		}
 		return fmt.Errorf("explore: schedule diverged at word %d", i)
 	}
-	if !slices.Equal(got.Events, want.Events) || got.Status != want.Status {
+	if !slices.Equal(got.Blocks, want.Blocks) || !slices.Equal(got.Boundaries, want.Boundaries) || !slices.Equal(got.Events, want.Events) || got.Status != want.Status {
 		return fmt.Errorf("explore: observations or worker status diverged")
 	}
 	return nil
@@ -77,8 +77,7 @@ func (c *Checkpoint) Search(budget int) ([]Result, error) {
 		done  bool
 	}
 	var arms []arm
-	seen := make(map[Event]bool)
-	edges := make(map[[2]uint64]bool)
+	f := newFeedback()
 	var results []Result
 	for step := range budget {
 		var action Action
@@ -107,50 +106,60 @@ func (c *Checkpoint) Search(budget int) ([]Result, error) {
 			return results, err
 		}
 		results = append(results, r)
-		reward := 0.0
-		var prev, target uint64
-		more := false
-		index := 0
-		for tr := r.Trace; len(tr) > 0; tr = tr[2+tr[0]:] {
-			if step == 0 {
-				arms = append(arms, arm{})
-			}
-			if index == action.Start {
-				target = tr[2]
-			}
-			// Once the delayed goroutine has run, a longer squeeze
-			// would produce exactly the same prefix and outcome.
-			if index == action.Start+action.Duration {
-				more = tr[2] == target
-			}
-			index++
-			edge := [2]uint64{prev, tr[1]}
-			if !edges[edge] {
-				edges[edge] = true
-				reward += 0.05
-			}
-			prev = tr[1]
+		if step == 0 {
+			arms = make([]arm, decisions(r.Trace))
 		}
-		goal := false
-		for _, e := range r.Events {
-			if !seen[e] {
-				seen[e] = true
-				reward += 0.25
-			}
-			goal = goal || e.Kind == "sometimes"
-		}
-		if goal {
-			reward += 0.5
-		}
-		if r.Failed() {
-			reward = 1
-		}
+		reward := f.score(r)
 		if step > 0 {
 			a := &arms[action.Start]
 			a.pulls++
-			a.total += min(1, reward)
-			a.done = !more
+			a.total += reward
+			a.done = !canExtend(r, action)
 		}
 	}
 	return results, nil
+}
+
+type feedback struct {
+	seen   map[Event]bool
+	edges  map[[2]uint64]bool
+	blocks map[uint64]bool
+}
+
+func newFeedback() feedback {
+	return feedback{make(map[Event]bool), make(map[[2]uint64]bool), make(map[uint64]bool)}
+}
+func (f feedback) score(r Result) float64 {
+	reward := 0.0
+	var prev uint64
+	for tr := r.Trace; len(tr) > 0; tr = tr[2+tr[0]:] {
+		edge := [2]uint64{prev, tr[1]}
+		if !f.edges[edge] {
+			f.edges[edge] = true
+			reward += 0.05
+		}
+		prev = tr[1]
+	}
+	goal := false
+	for _, e := range r.Events {
+		if !f.seen[e] {
+			f.seen[e] = true
+			reward += 0.25
+		}
+		goal = goal || e.Kind == "sometimes"
+	}
+	if goal {
+		reward += 0.5
+	}
+	if r.Failed() {
+		reward = 1
+	}
+
+	for _, id := range r.Blocks {
+		if !f.blocks[id] {
+			reward += 0.1
+			f.blocks[id] = true
+		}
+	}
+	return min(1, reward)
 }

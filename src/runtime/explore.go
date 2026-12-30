@@ -11,16 +11,18 @@ import _ "unsafe" // for go:linkname
 var exploration struct {
 	log             []uint64
 	used            *int
-	start, duration int
+	plan            [][2]int
+	position, index int
 	target          uint64
 }
 
 //go:linkname exploreSchedule testing/explore.schedule
-func exploreSchedule(log []uint64, used *int, start, duration int) {
+func exploreSchedule(log []uint64, used *int, plan [][2]int, position int) {
 	exploration.log = log
 	exploration.used = used
-	exploration.start = start
-	exploration.duration = duration
+	exploration.plan = plan
+	exploration.position = position
+	exploration.index = 0
 	exploration.target = 0
 }
 
@@ -50,17 +52,19 @@ func exploreRunq(pp *p, h, t uint32) {
 	for i := range n {
 		record[2+i] = q[(h+uint32(i))%uint32(len(q))].ptr().goid
 	}
-	if e.start > 0 {
-		e.start--
-	} else if e.duration > 0 {
+	if e.index < len(e.plan) && e.position >= e.plan[e.index][0] {
 		if e.target == 0 {
 			e.target = record[2]
 		}
-		e.duration--
 		if record[2] == e.target {
 			q[head], q[second] = q[second], q[head]
 		}
+		if e.position+1 == e.plan[e.index][0]+e.plan[e.index][1] {
+			e.index++
+			e.target = 0
+		}
 	}
+	e.position++
 	record[1] = q[head].ptr().goid
 	*e.used += len(record)
 }

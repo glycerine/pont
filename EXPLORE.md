@@ -1,5 +1,20 @@
 # Fork exploration on pont_only1thread
 
+## Second iteration results
+
+`SearchTree` found a two-squeeze invariant violation on trial 5. The
+original single-squeeze search exhausted its eight trials without reaching
+it. The three-stage test requires a reversed arrival order in the first
+and last stages. Reversing the middle stage is irrelevant. The reducer
+removed that extra squeeze and shortened the final delay from six
+decisions to one. The resulting plan, serialized through JSON, reproduced
+the failure on 100 consecutive root replays.
+
+The 20-trial campaign promoted three checkpoints and resumed 12 trials
+from them. Every trial replayed from the original snapshot. A separate
+test exited a suffix worker with status 9, reused its promoted parent, then
+released the parent and reproduced the exit from the root.
+
 ## Running the prototype
 
 Rebuild the complete toolchain together. An older compiler and a new
@@ -17,6 +32,7 @@ export CGO_ENABLED=0
 ../bin/go test -v -count=1 testing/explore
 ../bin/go test -v -count=1 ../misc/dsim/rpc_test.go ../misc/dsim/explore_test.go
 ../bin/go test -run '^$' -bench Branch -benchtime=20x testing/explore
+../bin/go test -run '^$' -bench Promotion -benchtime=50x testing/explore
 ```
 
 [The SDK](src/testing/explore) works inside a seeded simulation. For
@@ -52,6 +68,87 @@ records true observations. Cover records each visit. Use bounded names.
 A Result can be encoded with encoding/json. Keep the seed, binary and
 setup inputs too. A saved result alone cannot recreate the live checkpoint.
 
+## Multi-squeeze search
+
+Use `c.RunPlan([]explore.Action{{Start: 0, Duration: 1}, {Start: 3, Duration: 1}})`
+to replay specific interventions. Starts are absolute, zero-based indices
+in the resulting execution. Plans must be ordered, positive in duration,
+nonoverlapping and no longer than 32 actions. A plan may run past the
+end of a trace. Use `r.Plan()` to reconstruct it from a result.
+
+For automatic exploration, place `explore.Boundary()` at safe protocol
+boundaries in the callback. A boundary is optional. The search also
+works without a physical snapshot of the prefix.
+
+```go
+campaign, err := c.SearchTree(64, 3) // up to 64 trials, up to 3 squeezes
+if err != nil { t.Fatal(err) }
+for i, r := range campaign.Trials {
+    if r.Failed() {
+        small, err := c.Minimize(r, 32)
+        if err != nil { t.Fatal(err) }
+        t.Fatalf("trial %d parent %d reduced to %v, events %v, status %v",
+            i, campaign.Parent[i], small.Plan(), small.Events, small.Status)
+    }
+}
+```
+
+Each result retains the whole plan and trace. The campaign stores parent
+indices, with -1 for FIFO. A UCB score selects a prefix to extend. Each
+prefix tries single-decision delays at later sites before longer delays.
+The immediate parent receives the full branch reward, then each earlier
+ancestor gets half as much as its child. Statistics and novelty sets
+span all prefixes of this search and reset on a new campaign. This is
+a heuristic with changing rewards and a growing set of arms.
+
+The controller holds at most one extra live snapshot. When a prefix
+has more suffixes to try, the controller can rerun it to the latest
+marked boundary between squeezes. It verifies the recorded schedule
+prefix. The worker cancels its alarm, waits on the control socket and
+forks suffix workers. The root waits for that worker to exit. Each
+suffix inherits the heap, events and compiler counters. Its trace
+appends to the saved prefix. Switching to an incompatible plan releases
+the promoted process. SearchTree releases it before returning. A trial
+budget excludes promotion runs. Replay after search checks the whole
+execution from the root, including boundary offsets and coverage IDs.
+
+Minimize tries deleting each squeeze and shortening its duration. It
+preserves the ordered names of failed invariants and the raw exit status.
+The budget counts candidate runs. Two additional replays check the input
+and output. Reduction is greedy and cannot distinguish two unrelated
+crashes with the same wait status.
+
+## Compiler coverage and Tube
+
+Build with `-covermode=atomic -coverpkg=<application package>` to reward
+new compiler blocks. The worker clears application counters in its own
+copy of memory before the callback. It reports executed counter offsets
+in `Result.Blocks`. IDs are local to the binary. Each new ID earns 0.1
+within the same reward cap. The SDK, hard-coded runtime dependency IDs
+and non-atomic counters are excluded. The regular Go test coverage report
+only sees the controller. The probe checks worker coverage separately.
+
+Run the optional [Tube probe](misc/dsim/tubeprobe/tube_test.go) from the
+Pont root with a local rpc25519 checkout. Set RPC25519 to its directory.
+
+```sh
+export GOROOT="$PWD" CGO_ENABLED=0
+cd "$RPC25519"
+"$GOROOT/bin/go" test -count=1 -v -covermode=atomic \
+    -coverpkg=github.com/glycerine/rpc25519/tube \
+    "$GOROOT/misc/dsim/tubeprobe/tube_test.go"
+```
+
+With local rpc25519 revision 934beefd the probe passed 32 trials and
+32 root replays. It recorded 63 to 88 Tube counters per trial and 88
+distinct counters overall. Three promotions served 27 trials. Restricting
+promotion to the exact end of a squeeze served only 11. Allowing safe
+boundaries later in the gap improved reuse. The probe delivers competing
+appends to a single receiver, exercises Tube's TermsRLE append, truncate,
+comparison and compaction methods and checks against a plain term slice.
+The delivery and repair policy belongs to the harness. This exercises
+a real component, with no full cluster, network or persistent storage.
+
 ## What runs where
 
 * Freeze forces a GC before the snapshot, which can run other goroutines.
@@ -77,7 +174,7 @@ setup inputs too. A saved result alone cannot recreate the live checkpoint.
   squeeze by one. An arm retires when a longer delay cannot change the
   next recorded choice. New adjacent winners earn 0.05, new events 0.25,
   any reached Sometimes goal 0.5 and failure 1, capped at 1 per branch.
-  Coverage here means scheduling edges and explicit application probes.
+  Compiler coverage adds reward when enabled.
   All arms get one trial before the policy revisits any, so long traces
   can exhaust a small budget before hints matter.
 
@@ -86,8 +183,9 @@ setup inputs too. A saved result alone cannot recreate the live checkpoint.
 On a Linux/amd64 Threadripper 3960X, the seeded RPC test froze 12 live
 net.Pipe pairs after 48 of 192 replies. The remaining 144 replies include
 virtual times and bubble goroutine IDs. A three-decision squeeze starting
-at zero changed the reply sequence. Both FIFO and squeezed traces matched
-100 replays each, including a forced collection halfway through the suffix.
+at zero changed the reply sequence. A second squeeze at decision 340
+after a forced collection changed later replies and preserved the first
+72. FIFO, one squeeze and two squeezes each matched 100 replays.
 The separate pending-timer test checked parent clock and channel isolation.
 
 The nine-actor publisher test explored 37 branches. A Sometimes hint
@@ -99,6 +197,12 @@ writing one byte per 4 KiB page. These timings include fork, execution,
 reporting and reap. They suggest measuring dirty pages on the target
 workload before keeping many live checkpoints.
 
+In a 50-iteration CPU benchmark, a branch with a four-million-step
+arithmetic prefix took 3.54 ms from the root and 0.63 ms from a promoted
+boundary. This measures steady-state suffix reuse. It excludes building
+the promoted checkpoint. Short prefixes may cost more to promote than
+to recompute.
+
 Use trusted, pure Go, in-memory workloads only. No real I/O, shared
 mappings, signal handling, profiling, tracing, watchdogs or foreign
 threads. Guards reject several unsafe states but cannot check all these
@@ -109,10 +213,15 @@ and completed trace records, but may lose events. The mailbox holds
 Use checkpoints serially, join worker work and close each snapshot.
 Do not call testing.T methods in workers to report findings to the parent.
 
-The next experiment should try multiple squeezes from a single snapshot
-and credit earlier actions for novel suffixes. Automatic checkpoint
-promotion, compiler coverage, cross-checkpoint learning, failure reduction
-and a Tube workload remain open.
+## Next experiments
+
+Measure end-to-end campaigns with and without promotion, including setup,
+page faults and memory pressure. Compare the learned policy with a fixed
+budget of uniformly sampled plans across seeds. Long traces still need
+better site selection and compact storage. Extend recording to select and
+timer choices, then try a fully in-memory Tube cluster with controlled
+faults. Separate replay across independently constructed roots will need
+stable actor identities.
 
 ---
 
