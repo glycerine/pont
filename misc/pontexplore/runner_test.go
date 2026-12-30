@@ -26,7 +26,7 @@ func TestCampaignCorpus(t *testing.T) {
 	defer s.Close()
 	run := func(op, input string) {
 		t.Helper()
-		if err := runWorkload(s, op, binary, "TestOrdering", input, 42, 128, 30000000000); err != nil {
+		if err := (campaignOptions{}).runWorkload(s, op, binary, "TestOrdering", input, 42, 128, 30000000000); err != nil {
 			t.Fatal(err)
 		}
 	}

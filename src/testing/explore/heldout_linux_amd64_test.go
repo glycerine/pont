@@ -1,0 +1,116 @@
+// Copyright 2026 The Pont Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license.
+
+package explore
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"testing"
+	"testing/synctest"
+)
+
+// Explicit release experiment. Keep the seed range, workloads, budgets and
+// policy weights fixed across all arms. Replay each discovered signature.
+func TestHeldOutPolicies(t *testing.T) {
+	if os.Getenv("PONT_HELD_OUT") != "1" {
+		t.Skip("set PONT_HELD_OUT=1 to run release evaluation")
+	}
+	t.Setenv("PONT_OPERATION", "campaign")
+	t.Setenv("PONT_TRIALS", "24")
+	t.Setenv("PONT_CAMPAIGN_WALL", "2s")
+	t.Setenv("PONT_CHECKPOINT_KIB", "0")
+	type totals struct {
+		Solved, Trials, FirstTrial, States int
+		FirstNS, WallNS                    int64
+	}
+	for _, width := range []int{2, 3} {
+		for _, hint := range []string{"absent", "informative", "misleading"} {
+			for _, mode := range []string{"uniform", "coverage", "hints", "ucb", "mixed"} {
+				t.Setenv("PONT_POLICY", mode)
+				var total totals
+				for seed := uint64(1009); seed <= 1024; seed++ {
+					sites := rand.New(rand.NewPCG(seed, 9)).Perm(7)
+					target := slices.Clone(sites[:width])
+					slices.Sort(target)
+					// Select one of seven independently schedulable pairs at each stage.
+					// The ordered state machine advances only on the selected target sites.
+					dir := t.TempDir()
+					t.Setenv("PONT_CONTROL_DIR", dir)
+					runtime.ResetDsimSeed(seed)
+					synctest.Test(t, func(t *testing.T) {
+						c, err := Freeze(func() {
+							stage := 0
+							for i := range 7 {
+								ch := make(chan int, 2)
+								go func() { ch <- 1 }()
+								go func() { ch <- 2 }()
+								synctest.Wait()
+								rev := <-ch == 2
+								<-ch
+								if rev {
+									Cover(fmt.Sprint("site ", i))
+									if stage < len(target) && target[stage] == i {
+										stage++
+									}
+								}
+								Sometimes("progress", rev && (hint == "informative" && i == target[0] || hint == "misleading" && i == sites[width]))
+							}
+							Always("ordered stages", stage != width)
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer c.Close()
+						if _, err = c.Control(seed, "held-out"); err != nil {
+							t.Fatal(err)
+						}
+						b, err := os.ReadFile(dir + "/stats")
+						if err != nil {
+							t.Fatal(err)
+						}
+						var s costStats
+						if err = json.Unmarshal(b, &s); err != nil {
+							t.Fatal(err)
+						}
+						if s.Trials < 1 || s.Trials > 24 {
+							t.Fatal(s)
+						}
+						total.Trials += s.Trials
+						total.WallNS += s.WallNS
+						total.States += s.CoverPoints
+						if s.DistinctFailures > 0 {
+							files, err := filepath.Glob(dir + "/bug-*")
+							if err != nil || len(files) == 0 {
+								t.Fatal(files, err)
+							}
+							b, err = os.ReadFile(files[0])
+							if err != nil {
+								t.Fatal(err)
+							}
+							var a Archive
+							if err = a.UnmarshalBinary(b); err != nil {
+								t.Fatal(err)
+							}
+							if a.Result.Status != 0 || a.Result.Signature() != `"ordered stages"` {
+								t.Fatal(a.Result.Signature())
+							}
+							if err = c.Replay(a.Result); err != nil {
+								t.Fatal(err)
+							}
+							total.Solved++
+							total.FirstTrial += s.FirstFailureTrial
+							total.FirstNS += s.FirstFailureNS
+						}
+					})
+				}
+				t.Logf("width=%d hint=%s policy=%s solved=%d/16 trials=%d firstTrialSum=%d firstNsSum=%d coverPoints=%d wallNs=%d", width, hint, mode, total.Solved, total.Trials, total.FirstTrial, total.FirstNS, total.States, total.WallNS)
+			}
+		}
+	}
+}

@@ -60,6 +60,12 @@ func SignalDuringExec() {
 
 func SignalDuringExecPgrp() {
 	// Grab fd 3 which is a pipe we need to read on.
+	// Register the inherited descriptor with the poller. A blocking read
+	// here would prevent both the exec and signal goroutines from running
+	// on a one-thread runtime.
+	if err := syscall.SetNonblock(3, true); err != nil {
+		panic(err)
+	}
 	f := os.NewFile(3, "pipe")
 	go func() {
 		// Nothing will ever get written to the pipe, so we'll

@@ -9,6 +9,7 @@ package runtime_test
 import (
 	"bytes"
 	"errors"
+	"internal/goexperiment"
 	"internal/testenv"
 	"io"
 	"os"
@@ -291,7 +292,11 @@ func TestSignalDuringExec(t *testing.T) {
 }
 
 func TestSignalM(t *testing.T) {
-	r, w, errno := runtime.Pipe()
+	pipe := runtime.Pipe
+	if goexperiment.Onethread {
+		pipe = runtime.NonblockingPipe
+	}
+	r, w, errno := pipe()
 	if errno != 0 {
 		t.Fatal(syscall.Errno(errno))
 	}

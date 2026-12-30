@@ -97,6 +97,7 @@ func ThreadExhaustion() {
 		}()
 		<-c
 	}
+	fmt.Println("completed 100 locks")
 }
 
 func RecursivePanic() {

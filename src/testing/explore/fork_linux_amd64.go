@@ -52,6 +52,12 @@ type Result struct {
 // Shared only for transport. The socket transfers exclusive ownership.
 // No Go pointers may be stored here.
 type mailbox struct {
+	startNS, finishNS int64
+	boundaryCost      [256]struct {
+		ns       int64
+		contests int
+	}
+
 	limits                   Limits
 	server                   int
 	suffix, serving, timeout bool
@@ -204,10 +210,12 @@ func serve(fd int, b *mailbox, fn func()) {
 		return
 	}
 	worker.fd, worker.box = fd, b
+	b.startNS = monotonic()
 	recording = true
 	cfile.ExploreBlocks(true)
 	schedule(b.trace[:], &b.used, b.plan[:b.n], 0, &b.choices)
 	fn()
+	b.finishNS = monotonic()
 	schedule(nil, nil, nil, 0, nil)
 	out := Result{Events: events, Boundaries: worker.boundaries}
 	out.Blocks = cfile.ExploreBlocks(false)
@@ -228,6 +236,10 @@ func Boundary() {
 		return
 	}
 	b := worker.box
+	if i := len(worker.boundaries); i < len(b.boundaryCost) {
+		b.boundaryCost[i].ns = monotonic() - b.startNS
+		b.boundaryCost[i].contests = b.choices.Count
+	}
 	worker.boundaries = append(worker.boundaries, b.used)
 	if b.promote != len(worker.boundaries) || b.used < 0 {
 		return
@@ -379,6 +391,7 @@ func (c *Checkpoint) Close() error {
 	if c.box == nil {
 		return nil
 	}
+	c.cache = nil
 	delete(mailboxes, c.fd)
 	c.box = nil
 	// Later checkpoints may still hold a duplicate of this descriptor.

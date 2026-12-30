@@ -6,7 +6,10 @@
 
 package runtime
 
-import "unsafe"
+import (
+	"internal/goexperiment"
+	"unsafe"
+)
 
 var NonblockingPipe = nonblockingPipe
 var Fcntl = fcntl
@@ -54,10 +57,18 @@ func WaitForSigusr1(r, w int32, ready func(mp *M)) (int64, int64) {
 
 	// Wait for the signal. We use a pipe rather than a note
 	// because write is always async-signal-safe.
-	entersyscallblock()
 	var b byte
-	read(waitForSigusr1.rdpipe, noescape(unsafe.Pointer(&b)), 1)
-	exitsyscall()
+	if goexperiment.Onethread {
+		// The sender and timeout goroutine must run on this same thread.
+		// TestSignalM supplies a nonblocking pipe in this configuration.
+		for read(waitForSigusr1.rdpipe, noescape(unsafe.Pointer(&b)), 1) != 1 {
+			Gosched()
+		}
+	} else {
+		entersyscallblock()
+		read(waitForSigusr1.rdpipe, noescape(unsafe.Pointer(&b)), 1)
+		exitsyscall()
+	}
 
 	gotM := waitForSigusr1.mID
 	testSigusr1 = nil

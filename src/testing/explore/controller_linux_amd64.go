@@ -4,11 +4,13 @@
 package explore
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"slices"
 	"strconv"
+	"time"
 )
 
 // Control handles an external runner request after Freeze. The caller supplies
@@ -66,51 +68,134 @@ func (c *Checkpoint) Control(seed uint64, setup string) (handled bool, err error
 		}
 		return true, err
 	case "campaign":
-		type trial struct {
-			plan      []Action
-			overrides []Override
+		stats, err := c.campaign(seed, budget, write)
+		if err != nil {
+			return true, err
 		}
-		queue := []trial{{}}
-		for i := 0; i < len(queue); i++ {
-			q := queue[i]
-			r, err := c.RunChoices(q.plan, q.overrides)
-			if err == errChoice {
-				continue
-			}
-			if err != nil {
-				return true, err
-			}
-			if r.Failed() {
-				if err = write(fmt.Sprintf("bug-%06d", i), r); err != nil {
-					return true, err
-				}
-			}
-			// Generate squeezes before overrides to visit each combination once.
-			// Interleave kinds so a long scheduler trace cannot consume every slot.
-			start, index := 0, 0
-			if n := len(q.plan); n > 0 {
-				a := q.plan[n-1]
-				start = a.Start + a.Duration
-			}
-			if n := len(q.overrides); n > 0 {
-				index = q.overrides[n-1].Index + 1
-			}
-			limit := decisions(r.Trace)
-			for len(queue) < budget && (index < len(r.Choices) || start < limit) {
-				if index < len(r.Choices) && len(q.overrides) < 32 {
-					d := r.Choices[index]
-					for pick := 1; pick < len(d.Candidates) && len(queue) < budget; pick++ {
-						queue = append(queue, trial{q.plan, append(slices.Clone(q.overrides), Override{Index: index, Kind: d.Kind, Pick: pick})})
-					}
-				}
-				if start < limit && len(q.overrides) == 0 && len(q.plan) < 32 && len(queue) < budget {
-					queue = append(queue, trial{append(slices.Clone(q.plan), Action{start, 1}), nil})
-				}
-				index++
-				start++
-			}
+		data, err := json.Marshal(stats)
+		if err != nil {
+			return true, err
 		}
-		return true, nil
+		return true, os.WriteFile(dir+"/stats", data, 0600)
 	}
 	return true, errors.New("explore: unknown operation")
+}
+
+func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result) error) (stats costStats, err error) {
+	if c.box == nil || recording {
+		return stats, errors.New("explore: campaign requires an open checkpoint")
+	}
+	p := retention{}
+	p.stats.Seed = seed
+	startNS := monotonic()
+	failures := map[string]bool{}
+	var wall time.Duration
+	if value := os.Getenv("PONT_CAMPAIGN_WALL"); value != "" {
+		wall, err = time.ParseDuration(value)
+		if err != nil || wall <= 0 {
+			return costStats{}, errors.New("explore: invalid campaign duration")
+		}
+	}
+	if limit := os.Getenv("PONT_CHECKPOINT_KIB"); limit != "" {
+		p.budgetKiB, err = strconv.ParseInt(limit, 10, 64)
+		if err != nil || p.budgetKiB < 0 {
+			return costStats{}, errors.New("explore: invalid checkpoint budget")
+		}
+	}
+	defer func() { err = errors.Join(err, c.release()) }()
+	policy, err := newAllocator(os.Getenv("PONT_POLICY"), seed)
+	if err != nil {
+		return costStats{}, err
+	}
+	p.stats.Policy = policy.mode
+	queue := []campaignTrial{{parent: -1}}
+	capacity := budget
+	if policy.mode != "" && policy.mode != "fifo" {
+		capacity = min(100000, 4*budget)
+	}
+
+	for i := 0; i < len(queue) && i < budget; i++ {
+		if i > 0 && wall > 0 && monotonic()-startNS >= int64(wall) {
+			p.stats.WallLimitReached = true
+			break
+		}
+		j := i + policy.choose(queue[i:], i)
+		queue[i], queue[j] = queue[j], queue[i]
+		q := queue[i]
+		if err := p.prepare(c, queue[i:min(budget, len(queue))]); err != nil {
+			return costStats{}, err
+		}
+		resumed := c.cache != nil
+		begin := monotonic()
+		r, err := c.RunChoices(q.plan, q.overrides)
+		elapsed := monotonic() - begin
+		p.stats.Trials++
+		if resumed && c.cache != nil {
+			p.stats.Resumes++
+		} else if resumed {
+			p.stats.LostPromotions++
+		}
+		if i == 0 && err == nil && r.Status == 0 && p.budgetKiB > 0 {
+			p.base = r
+			p.candidates = prices(r, c.box)
+			p.overhead = max(1, elapsed-(c.box.finishNS-c.box.startNS))
+		}
+		if err == errChoice {
+			p.stats.Unreachable++
+			policy.observe(Result{}, q.parent)
+			continue
+		}
+		if err != nil {
+			return costStats{}, err
+		}
+		policy.observe(r, q.parent)
+		p.stats.MinorFaults += r.MinorFaults
+		p.stats.PeakWorkerKiB = max(p.stats.PeakWorkerKiB, r.PeakKiB)
+		if r.Failed() {
+			if p.stats.FirstFailureTrial == 0 {
+				p.stats.FirstFailureTrial = i + 1
+				p.stats.FirstFailureNS = monotonic() - startNS
+			}
+			failures[r.Signature()] = true
+			if err = write(fmt.Sprintf("bug-%06d", i), r); err != nil {
+				return costStats{}, err
+			}
+		}
+		queue = q.extend(queue, i, r, capacity)
+	}
+	if err := c.release(); err != nil {
+		return costStats{}, err
+	}
+	p.stats.WallNS = monotonic() - startNS
+	p.stats.DistinctFailures = len(failures)
+	p.stats.CoverPoints = len(policy.blocks) + len(policy.events)
+	return p.stats, nil
+}
+
+func (q campaignTrial) extend(queue []campaignTrial, i int, r Result, capacity int) []campaignTrial {
+	// Generate squeezes before overrides to visit each combination once.
+	// Interleave kinds so a long scheduler trace cannot consume every slot.
+	start, index := 0, 0
+	if n := len(q.plan); n > 0 {
+		a := q.plan[n-1]
+		start = a.Start + a.Duration
+	}
+	if n := len(q.overrides); n > 0 {
+		index = q.overrides[n-1].Index + 1
+	}
+	limit := decisions(r.Trace)
+	for len(queue) < capacity && (index < len(r.Choices) || start < limit) {
+		if index < len(r.Choices) && len(q.overrides) < 32 {
+			d := r.Choices[index]
+			for pick := 1; pick < len(d.Candidates) && len(queue) < capacity; pick++ {
+				queue = append(queue, campaignTrial{i, q.plan, append(slices.Clone(q.overrides), Override{Index: index, Kind: d.Kind, Pick: pick})})
+			}
+		}
+		if start < limit && len(q.overrides) == 0 && len(q.plan) < 32 && len(queue) < capacity {
+			queue = append(queue, campaignTrial{i, append(slices.Clone(q.plan), Action{start, 1}), nil})
+		}
+		index++
+		start++
+	}
+	return queue
 }

@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"internal/asan"
+	"internal/goexperiment"
 	"internal/msan"
 	"internal/profile"
 	"internal/race"
@@ -316,6 +317,13 @@ func TestStackOverflow(t *testing.T) {
 
 func TestThreadExhaustion(t *testing.T) {
 	output := runTestProg(t, "testprog", "ThreadExhaustion")
+	if goexperiment.Onethread {
+		// The helper must finish all 100 LockOSThread calls on the sole M.
+		if output != "completed 100 locks\n" {
+			t.Fatalf("unexpected lock stress result: %q", output)
+		}
+		return
+	}
 	want := "runtime: program exceeds 10-thread limit\nfatal error: thread exhaustion"
 	if !strings.HasPrefix(output, want) {
 		t.Fatalf("output does not start with %q:\n%s", want, output)

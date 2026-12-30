@@ -1,5 +1,97 @@
 # Fork exploration on pont_only1thread
 
+## Cost-based promotion and policy qualification
+
+Campaigns accept `-checkpoint-kib N` and `-policy fifo|uniform|coverage|hints|ucb|mixed`.
+Zero KiB selects root-only execution. A positive budget enables one
+retained checkpoint when the process budget allows it. The controller
+measures wall time to each of the first 256 FIFO boundaries and the time
+spent outside the FIFO callback. It considers up to 32 queued trials.
+A boundary is eligible when every intervening squeeze and override in the
+projected reuse group starts at or after that boundary. The estimated
+benefit is the prefix time times the expected number of reuses, less the
+cost of executing the prefix once and the measured fork/report overhead.
+A changed queue can shorten the actual reuse group. The controller
+measures the parked process's Linux `smaps_rollup` private dirty KiB,
+evicts it when it exceeds the retention budget, and releases it when
+the next trial requires a different prefix. The budget applies at
+admission. The existing address-space and process limits apply throughout.
+
+The command emits campaign metrics on stderr and finding IDs as JSON on
+stdout. Metrics include trials, promotions, actual reuses, evictions,
+peak retained private dirty KiB, worker minor faults, peak worker RSS,
+distinct failure signatures, first-failure trial and elapsed time, and
+distinct observed compiler blocks plus named coverage points.
+
+### Whole-campaign measurements
+
+Each sample freezes the heap, runs 24 trials and closes the checkpoint.
+These are median milliseconds from three samples of five campaigns each,
+on the same Linux/amd64 host during release testing. The dirty prefix
+writes to every resident heap page and forces a GC before its boundary.
+
+| Resident heap | Prefix | Root only | 64 MiB retention budget | Reuses per campaign |
+|---|---|---:|---:|---:|
+| 1 MiB | Clean | 23.8 | 23.6 | 0 |
+| 1 MiB | Write and GC | 55.2 | 29.4 | 23 |
+| 32 MiB | Clean | 163.6 | 165.4 | 0 |
+| 32 MiB | Write and GC | 691.3 | 246.4 | 23 |
+
+The 32 MiB dirty case used at most 33,856 KiB of retained private dirty
+pages. Median worker minor faults fell from 204,816 to 11,756 per
+campaign. The parity test compares every serialized trial in 32-trial
+FIFO and mixed-policy campaigns under root-only, retained and immediate
+eviction configurations. It includes selects before and after a boundary.
+
+### Held-out policy evaluation
+
+The controller owns a seeded PRNG. Each trial's mutation candidates
+share one bandit arm. A child's new coverage or reached goal rewards
+its parent. UCB adds an exploration bonus based on visits. Mixed alternates
+greedy and UCB selection. Each adaptive selector reserves every fourth
+trial for uniform sampling from the pending queue. Policies share the
+same candidate and worker budgets. FIFO remains the default.
+
+With the selector weights fixed, seeds 1009 through 1024 chose target
+sites in a seven-stage fixture. Two or three specific reversals were
+required. Each policy received 24 trials and a two-second wall cap on
+each seed. All 480 campaigns completed their trial budgets. Each solved
+seed required successful replay of the archived signature. Cells count
+solved seeds out of 16.
+
+| Required reversals | Hint | Uniform | Coverage | Hints | UCB | Mixed |
+|---:|---|---:|---:|---:|---:|---:|
+| 2 | Absent | 11 | 11 | 11 | 10 | 10 |
+| 2 | Informative | 11 | 11 | 14 | 11 | 12 |
+| 2 | Misleading | 11 | 11 | 12 | 9 | 10 |
+| 3 | Absent | 3 | 4 | 3 | 8 | 6 |
+| 3 | Informative | 3 | 4 | 12 | 9 | 7 |
+| 3 | Misleading | 3 | 4 | 2 | 9 | 5 |
+
+The held-out test also reports total search time, first-failure time and
+trial sums over solved seeds, and coverage reached. Use the log to
+calculate time per coverage point or mean first-failure cost. These are
+two related synthetic workloads. For external validation, seeds 2003
+through 2018 were reserved for RPC, Tube isolation and Tube recovery.
+The protocol assigns each selector 24 trials and a 60-second process
+deadline. Its JSON Lines ledger records observed states and fresh-process
+replays of each distinct failure per campaign.
+
+```sh
+export GOROOT="$PWD" CGO_ENABLED=0 PATH="$PWD/bin:$PATH"
+PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOutPolicies$' testing/explore
+go test -run '^$' -bench '^BenchmarkCostCampaign$' -benchtime=5x -count=3 testing/explore
+python3 misc/pontexplore/evaluate.py --tube "$RPC25519" --output /tmp/pont-evaluation
+RPC25519="$RPC25519" misc/pontexplore/release-soak.sh 3600
+```
+
+The soak builds its binaries once, runs the held-out test, then rotates
+the RPC campaign policy, changes workload seeds and shuffles test order.
+It checks timeouts and process loss, replays RPC and both Tube scenarios
+in fresh processes, reopens YogaDB and verifies exact Greenpack export.
+The output directory contains the logs, completed iterations and final
+result. Omitting RPC25519 selects the RPC and SDK tests alone.
+
 ## Linux runner and bug corpus
 
 Build the explorer with this branch of Pont on Linux/amd64. The runner
@@ -63,11 +155,10 @@ and controller reject unsupported thread, profiling, signal, mapping and
 poller state. Workloads still need simulated I/O and deterministic inputs.
 A worker crash can lose buffered observations.
 
-The experimental release gates below remain active. The bounded runner
-currently searches from the root. The existing promotion and UCB experiments
-remain available via the SDK. Cost-based promotion, campaign-level private
-memory accounting, held-out adaptive-policy selection and long-duration
-release qualification remain open.
+The experimental release gates below track the broader runtime audit and
+supported-toolchain qualification. The runner supports FIFO-boundary
+promotion and seeded policy selection. The SDK also exposes SearchTree
+for nested squeeze-prefix experiments.
 
 ## Third iteration results
 

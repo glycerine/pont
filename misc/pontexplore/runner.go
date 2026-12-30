@@ -19,9 +19,26 @@ import (
 	"github.com/glycerine/pont/pontexplore/bugs"
 )
 
-func runWorkload(s *bugs.Store, op, binary, test, input string, seed uint64, budget int, timeout time.Duration) error {
+type campaignOptions struct {
+	policy, report string
+	checkpointKiB  int64
+	wall           time.Duration
+}
+
+func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, input string, seed uint64, budget int, timeout time.Duration) error {
 	if binary == "" || test == "" || budget < 1 || budget > 100000 || timeout <= 0 {
 		return errors.New("supply -bin, -test, positive -timeout and -trials (1 to 100000)")
+	}
+	if options.checkpointKiB < 0 || options.wall < 0 || options.wall >= timeout {
+		return errors.New("checkpoint budget and wall duration must be nonnegative, with -wall below -timeout")
+	}
+	if op != "campaign" && (options.report != "" || options.wall != 0 || options.checkpointKiB != 0 || options.policy != "" && options.policy != "fifo") {
+		return errors.New("-policy, -checkpoint-kib, -wall and -report apply to campaigns only")
+	}
+	switch options.policy {
+	case "", "fifo", "uniform", "coverage", "hints", "ucb", "mixed":
+	default:
+		return fmt.Errorf("unknown policy %q", options.policy)
 	}
 	binary, err := filepath.Abs(binary)
 	if err != nil {
@@ -45,6 +62,9 @@ func runWorkload(s *bugs.Store, op, binary, test, input string, seed uint64, bud
 		var b []byte
 		if len(input) == 64 {
 			r, e := s.Get(input)
+			if e != nil && !errors.Is(e, os.ErrNotExist) {
+				return e
+			}
 			if e == nil {
 				parent = input
 				b = r.Archive
@@ -70,7 +90,15 @@ func runWorkload(s *bugs.Store, op, binary, test, input string, seed uint64, bud
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "-test.run=^"+regexp.QuoteMeta(test)+"$", "-test.timeout="+timeout.String())
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "PONT_CONTROL_DIR="+dir, "PONT_TRIALS="+strconv.Itoa(budget), "PONT_OPERATION="+op, "GO_DSIM_SEED="+strconv.FormatUint(seed, 10))
+	wall := ""
+	if options.wall > 0 {
+		wall = options.wall.String()
+	}
+	cmd.Env = append(os.Environ(),
+		"PONT_CONTROL_DIR="+dir, "PONT_TRIALS="+strconv.Itoa(budget),
+		"PONT_OPERATION="+op, "GO_DSIM_SEED="+strconv.FormatUint(seed, 10),
+		"PONT_POLICY="+options.policy, "PONT_CHECKPOINT_KIB="+strconv.FormatInt(options.checkpointKiB, 10),
+		"PONT_CAMPAIGN_WALL="+wall)
 	cmd.Stderr = os.Stderr
 	cmd.Stdout = os.Stderr
 	runErr := cmd.Run()
@@ -94,7 +122,7 @@ func runWorkload(s *bugs.Store, op, binary, test, input string, seed uint64, bud
 		ids = append(ids, id)
 	}
 	if runErr != nil {
-		return runErr
+		return errors.Join(ctx.Err(), runErr)
 	}
 	if _, err = os.Stat(dir + "/done"); err != nil {
 		return errors.New("workload did not complete a Control request")
@@ -104,10 +132,41 @@ func runWorkload(s *bugs.Store, op, binary, test, input string, seed uint64, bud
 		if err != nil {
 			return err
 		}
-		if err = os.WriteFile(input, b, 0600); err != nil {
+		if err = writeOutput(input, b); err != nil {
 			return err
+		}
+	}
+	if op == "campaign" {
+		stats, err := os.ReadFile(dir + "/stats")
+		if err != nil {
+			return err
+		}
+		if !json.Valid(stats) {
+			return errors.New("invalid campaign report")
+		}
+		if options.report != "" {
+			if err = writeOutput(options.report, append(stats, '\n')); err != nil {
+				return err
+			}
+		} else {
+			fmt.Fprintln(os.Stderr, string(stats))
 		}
 	}
 	success = true
 	return json.NewEncoder(os.Stdout).Encode(ids)
+}
+
+// Publish the complete artifact atomically. A failed write must leave the
+// previous report or archive intact.
+func writeOutput(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".pontexplore-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }

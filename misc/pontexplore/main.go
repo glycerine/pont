@@ -9,9 +9,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/glycerine/pont/pontexplore/bugs"
 	"os"
 	"time"
+
+	"github.com/glycerine/pont/pontexplore/bugs"
 )
 
 func main() {
@@ -20,6 +21,7 @@ func main() {
 		os.Exit(1)
 	}
 }
+
 func run() (err error) {
 	db := flag.String("db", "pont-bugs", "YogaDB corpus directory")
 	binary := flag.String("bin", "", "workload test executable")
@@ -27,10 +29,15 @@ func run() (err error) {
 	seed := flag.Uint64("seed", 42, "workload seed")
 	budget := flag.Int("trials", 64, "trial budget")
 	timeout := flag.Duration("timeout", time.Minute, "whole workload deadline")
+	var options campaignOptions
+	flag.StringVar(&options.policy, "policy", "fifo", "campaign allocation: fifo, uniform, coverage, hints, ucb or mixed")
+	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "maximum retained checkpoint private dirty KiB (zero for root only)")
+	flag.DurationVar(&options.wall, "wall", 0, "campaign duration checked between trials (zero uses the whole workload timeout)")
+	flag.StringVar(&options.report, "report", "", "write campaign statistics as JSON to this path")
 	flag.Parse()
 	args := flag.Args()
 	if len(args) == 0 {
-		return errors.New("usage: pontexplore [-db path] list | save FILE | inspect ID | export ID FILE | archive ID FILE")
+		return errors.New("usage: pontexplore [flags] campaign | record FILE | replay ID_OR_FILE | reduce ID_OR_FILE | list | save FILE | inspect ID | export ID FILE | archive ID FILE")
 	}
 	s, err := bugs.Open(*db)
 	if err != nil {
@@ -39,9 +46,9 @@ func run() (err error) {
 	defer func() { err = errors.Join(err, s.Close()) }()
 	switch {
 	case args[0] == "campaign" && len(args) == 1:
-		return runWorkload(s, args[0], *binary, *test, "", *seed, *budget, *timeout)
+		return options.runWorkload(s, args[0], *binary, *test, "", *seed, *budget, *timeout)
 	case (args[0] == "record" || args[0] == "replay" || args[0] == "reduce") && len(args) == 2:
-		return runWorkload(s, args[0], *binary, *test, args[1], *seed, *budget, *timeout)
+		return options.runWorkload(s, args[0], *binary, *test, args[1], *seed, *budget, *timeout)
 	case args[0] == "list" && len(args) == 1:
 		ids, err := s.IDs()
 		if err != nil {
@@ -77,7 +84,7 @@ func run() (err error) {
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(args[2], b, 0600)
+		return writeOutput(args[2], b)
 	}
 	return errors.New("unknown command or wrong argument count")
 }

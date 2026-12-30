@@ -1,0 +1,211 @@
+// Copyright 2026 The Pont Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license.
+
+package explore
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"testing"
+)
+
+func TestCostRetention(t *testing.T) {
+	runtime.ResetDsimSeed(42)
+	c, err := Freeze(func() {
+		readyPair()
+		x := uint64(1)
+		for range 2000000 {
+			x = x*33 + 17
+		}
+		Always("prefix computed", x != 0)
+		Boundary()
+		readyPair()
+		reordered()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	base, err := c.RunPlan(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidates := prices(base, c.box)
+	q := campaignTrial{overrides: []Override{{Index: 1, Kind: Select, Pick: 1}}}
+	pending := []campaignTrial{q, q, q}
+	for _, tc := range []struct {
+		budget, overhead   int64
+		evictions, resumes int
+	}{
+		{0, 1, 0, 0}, {1 << 20, 1 << 60, 0, 0}, {1, 1, 1, 0}, {1 << 20, 1, 0, 3},
+	} {
+		p := retention{base: base, candidates: candidates, overhead: tc.overhead, budgetKiB: tc.budget}
+		var results []Result
+		for i, q := range pending {
+			if err := p.prepare(c, pending[i:]); err != nil {
+				t.Fatal(err)
+			}
+			if c.cache != nil {
+				p.stats.Resumes++
+			}
+			r, err := c.RunChoices(q.plan, q.overrides)
+			if err != nil {
+				t.Fatal(err)
+			}
+			results = append(results, r)
+		}
+		if err := c.release(); err != nil {
+			t.Fatal(err)
+		}
+		if p.stats.BudgetEvictions != tc.evictions || p.stats.Resumes != tc.resumes {
+			t.Fatalf("%+v: %+v", tc, p.stats)
+		}
+		for _, r := range results {
+			if err := c.Replay(r); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// Exercise whole campaigns with a resident inherited heap. Dirtying every
+// page models a COW-heavy prefix. The same intervention queue runs in both
+// modes. Each repetition includes snapshot creation, GC and teardown.
+func BenchmarkCostCampaign(b *testing.B) {
+	for _, mib := range []int{1, 32} {
+		for _, dirty := range []bool{false, true} {
+			for _, budget := range []int{0, 65536} {
+				b.Run(fmt.Sprintf("MiB=%d/dirty=%t/budgetKiB=%d", mib, dirty, budget), func(b *testing.B) {
+					b.Setenv("PONT_CONTROL_DIR", b.TempDir())
+					b.Setenv("PONT_TRIALS", "24")
+					b.Setenv("PONT_OPERATION", "campaign")
+					b.Setenv("PONT_POLICY", "fifo")
+					b.Setenv("PONT_CHECKPOINT_KIB", strconv.Itoa(budget))
+					var resumes, private, faults int64
+					for b.Loop() {
+						runtime.ResetDsimSeed(42)
+						heap := make([]byte, mib<<20)
+						for i := 0; i < len(heap); i += 4096 {
+							heap[i] = 1
+						}
+						c, err := Freeze(func() {
+							if dirty {
+								for i := 0; i < len(heap); i += 4096 {
+									heap[i]++
+								}
+								runtime.GC()
+							}
+							Boundary()
+							for range 6 {
+								reordered()
+							}
+							runtime.KeepAlive(heap)
+						})
+						if err != nil {
+							b.Fatal(err)
+						}
+						_, err = c.Control(42, "heap")
+						if e := c.Close(); e != nil {
+							b.Fatal(e)
+						}
+						if err != nil {
+							b.Fatal(err)
+						}
+						data, err := os.ReadFile(os.Getenv("PONT_CONTROL_DIR") + "/stats")
+						if err != nil {
+							b.Fatal(err)
+						}
+						var stats costStats
+						if err = json.Unmarshal(data, &stats); err != nil {
+							b.Fatal(err)
+						}
+						if stats.Trials != 24 || stats.DistinctFailures != 0 {
+							b.Fatal(stats)
+						}
+						resumes += int64(stats.Resumes)
+						private = max(private, stats.PeakPrivateDirtyKiB)
+						faults += stats.MinorFaults
+					}
+					b.ReportMetric(float64(resumes)/float64(b.N), "resumes/op")
+					b.ReportMetric(float64(private), "max-retained-dirty-KiB")
+					b.ReportMetric(float64(faults)/float64(b.N), "worker-minflt/op")
+				})
+			}
+		}
+	}
+}
+
+// Make every completed trial produce an archive so the comparison covers
+// decisions, events, boundaries and overrides for the entire campaign.
+func TestCostCampaignParity(t *testing.T) {
+	runtime.ResetDsimSeed(42)
+	c, err := Freeze(func() {
+		readyPair()
+		x := uint64(1)
+		for range 5000000 {
+			x = x*17 + 3
+		}
+		Always("prefix", x != 0)
+		Boundary()
+		for range 3 {
+			readyPair()
+			reordered()
+		}
+		Always("capture trial", false)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	t.Setenv("PONT_OPERATION", "campaign")
+	t.Setenv("PONT_TRIALS", "32")
+	for _, mode := range []string{"fifo", "mixed"} {
+		t.Setenv("PONT_POLICY", mode)
+		var reference []byte
+		for _, budget := range []string{"0", "65536", "1"} {
+			dir := t.TempDir()
+			t.Setenv("PONT_CONTROL_DIR", dir)
+			t.Setenv("PONT_CHECKPOINT_KIB", budget)
+			if _, err := c.Control(42, "parity"); err != nil {
+				t.Fatal(err)
+			}
+			files, err := filepath.Glob(dir + "/bug-*")
+			if err != nil || len(files) != 32 {
+				t.Fatal(files, err)
+			}
+			h := sha256.New()
+			for _, f := range files {
+				b, err := os.ReadFile(f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.Write(b)
+			}
+			if reference == nil {
+				reference = h.Sum(nil)
+			} else if !bytes.Equal(reference, h.Sum(nil)) {
+				t.Fatalf("%s budget %s changed archived trials", mode, budget)
+			}
+			raw, err := os.ReadFile(dir + "/stats")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var s costStats
+			if err = json.Unmarshal(raw, &s); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "fifo" && budget == "65536" && s.Resumes == 0 {
+				t.Fatal("failed to exercise reuse", s)
+			}
+			if mode == "fifo" && budget == "1" && s.BudgetEvictions != 1 {
+				t.Fatal("failed to exercise eviction", s)
+			}
+		}
+	}
+}
