@@ -151,7 +151,7 @@ and test commands:
 		build code that will be linked against shared libraries previously
 		created with -buildmode=shared.
 	-onethread
-		build with Pont's single-OS-thread runtime. This implies
+		accepted for compatibility. Pont always enables
 		GOEXPERIMENT=onethread. The resulting process uses only the initial
 		OS thread and Pont creates no additional OS threads. Outbound cgo
 		calls are supported and block the whole Go runtime until C returns.
@@ -363,7 +363,7 @@ func AddBuildFlags(cmd *base.Command, mask BuildFlagMask) {
 	cmd.Flag.Var((*base.StringsFlag)(&cfg.BuildToolexec), "toolexec", "a `program` to use to invoke toolchain programs like vet and asm; see 'go help build'")
 	cmd.Flag.BoolVar(&cfg.BuildTrimpath, "trimpath", false, "remove all file system paths from the resulting executable")
 	cmd.Flag.BoolVar(&cfg.BuildWork, "work", false, "print the name of the temporary work directory and do not delete it when exiting")
-	cmd.Flag.BoolVar(&cfg.BuildOnethread, "onethread", false, "build with Pont’s single-OS-thread runtime")
+	cmd.Flag.Bool("onethread", true, "compatibility flag (Pont always uses one OS thread)")
 
 	// Undocumented, unstable debugging flags.
 	cmd.Flag.StringVar(&cfg.DebugActiongraph, "debug-actiongraph", "", "")

@@ -84,46 +84,7 @@ func simulateRPC(t *testing.T) {
 		close(host)
 	})
 	synctest.Test(t, func(t *testing.T) {
-		start := time.Now()
-		results := make(chan [4]int, clients*steps)
-		for id := range clients {
-			a, b := net.Pipe()
-			go func() {
-				defer b.Close()
-				var buf [1]byte
-				for range steps {
-					if _, err := b.Read(buf[:]); err != nil {
-						t.Error(err)
-						return
-					}
-					time.Sleep(time.Duration(1+rand.IntN(3)) * time.Millisecond)
-					buf[0]++
-					if _, err := b.Write(buf[:]); err != nil {
-						t.Error(err)
-						return
-					}
-				}
-			}()
-			go func() {
-				defer a.Close()
-				for step := range steps {
-					if err := a.SetDeadline(time.Now().Add(10 * time.Millisecond)); err != nil {
-						t.Error(err)
-						return
-					}
-					buf := [1]byte{byte(step)}
-					if _, err := a.Write(buf[:]); err != nil {
-						t.Error(err)
-						return
-					}
-					if _, err := a.Read(buf[:]); err != nil || buf[0] != byte(step+1) {
-						t.Errorf("reply %v %v", buf, err)
-						return
-					}
-					results <- [4]int{id, step, int(time.Since(start).Milliseconds()), int(synctest.Bgid())}
-				}
-			}()
-		}
+		results := startRPC(t)
 		for i := range clients * steps {
 			if i == clients*steps/4 {
 				close(startHost)
@@ -132,4 +93,48 @@ func simulateRPC(t *testing.T) {
 			fmt.Println(<-results)
 		}
 	})
+}
+
+func startRPC(t *testing.T) <-chan [4]int {
+	start := time.Now()
+	results := make(chan [4]int, clients*steps)
+	for id := range clients {
+		a, b := net.Pipe()
+		go func() {
+			defer b.Close()
+			var buf [1]byte
+			for range steps {
+				if _, err := b.Read(buf[:]); err != nil {
+					t.Error(err)
+					return
+				}
+				time.Sleep(time.Duration(1+rand.IntN(3)) * time.Millisecond)
+				buf[0]++
+				if _, err := b.Write(buf[:]); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer a.Close()
+			for step := range steps {
+				if err := a.SetDeadline(time.Now().Add(10 * time.Millisecond)); err != nil {
+					t.Error(err)
+					return
+				}
+				buf := [1]byte{byte(step)}
+				if _, err := a.Write(buf[:]); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := a.Read(buf[:]); err != nil || buf[0] != byte(step+1) {
+					t.Errorf("reply %v %v", buf, err)
+					return
+				}
+				results <- [4]int{id, step, int(time.Since(start).Milliseconds()), int(synctest.Bgid())}
+			}
+		}()
+	}
+	return results
 }

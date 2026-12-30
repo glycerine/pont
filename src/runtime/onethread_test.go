@@ -13,6 +13,21 @@ import (
 	"testing"
 )
 
+func TestOnethreadDefault(t *testing.T) {
+	if runtime.GOMAXPROCS(8) != 1 || runtime.GOMAXPROCS(0) != 1 || runtime.NumCPU() != 1 {
+		t.Fatal("expected exactly one processor")
+	}
+	if runtime.GOOS == "linux" {
+		threads, err := os.ReadDir("/proc/self/task")
+		if err != nil {
+			t.Skip(err)
+		}
+		if len(threads) != 1 {
+			t.Fatalf("got %d OS threads", len(threads))
+		}
+	}
+}
+
 func TestOnethreadSmoke(t *testing.T) {
 	mustSupportOnethread(t)
 	out := runOnethreadProgram(t, `package main
@@ -56,16 +71,6 @@ func main() {
 
 func mustSupportOnethread(t *testing.T) {
 	t.Helper()
-	// These tests spawn real `go run -onethread` subprocesses. That is
-	// onethread logic, so it must not run during an ordinary `go test` /
-	// all.bash invocation where the caller did not ask for onethread: a normal
-	// build/test run should never exercise -onethread (and onethread is not yet
-	// working on every supported platform, e.g. it currently hangs on darwin,
-	// which would otherwise stall the whole runtime test and all.bash). Require
-	// explicit opt-in.
-	if os.Getenv("GO_TEST_ONETHREAD") == "" {
-		t.Skip("skipping -onethread integration test; set GO_TEST_ONETHREAD=1 to enable")
-	}
 	testenv.MustHaveGoBuild(t)
 	switch runtime.GOOS + "/" + runtime.GOARCH {
 	case "linux/amd64", "linux/arm64", "linux/riscv64",
@@ -84,10 +89,9 @@ func runOnethreadProgram(t *testing.T, src string, env ...string) string {
 		t.Fatal(err)
 	}
 
-	cmd := testenv.CleanCmdEnv(testenv.Command(t, testenv.GoToolPath(t), "run", "-onethread", file))
+	cmd := testenv.CleanCmdEnv(testenv.Command(t, testenv.GoToolPath(t), "run", file))
 	cmd.Env = append(cmd.Env,
 		"GOROOT="+testenv.GOROOT(t),
-		"GOCACHE="+filepath.Join(t.TempDir(), "gocache"),
 	)
 	cmd.Env = append(cmd.Env, env...)
 	out, err := cmd.CombinedOutput()

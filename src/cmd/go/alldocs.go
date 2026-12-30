@@ -195,7 +195,7 @@
 //		build code that will be linked against shared libraries previously
 //		created with -buildmode=shared.
 //	-onethread
-//		build with Pont's single-OS-thread runtime. This implies
+//		accepted for compatibility. Pont always enables
 //		GOEXPERIMENT=onethread. The resulting process uses only the initial
 //		OS thread and Pont creates no additional OS threads. Outbound cgo
 //		calls are supported and block the whole Go runtime until C returns.

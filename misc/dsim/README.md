@@ -1,14 +1,16 @@
 # Single-thread simulation replay
 
+Pont always enables `-onethread` on this branch. See [fork exploration](../../EXPLORE.md) for checkpoint tests.
+
 Start in the fork root. Build from `src` to use the standard library's
 Go version and compatibility defaults.
 
 ```sh
 tmp=$(mktemp -d)
-(cd src && taskset -c 0-7 ../bin/go test -onethread -c -o "$tmp/runtime.test" runtime)
+(cd src && taskset -c 0-7 ../bin/go test -c -o "$tmp/runtime.test" runtime)
 taskset -c 0-7 "$tmp/runtime.test" -test.run '^TestDsim(Bubble.*|.*Routing.*|MapAllocationReplay|TrieAllocationNoise|LateMap.*|FixedHeap|PointerOrder|PointerNaN|InsertionOrder|PermutationIsolation|RouteReplay|SubscriberReplay|MapLayout|IdentityMutation|MutexClock|ResetScheduling|ResetMapIteration|ChoiceReplay|MathRand|QueueOverflow|MapGrowth|MapSeed|DefaultProcs|CancelOrder|ProcessReplay|GCPacing|GCCallback.*|GCResume|GCResumeAfterReset|Scavenger)$'
 taskset -c 0-7 python3 misc/dsim/replay.py "$tmp/runtime.test"
-(cd src && taskset -c 0-7 ../bin/go test -onethread -count=1 -timeout=7s ../misc/dsim/rpc_test.go)
+(cd src && taskset -c 0-7 ../bin/go test -count=1 -timeout=7s ../misc/dsim/rpc_test.go)
 taskset -c 0-7 lean misc/dsim/SimulationQueue.lean
 ```
 
@@ -35,11 +37,11 @@ completion time and bubble-local goroutine IDs.
 
 ## Bubble replay
 
-Build with both `-onethread` and `-tags synctest` for automatic bubble
+Build with `-tags synctest` for automatic bubble
 replay. For example, run this check from the fork root.
 
 ```sh
-(cd src && GO_DSIM_SEED= taskset -c 0-7 ../bin/go test -onethread -tags synctest -count=1 -timeout=7s -run '^TestDsimTaggedBubbleReplay$' runtime)
+(cd src && GO_DSIM_SEED= taskset -c 0-7 ../bin/go test -tags synctest -count=1 -timeout=7s -run '^TestDsimTaggedBubbleReplay$' runtime)
 ```
 
 With both flags and no startup seed, bubble streams default to seed zero.
@@ -83,7 +85,7 @@ With `-onethread`, simulated built-in maps and `sync.Map.Range` use a
 seeded shuffle. Use `-count=1` to avoid cached test results.
 
 ```sh
-GO_DSIM_SEED=42 go test -onethread -tags synctest -count=1 ./...
+GO_DSIM_SEED=42 go test -tags synctest -count=1 ./...
 ```
 
 Each traversal restores insertion order and then applies a Fisher–Yates
@@ -125,7 +127,7 @@ processes. `TestDsimTrieAllocationNoise` varies cache misses. To exercise
 relocation of static data on Linux, run the following from the fork root.
 
 ```sh
-(cd src && taskset -c 0-7 ../bin/go test -onethread -tags synctest -buildmode=pie -count=1 -run '^TestDsim.*Routing' runtime)
+(cd src && taskset -c 0-7 ../bin/go test -tags synctest -buildmode=pie -count=1 -run '^TestDsim.*Routing' runtime)
 ```
 
 ### Insertion tracking and cost
@@ -192,7 +194,7 @@ The standalone probe also exercises the first registration without the
 test harness. Run it from the fork root after creating `tmp` as above.
 
 ```sh
-(cd src && taskset -c 0-7 ../bin/go build -onethread -o "$tmp/callbackprobe" ../misc/dsim/callbackprobe/main.go)
+(cd src && taskset -c 0-7 ../bin/go build -o "$tmp/callbackprobe" ../misc/dsim/callbackprobe/main.go)
 GO_DSIM_SEED=42 taskset -c 0-7 "$tmp/callbackprobe"
 GO_DSIM_SEED= taskset -c 0-7 "$tmp/callbackprobe"
 ```
@@ -201,7 +203,7 @@ For a separate throughput comparison, use the same probe source with
 each toolchain. Run from the fork root after creating `tmp` as above.
 
 ```sh
-(cd src && taskset -c 0-7 ../bin/go build -onethread -o "$tmp/gcprobe" ../misc/dsim/gcprobe/main.go)
+(cd src && taskset -c 0-7 ../bin/go build -o "$tmp/gcprobe" ../misc/dsim/gcprobe/main.go)
 GO_DSIM_SEED=42 taskset -c 0-7 "$tmp/gcprobe"
 ```
 

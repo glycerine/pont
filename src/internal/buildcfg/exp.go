@@ -151,6 +151,11 @@ func ParseGOEXPERIMENT(goos, goarch, goexp string) (*ExperimentFlags, error) {
 		}
 	}
 
+	// Pont requires the single-thread runtime even after "none" or
+	// "noonethread". Keep it in the canonical experiment string so
+	// older bootstrap tools and build caches see the same configuration.
+	flags.Onethread = true
+
 	if regabiAlwaysOn {
 		flags.RegabiWrappers = true
 		flags.RegabiArgs = true

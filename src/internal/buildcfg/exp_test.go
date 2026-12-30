@@ -44,3 +44,12 @@ func TestSIMDImpliesSIMDStable(t *testing.T) {
 		}
 	}
 }
+
+func TestPontRequiresOneThread(t *testing.T) {
+	for _, value := range []string{"", "none", "noonethread", "onethread,noonethread"} {
+		flags, err := ParseGOEXPERIMENT("linux", "amd64", value)
+		if err != nil || !flags.Onethread {
+			t.Errorf("GOEXPERIMENT=%q: expected single-thread runtime, got %v, %v", value, flags, err)
+		}
+	}
+}

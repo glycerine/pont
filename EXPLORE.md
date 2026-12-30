@@ -1,3 +1,123 @@
+# Fork exploration on pont_only1thread
+
+## Running the prototype
+
+Rebuild the complete toolchain together. An older compiler and a new
+driver can disagree about the experiment string embedded in the version.
+The driver accepts the historical flag, including `-onethread=false`,
+but neither it nor `GOEXPERIMENT=none` or `noonethread` can turn off
+single-thread execution. Seeding simulation remains a separate choice.
+
+From the repository root on Linux/amd64, run
+
+```sh
+cd src
+GOROOT_BOOTSTRAP=/usr/local/go ./make.bash
+export CGO_ENABLED=0
+../bin/go test -v -count=1 testing/explore
+../bin/go test -v -count=1 ../misc/dsim/rpc_test.go ../misc/dsim/explore_test.go
+../bin/go test -run '^$' -bench Branch -benchtime=20x testing/explore
+```
+
+[The SDK](src/testing/explore) works inside a seeded simulation. For
+example, inside a test importing runtime and testing/explore, try
+
+```go
+runtime.ResetDsimSeed(42)
+c, err := explore.Freeze(func() {
+    arrivals := make(chan string, 2)
+    go func() { arrivals <- "publish" }()
+    go func() { arrivals <- "read" }()
+    first := <-arrivals
+    <-arrivals
+    explore.Cover(first)
+    explore.Sometimes("early reader", first == "read")
+    explore.Always("published before read", first == "publish")
+})
+if err != nil { t.Fatal(err) }
+defer c.Close()
+results, err := c.Search(16)
+if err != nil { t.Fatal(err) }
+for _, r := range results {
+    if r.Failed() {
+        if err := c.Replay(r); err != nil { t.Fatal(err) }
+        t.Fatalf("reproduced %+v", r)
+    }
+}
+```
+
+This example intentionally finds a violation. Hints only record in workers.
+Always collects false observations and lets the branch continue. Sometimes
+records true observations. Cover records each visit. Use bounded names.
+A Result can be encoded with encoding/json. Keep the seed, binary and
+setup inputs too. A saved result alone cannot recreate the live checkpoint.
+
+## What runs where
+
+* Freeze forces a GC before the snapshot, which can run other goroutines.
+  Take it at an explicit protocol boundary. The original process controls
+  the search. Its own simulation can continue independently.
+* A checkpoint child waits on a socket and forks one worker per request.
+  It uses raw blocking syscalls to avoid scheduling the saved goroutines.
+  The runtime masks signals around fork, restores the stack guard and mask
+  on both sides, updates the child thread ID and rebuilds the worker poller.
+  The worker executes the callback and exits. The checkpoint reaps it
+  before returning the shared memory mailbox to the controller.
+* Run(Action{}) observes FIFO. Start counts eligible local dequeues from
+  zero. Both leading goroutines must be user work. Duration counts eligible
+  decisions during which the second goroutine passes the selected head.
+  The target stays runnable. No virtual clock changes or PRNG reseeding
+  are needed. Replay repeats the action and compares ordered queue IDs,
+  winners, events and exit status after execution. Global queues, overflow
+  beyond the local ring, individual select, allocation, GC and timer
+  decisions are outside this trace. Process-wide goroutine IDs may differ
+  across independently constructed snapshots.
+* Search uses one UCB1 arm per FIFO decision. Repeating an identical
+  intervention wasted the original budget, so each pull now extends the
+  squeeze by one. An arm retires when a longer delay cannot change the
+  next recorded choice. New adjacent winners earn 0.05, new events 0.25,
+  any reached Sometimes goal 0.5 and failure 1, capped at 1 per branch.
+  Coverage here means scheduling edges and explicit application probes.
+  All arms get one trial before the policy revisits any, so long traces
+  can exhaust a small budget before hints matter.
+
+## Evaluation and limits
+
+On a Linux/amd64 Threadripper 3960X, the seeded RPC test froze 12 live
+net.Pipe pairs after 48 of 192 replies. The remaining 144 replies include
+virtual times and bubble goroutine IDs. A three-decision squeeze starting
+at zero changed the reply sequence. Both FIFO and squeezed traces matched
+100 replays each, including a forced collection halfway through the suffix.
+The separate pending-timer test checked parent clock and channel isolation.
+
+The nine-actor publisher test explored 37 branches. A Sometimes hint
+moved the first three-early-reader failure from trial 19 to 17. This is
+a small controlled example. It gives no general estimate of search speedup.
+A 20-iteration benchmark over a resident 16 MiB byte slice took about
+2.3 ms per read-only branch, 3.2 ms with forced GC and 13.1 ms when
+writing one byte per 4 KiB page. These timings include fork, execution,
+reporting and reap. They suggest measuring dirty pages on the target
+workload before keeping many live checkpoints.
+
+Use trusted, pure Go, in-memory workloads only. No real I/O, shared
+mappings, signal handling, profiling, tracing, watchdogs or foreign
+threads. Guards reject several unsafe states but cannot check all these
+conditions. Inherited descriptors share kernel state. The worker reserves
+SIGALRM for a ten-second emergency exit. Abnormal exits retain wait status
+and completed trace records, but may lose events. The mailbox holds
+65,536 trace words and 64 KiB of JSON. Overflow returns an error.
+Use checkpoints serially, join worker work and close each snapshot.
+Do not call testing.T methods in workers to report findings to the parent.
+
+The next experiment should try multiple squeezes from a single snapshot
+and credit earlier actions for novel suffixes. Automatic checkpoint
+promotion, compiler coverage, cross-checkpoint learning, failure reduction
+and a Tube workload remain open.
+
+---
+
+# Original design discussion
+
 Prompt:
 
 before we do any big changes, my real goal is more ambitious: I want

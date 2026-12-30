@@ -1,5 +1,10 @@
 # Pont: a superset of Go with friendly channels and DST
 
+On `pont_only1thread`, Pont always uses one OS thread. Rebuild with
+`(cd src && ./make.bash)` before using this branch. The old `-onethread`
+flag is accepted for compatibility. See [fork exploration](EXPLORE.md)
+for the experimental Linux/amd64 SDK and measurements.
+
 * News 2026 December 27: rebased Pont onto go1.28rc1. 
 
 We updated the version described in the docs below to go1.28rc1
@@ -240,12 +245,10 @@ debugging (of classically hard to reproduce distributed
 systems bugs) by starting again with the same seed that 
 was found to elicit a bug.
 
-To allow DST in Pont, we use the flag: `-onethread` and set these env var:
+To enable seeded simulation from process startup, set
 
 ~~~
-GODEBUG=asyncpreemptoff=1
-GOMAXPROCS=1 
-GO_DSIM_SEED=1 
+export GO_DSIM_SEED=1
 ~~~
 
 `GO_DSIM_SEED` initializes simulation randomness before package
@@ -269,7 +272,7 @@ one seeded stream, and the default runtime sources in `math/rand` and
 Single-thread simulation starts automatic collection at the heap goal
 and completes marking and sweeping before returning to user work.
 The background scavenger yields after a byte budget. This makes GC
-pauses more visible and can reduce throughput. Every `-onethread` build
+pauses more visible and can reduce throughput. Every Pont build
 starts its one mark worker before user code so that enabling simulation
 later does not introduce a first-collection scheduling change.
 
@@ -293,29 +296,11 @@ the maximum seed 1<<64-1 (a uint64) can be written as
 this approach, and discusses the minor changes
 that were needed.](https://www.polarsignals.com/blog/posts/2024/05/28/mostly-dst-in-go)
 
-Pont, however, is not limited to WASM. Pont
-works on any architecture/OS that the standard Go
-gc compiler supports. The -onethread flag is
-currently supported on Linux and Darwin.
-
-The GODEBUG=asyncpreemptoff=1 turns off goroutine pre-emption
-for more deterministic execution.
-
-The GOMAXPROCS=1 requests the use of a single thread
-for user goroutines to try and avoid non-determinism
-from OS thread scheduling.
-
-The -onethread flag to Go causes the entire Go runtime
-to run on only a single thread. This eliminates a
-major source of non-determinism: the OS thread switching
-schedule. Combined with testing/synctest and the
-above env var settings, DST becomes viable. The
-trade-off is that network code like tailscale won't work 
-correctly because, for instance, tailscale expects to be able to park a
-thread on the netmon route socket and thus that hangs the
-whole process. Since -onethread is meant for hermit DST
-determinism, simply don't use -onethread for binaries
-that need true networking.
+This branch supports Linux on amd64, arm64 and riscv64, and Darwin on
+amd64 and arm64. The runtime fixes GOMAXPROCS at one and omits sysmon.
+A blocking syscall or outbound C call can stall the entire process.
+Use simulated networking for DST. Native libraries can create their own
+threads, so fork exploration requires pure Go.
 
 # Pont: the new rules for channels
 
@@ -664,7 +649,7 @@ GOROOT_BOOTSTRAP=/usr/local/go1.27.5 ./all.bash
 ```
 
 For [single-thread simulation tests](misc/dsim/README.md), use the resulting
-`../bin/go` with `-onethread`.
+`../bin/go` directly.
 
 # FAQ
 

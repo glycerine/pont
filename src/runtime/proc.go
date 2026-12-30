@@ -7985,6 +7985,9 @@ func runqget(pp *p) (gp *g, inheritTime bool) {
 		if t == h {
 			return nil, false
 		}
+		if goexperiment.Onethread && exploration.log != nil {
+			exploreRunq(pp, h, t)
+		}
 		gp := pp.runq[h%uint32(len(pp.runq))].ptr()
 		if atomic.CasRel(&pp.runqhead, h, h+1) { // cas-release, commits consume
 			if goexperiment.Onethread && simulationScheduling() {
