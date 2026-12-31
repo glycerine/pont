@@ -87,7 +87,7 @@ def main():
                     start = time.monotonic_ns()
                     with log.open("w") as stream:
                         run = subprocess.run(command + ["-policy", mode, "-trials", "24",
-                                                        "-fanout", str(fanout), "-report", report, "campaign"],
+                                                        "-fanout", str(fanout), "-report", report, "-ids", "campaign"],
                                              cwd=output, env=env, stderr=stream,
                                              stdout=subprocess.PIPE, check=True)
                     elapsed = time.monotonic_ns() - start

@@ -22,6 +22,9 @@ func TestReopen(t *testing.T) {
 		return s
 	}
 	s := open()
+	if ids, err := s.IDs(); err != nil || ids == nil || len(ids) != 0 {
+		t.Fatalf("empty corpus: %#v, %v", ids, err)
+	}
 	a := explore.Archive{Seed: ^uint64(0), Setup: "round-trip\x00α", Result: explore.Result{Events: []explore.Event{{Kind: "failure", Name: "lost update"}}}}
 	rng := rand.New(rand.NewSource(1))
 	for range 12000 {

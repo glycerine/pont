@@ -114,7 +114,7 @@ func (s *Store) Get(id string) (Record, error) {
 	return r, nil
 }
 func (s *Store) IDs() ([]string, error) {
-	var ids []string
+	ids := []string{}
 	err := s.s.View(func(tx *yogadb.ReadOnlyTx) error {
 		it := tx.NewIter()
 		defer it.Close()

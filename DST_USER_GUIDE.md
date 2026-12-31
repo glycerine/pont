@@ -38,7 +38,7 @@ export PATH="$GOROOT/bin:$PATH"
 (cd "$GOROOT/misc/dst" && go install .)
 cd ~/rpc_hybrid/tube
 go test -c -tags=synctest -covermode=atomic -coverpkg=. -o tube.test .
-dst -bin tube.test -db bugs -trials 10 -report suite.json campaign
+dst -bin tube.test -db bugs -trials 10 campaign
 ```
 
 Omit `-run` to explore every top-level test compiled into the binary.
@@ -74,10 +74,19 @@ initialization and `TestMain`, which also run during discovery. Use
 simulated services and storage. Check tests that expect relative fixtures
 or state left by a previous test before exploring the entire suite.
 
-Standard output is a JSON array of bug IDs. For multiple tests the report
-is an array of entries with `Test`, `IDs`, `Stats` and any runner `Error`.
-The runner continues after a test's infrastructure error and exits
-nonzero at the end. A single test retains the original statistics object.
+The campaign prints a summary table and lists each incomplete test with
+its error. Completed tests include skips. Trial, yield and distinct failure
+totals come from completed tests. Findings saved also include any records
+recovered before a timeout. A runner timeout leaves a test incomplete
+and does not establish that the workload has a bug. The runner continues
+with the remaining tests and exits nonzero if any were incomplete.
+
+The full report goes to `dst.out.json` in the current directory. Each run
+replaces that file. Use `-report FILE` to keep separate reports. For multiple
+tests the report is an array of entries with `Test`, `IDs`, `Stats` and any
+runner `Error`. A single test has `Test`, `IDs` and statistics at the top
+level. An incomplete test has an `Error` and may lack statistics.
+
 Keep the exact binary. New archives remember the test and subtest filter.
 
 ```bash
@@ -111,15 +120,15 @@ db="$work/bugs"
 cache=(-db "$db" -bin "$work/cache.test" -run TestCacheRefresh)
 
 "$p" "${cache[@]}" -seed 42 -policy mixed -trials 64 \
-  -report "$work/stats.json" campaign > "$work/ids.json"
+  -report "$work/stats.json" -ids campaign > "$work/ids.json"
 cat "$work/ids.json"
 python3 -m json.tool "$work/stats.json"
 ```
 
-Put flags **before** the command name. Standard output contains a JSON
-array of finding IDs. Workload logs go to standard error. The report
-contains search statistics. A successful campaign can find bugs and exit
-with status zero. Check the array in CI.
+Put flags **before** the command name. With `-ids`, standard output contains
+only a JSON array of finding IDs. The summary goes to standard error with
+the workload logs. A successful campaign can find bugs and exit with
+status zero. Check the array in CI.
 
 In the seed-42 example, the queue ran out of candidates after eight trials.
 Two executions failed the same invariant. Look for `DistinctFailures: 1`
@@ -429,7 +438,7 @@ is atomic, yet a reader can still observe a partial batch. The invariant allows 
 batch=(-db "$db" -bin "$work/cache.test" -run TestBrokenBatch -seed 42)
 for q in 0 1024 512; do
   "$p" "${batch[@]}" -quantum "$q" -policy mixed -trials 12 \
-    -report "$work/batch-$q.json" campaign > "$work/batch-$q.ids"
+    -report "$work/batch-$q.json" -ids campaign > "$work/batch-$q.ids"
   cat "$work/batch-$q.json" "$work/batch-$q.ids"
 done
 batch_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0])' "$work/batch-1024.ids")
@@ -481,7 +490,7 @@ commands. Try the same partial-publication bug without specifying 1,024.
 
 ```bash
 "$p" -db "$db" -bin "$work/cache.test" -run TestBrokenBatch -seed 42 \
-  -quanta auto -trials 12 -report "$work/learn.json" campaign > "$work/learn.ids"
+  -quanta auto -trials 12 -report "$work/learn.json" -ids campaign > "$work/learn.ids"
 python3 - "$work/learn.json" <<'PY'
 import json, sys
 for q in json.load(open(sys.argv[1]))["Quanta"]:
@@ -651,7 +660,7 @@ for policy in uniform coverage hints ucb mixed; do
     name="$work/$policy-$seed"
     "$p" "${cache[@]}" -seed "$seed" -policy "$policy" -fanout 6 \
       -trials 64 -wall 10s -timeout 30s -report "$name.json" \
-      campaign > "$name.ids"
+      -ids campaign > "$name.ids"
   done
 done
 ```
@@ -684,7 +693,8 @@ include examples where good hints helped and misleading hints hurt.
 | `-wall` | 0 | Soft campaign duration checked between trials. Trial one always runs. Positive values must be below `-timeout` |
 | `-timeout` | 1m | Hard deadline per test process, including setup and cleanup |
 | `-checkpoint-kib` | 0 | Private dirty KiB allowed for one retained prefix at admission. Zero runs from the root |
-| `-report` | stderr | Write the campaign statistics to a JSON file instead |
+| `-report` | `dst.out.json` | File for the full campaign report, including finding IDs |
+| `-ids` | Off | Print the campaign's JSON array of finding IDs on stdout and the table on stderr |
 | `-db` | `pont-bugs` | Local YogaDB corpus directory |
 
 Inside the test, use `FreezeWith` to set worker limits.
@@ -743,7 +753,7 @@ on a nonempty finding list after preserving the evidence.
 ```bash
 set -euo pipefail
 "$p" "${cache[@]}" -seed 42 -policy mixed -fanout 6 -trials 64 \
-  -wall 15s -timeout 30s -report "$work/ci.json" campaign > "$work/ci.ids"
+  -wall 15s -timeout 30s -report "$work/ci.json" -ids campaign > "$work/ci.ids"
 first=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0])' "$work/ci.ids")
 "$p" "${cache[@]}" replay "$first"
 "$p" -db "$db" export "$first" "$work/$first.greenpack"
@@ -765,7 +775,7 @@ go test -c -covermode=atomic -o "$work/fixed.test" \
   "$work/fixed/cache.go" "$work/fixed/workload_test.go"
 "$p" -db "$db" -bin "$work/fixed.test" -run TestCacheRefresh \
   -seed 42 -policy mixed -fanout 6 -trials 64 -wall 15s -timeout 30s \
-  -report "$work/fixed.json" campaign > "$work/fixed.ids"
+  -report "$work/fixed.json" -ids campaign > "$work/fixed.ids"
 python3 - "$work/fixed.ids" "$work/fixed.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as ids, open(sys.argv[2]) as report:

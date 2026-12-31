@@ -1,0 +1,126 @@
+// Copyright 2026 The Pont Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license.
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+)
+
+const defaultReport = "dst.out.json"
+
+// Keep single-test statistics at the top level for existing consumers.
+// UseNumber preserves large seeds and counters when adding the finding IDs.
+func campaignJSON(results []testResult) ([]byte, error) {
+	if len(results) != 1 {
+		return json.Marshal(results)
+	}
+	r := results[0]
+	if r.Error != "" {
+		return json.Marshal(r)
+	}
+	var stats map[string]any
+	dec := json.NewDecoder(bytes.NewReader(r.Stats))
+	dec.UseNumber()
+	if err := dec.Decode(&stats); err != nil {
+		return nil, err
+	}
+	if stats == nil {
+		return nil, errors.New("missing campaign statistics")
+	}
+	stats["Test"], stats["IDs"] = r.Test, r.IDs
+	return json.Marshal(stats)
+}
+
+func (options campaignOptions) reportCampaign(results []testResult, ids []string) error {
+	path := options.report
+	if path == "" {
+		path = defaultReport
+	}
+	summary, err := campaignSummary(results)
+	if err != nil {
+		return err
+	}
+	out := os.Stdout
+	if options.ids {
+		out = os.Stderr
+	}
+	data, err := campaignJSON(results)
+	if err == nil {
+		err = writeOutput(path, append(data, '\n'))
+	}
+	if err != nil {
+		err = fmt.Errorf("write campaign report %q: %w", path, err)
+	} else {
+		summary += "\nJSON report: " + path + "\n"
+	}
+	_, printErr := fmt.Fprint(out, summary)
+	if options.ids {
+		printErr = errors.Join(printErr, json.NewEncoder(os.Stdout).Encode(ids))
+	}
+	return errors.Join(err, printErr)
+}
+
+func campaignSummary(results []testResult) (string, error) {
+	var completed, skipped, timeouts, findings int
+	var trials, yields, combined, failures uint64
+	var incomplete strings.Builder
+	for _, r := range results {
+		// A timed-out test may already have saved findings, even though
+		// it could not publish its final statistics.
+		findings += len(r.IDs)
+		if r.Error != "" {
+			if r.TimedOut {
+				timeouts++
+			}
+			fmt.Fprintf(&incomplete, "  - %s: %s\n", r.Test, strings.Join(strings.Fields(r.Error), " "))
+			continue
+		}
+		var s struct {
+			Trials, Skipped, ComputeYields, CombinedTrials, DistinctFailures uint64
+		}
+		if err := json.Unmarshal(r.Stats, &s); err != nil {
+			return "", fmt.Errorf("%s: invalid campaign statistics: %w", r.Test, err)
+		}
+		completed++
+		if s.Skipped > 0 {
+			skipped++
+		}
+		trials += s.Trials
+		yields += s.ComputeYields
+		combined += s.CombinedTrials
+		failures += s.DistinctFailures
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n%-34s %15s\n", "Metric", "Result")
+	fmt.Fprintln(&b, strings.Repeat("-", 50))
+	row := func(name string, value uint64) {
+		n := strconv.FormatUint(value, 10)
+		for i := len(n) - 3; i > 0; i -= 3 {
+			n = n[:i] + "," + n[i:]
+		}
+		fmt.Fprintf(&b, "%-34s %15s\n", name, n)
+	}
+	row("Tests selected", uint64(len(results)))
+	row("Tests completed", uint64(completed))
+	row("Tests skipped", uint64(skipped))
+	row("Completed trials", trials)
+	row("Compute yields", yields)
+	row("Trials with combined interventions", combined)
+	row("Distinct failures", failures)
+	row("Findings saved", uint64(findings))
+	row("Runner timeouts", uint64(timeouts))
+	if other := len(results) - completed - timeouts; other > 0 {
+		row("Other runner errors", uint64(other))
+	}
+	if incomplete.Len() > 0 {
+		fmt.Fprintf(&b, "\nIncomplete tests (%d)\n%s", len(results)-completed, incomplete.String())
+	}
+	return b.String(), nil
+}

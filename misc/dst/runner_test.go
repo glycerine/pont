@@ -22,6 +22,7 @@ func TestCampaignCorpus(t *testing.T) {
 	if out, err := exec.Command("go", "test", "-c", "-o", binary, "./demo").CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
+	t.Chdir(d) // Keep the default campaign report with the temporary corpus.
 	s, err := bugs.Open(filepath.Join(d, "bugs"))
 	if err != nil {
 		t.Fatal(err)

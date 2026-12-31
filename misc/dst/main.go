@@ -36,7 +36,8 @@ func run() (err error) {
 	flag.StringVar(&options.policy, "policy", "", "campaign allocation: fifo, uniform, coverage, hints, ucb or mixed (default fifo, mixed with -quanta)")
 	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "maximum retained checkpoint private dirty KiB (zero for root only)")
 	flag.DurationVar(&options.wall, "wall", 0, "campaign duration checked between trials (zero uses the whole workload timeout)")
-	flag.StringVar(&options.report, "report", "", "write campaign statistics as JSON to this path")
+	flag.StringVar(&options.report, "report", "", "campaign JSON report path (default "+defaultReport+")")
+	flag.BoolVar(&options.ids, "ids", false, "print campaign finding IDs as JSON on stdout and the summary on stderr")
 	flag.Parse()
 	args := flag.Args()
 	if len(args) == 0 {

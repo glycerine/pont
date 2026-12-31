@@ -26,6 +26,7 @@ type campaignOptions struct {
 	quanta         string
 	fanout         int
 	policy, report string
+	ids            bool
 	checkpointKiB  int64
 	wall           time.Duration
 }
@@ -64,8 +65,8 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 	if options.checkpointKiB < 0 || options.wall < 0 || options.wall >= timeout {
 		return errors.New("checkpoint budget and wall duration must be nonnegative, with -wall below -timeout")
 	}
-	if op != "campaign" && (options.fanout != 0 || options.report != "" || options.wall != 0 || options.checkpointKiB != 0 || options.policy != "" && options.policy != "fifo") {
-		return errors.New("-fanout, -policy, -checkpoint-kib, -wall and -report apply to campaigns only")
+	if op != "campaign" && (options.fanout != 0 || options.report != "" || options.ids || options.wall != 0 || options.checkpointKiB != 0 || options.policy != "" && options.policy != "fifo") {
+		return errors.New("-fanout, -policy, -checkpoint-kib, -wall, -report and -ids apply to campaigns only")
 	}
 	switch options.policy {
 	case "", "fifo", "uniform", "coverage", "hints", "ucb", "mixed":
@@ -82,7 +83,7 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 		if err != nil {
 			return err
 		}
-		if len(names) != 1 {
+		if op == "campaign" || len(names) != 1 {
 			return options.runSuite(s, op, binary, input, seed, budget, timeout, names, pattern)
 		}
 		result.Test = names[0]
@@ -90,24 +91,16 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 	if err := options.runTest(s, op, binary, input, seed, budget, timeout, &result); err != nil {
 		return err
 	}
-	if op == "campaign" {
-		if options.report != "" {
-			if err := writeOutput(options.report, append(result.Stats, '\n')); err != nil {
-				return err
-			}
-		} else {
-			fmt.Fprintln(os.Stderr, string(result.Stats))
-		}
-	}
 	return json.NewEncoder(os.Stdout).Encode(result.IDs)
 }
 
 type testResult struct {
-	pattern string
-	Test    string
-	IDs     []string
-	Stats   json.RawMessage `json:",omitempty"`
-	Error   string          `json:",omitempty"`
+	pattern  string
+	Test     string
+	IDs      []string
+	Stats    json.RawMessage `json:",omitempty"`
+	Error    string          `json:",omitempty"`
+	TimedOut bool            `json:",omitempty"`
 }
 
 func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, seed uint64, budget int, timeout time.Duration, result *testResult) error {
@@ -303,7 +296,9 @@ func (options campaignOptions) runSuite(s *bugs.Store, op, binary, input string,
 	ids := []string{}
 	var failures []error
 	for i, name := range names {
-		fmt.Fprintf(os.Stderr, "[%d/%d] %s\n", i+1, len(names), name)
+		if len(names) > 1 {
+			fmt.Fprintf(os.Stderr, "[%d/%d] %s\n", i+1, len(names), name)
+		}
 		path := input
 		if op == "record" {
 			path = filepath.Join(input, name+".pont")
@@ -311,24 +306,19 @@ func (options campaignOptions) runSuite(s *bugs.Store, op, binary, input string,
 		r := testResult{Test: name, IDs: []string{}, pattern: pattern}
 		if err := options.runTest(s, op, binary, path, seed, budget, timeout, &r); err != nil {
 			r.Error = err.Error()
-			fmt.Fprintln(os.Stderr, err)
+			r.TimedOut = errors.Is(err, context.DeadlineExceeded)
 			failures = append(failures, fmt.Errorf("%s: %w", name, err))
 		}
 		ids = append(ids, r.IDs...)
 		results = append(results, r)
 	}
 	if op == "campaign" {
-		data, err := json.Marshal(results)
-		if err != nil {
-			return err
+		err := options.reportCampaign(results, ids)
+		if len(failures) != 0 {
+			// The summary already lists each incomplete test and its error.
+			return errors.Join(err, errors.New("campaign incomplete"))
 		}
-		if options.report != "" {
-			if err := writeOutput(options.report, append(data, '\n')); err != nil {
-				return err
-			}
-		} else {
-			fmt.Fprintln(os.Stderr, string(data))
-		}
+		return err
 	}
 	fmt.Fprintf(os.Stderr, "%d tests, %d findings, %d runner errors\n", len(names), len(ids), len(failures))
 	return errors.Join(json.NewEncoder(os.Stdout).Encode(ids), errors.Join(failures...))

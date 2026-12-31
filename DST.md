@@ -27,8 +27,10 @@ large boundary leaves smaller candidates eligible. A failed memory reading
 or resource-limited fork disables further promotion. Prefix divergence
 is an error.
 
-The command emits campaign metrics on stderr and finding IDs as JSON on
-stdout. Use `-report FILE` for a dedicated JSON report. The `-wall` flag
+The command prints a campaign summary and lists incomplete tests. It saves
+the full report with finding IDs in `dst.out.json` in the current directory.
+Use `-report FILE` to change the path. Scripts that read finding IDs from
+stdout should pass `-ids`, which sends the summary to stderr. The `-wall` flag
 limits elapsed search time between trials. The `-timeout` flag covers the
 whole workload process. Metrics include trials, promotions, actual reuses, evictions,
 peak retained private dirty KiB, worker minor faults, peak worker RSS,
