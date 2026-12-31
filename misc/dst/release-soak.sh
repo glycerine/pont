@@ -29,7 +29,9 @@ go vet ./...
 go build -o "$out/runner" .
 go test -c -o "$out/demo" ./demo
 if [[ -n ${RPC25519:-} ]]; then
- (cd "$RPC25519" && go test -c -tags=synctest -o "$out/tube" "$GOROOT/misc/dsim/tubeprobe/cluster_test.go")
+ # Match evaluate.py's physical working directory even for a symlinked
+ # checkout. The compiler embeds source paths in the replay identity.
+ (cd -P "$RPC25519" && go test -c -tags=synctest -o "$out/tube" "$GOROOT/misc/dsim/tubeprobe/cluster_test.go")
 fi
 cd "$out"
 record_replay_probe() {

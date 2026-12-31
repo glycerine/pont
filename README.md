@@ -3,7 +3,8 @@
 ![image](ogilvie_gophers_can_fork.png)
 
 Project Ogilvie is a determinator and guided fuzzer for Go, based on a custom single-threaded
-Go runtime heavily modified from the origin in order to make its execution reproducible. 
+Go runtime heavily modified from the original in order to make its execution deterministic 
+and thus reproducible.
 
 Ogilvie does DST (determinstic simulation testing) on Go
 test programs. [Gosimnet](https://github.com/glycerine/gosimnet) or an equivalent synctest based network mock
