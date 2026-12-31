@@ -22,6 +22,7 @@ package runtime
 import (
 	"internal/cpu"
 	"internal/runtime/atomic"
+	"internal/runtime/branch"
 	"unsafe"
 )
 
@@ -144,6 +145,9 @@ func semacquire(addr *uint32) {
 }
 
 func semacquire1(addr *uint32, lifo bool, profile semaProfileFlags, skipframes int, reason waitReason) {
+	if branch.Watch != nil {
+		explorePoint(branch.BeforeWait)
+	}
 	gp := getg()
 	if gp != gp.m.curg {
 		throw("semacquire not on the G stack")

@@ -108,3 +108,38 @@ func (r *Replay) Check(kind int, record []uint64) bool {
 	r.Index++
 	return true
 }
+
+// A Target is installed only for an automatic checkpoint probe or
+// admission. All interventions must be complete. Blocks are binary-local
+// counter offsets from a completed trial, any one of which must be hit
+// when Count is positive.
+type Target struct {
+	Position, Choices int
+	Events            int
+	Blocks            [64]uint64
+	Count             int
+}
+
+// Site identifies a safe point within a deterministic decision prefix.
+type Site struct {
+	Position  int
+	Actor     uint64
+	Operation int
+	Block     uint64
+}
+
+const (
+	BeforeSelect = iota + 1
+	BeforeSend
+	BeforeReceive
+	BeforeYield
+	BeforePollYield
+	BeforeSleep
+	BeforeWait
+	BeforeFault
+)
+
+// Private to one single-threaded simulation process. Keep the function
+// pointer out of the shared buffer. Only test workers arm this callback.
+var Watch *Target
+var Reached func(Site)

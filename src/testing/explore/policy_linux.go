@@ -50,6 +50,8 @@ type allocator struct {
 	rng                      *rand.Rand
 	arms                     []arm
 	blocks                   map[uint64]bool
+	newBlocks                []uint64
+	newCover                 int // one-based event offset of a new named coverage point
 	events                   map[string]bool
 	guide                    guidance
 	prior                    map[string]float64
@@ -137,15 +139,21 @@ func (a *allocator) observe(r Result, q campaignTrial, search *quantumSearch) {
 	if progress {
 		v.hints = 0.5
 	}
+	a.newBlocks = a.newBlocks[:0]
+	a.newCover = 0
 	for _, b := range r.Blocks {
 		if !a.blocks[b] {
 			a.blocks[b] = true
+			if q.parent >= 0 && len(a.newBlocks) < cap(a.newBlocks) {
+				a.newBlocks = append(a.newBlocks, b)
+			}
 			v.coverage = 0.5
 		}
 	}
-	for _, e := range r.Events {
+	for i, e := range r.Events {
 		if e.Kind == "cover" && !a.events[e.Name] {
 			a.events[e.Name] = true
+			a.newCover = i + 1
 			v.coverage = 0.5
 		}
 	}

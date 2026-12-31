@@ -354,3 +354,78 @@ func TestComputeCampaign(t *testing.T) {
 		}
 	}
 }
+
+// No Boundary, hints, or even an import of testing/explore. The first
+// workload exposes progressively deeper choices. The second always has
+// the same three choices, so the two promotions require atomic coverage.
+func TestAutomaticCheckpoints(t *testing.T) {
+	d := t.TempDir()
+	s, err := bugs.Open(filepath.Join(d, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, covered := range []bool{false, true} {
+		binary := filepath.Join(d, "plain.test")
+		flags := []string{"test", "-c", "-tags=pontfixture"}
+		if covered {
+			binary = filepath.Join(d, "atomic.test")
+			flags = append(flags, "-covermode=atomic", "-coverpkg=./test_vectors/unmarked")
+		}
+		if out, err := exec.Command("go", append(flags, "-o", binary, "./test_vectors/unmarked")...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		for _, tc := range []struct {
+			test            string
+			workers, trials int
+			kib             int64
+			policy          string
+			promotions      int
+		}{
+			{"TestRareChoices", 4, 3001, 65536, "auto", 2},
+			{"TestGates", 1, 512, 65536, "auto", 2},
+			{"TestGates", 4, 512, 65536, "coverage", 2},
+			{"TestGates", 4, 64, 0, "coverage", 0},
+			{"TestGates", 4, 64, 65536, "fifo", 0},
+		} {
+			if !covered && tc.test == "TestGates" {
+				tc.promotions = 0
+				tc.trials = 64
+			}
+			if covered && tc.test == "TestRareChoices" {
+				continue
+			}
+			opts := campaignOptions{workers: tc.workers, checkpointKiB: tc.kib, policy: tc.policy, fresh: true, report: filepath.Join(d, "report.json")}
+			if err := opts.runWorkload(s, "campaign", binary, "^"+tc.test+"$", "", 42, tc.trials, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			var r struct {
+				Trials, CheckpointProbes, AutomaticPromotions, CoveragePromotions, CheckpointAdvances, Resumes, CoverPoints int
+				IDs                                                                                                         []string
+			}
+			b, err := os.ReadFile(opts.report)
+			if err != nil || json.Unmarshal(b, &r) != nil || r.AutomaticPromotions != tc.promotions ||
+				r.CheckpointProbes != tc.promotions || (!covered && (r.CoveragePromotions != 0 || r.CoverPoints != 0)) ||
+				(covered && (r.CoveragePromotions != tc.promotions || r.CoverPoints == 0)) {
+				t.Fatalf("%s %+v: %v %s", binary, tc, err, b)
+			}
+			if tc.promotions == 0 {
+				continue
+			}
+			if r.Resumes == 0 || r.CheckpointAdvances != 1 || len(r.IDs) != 1 || tc.test == "TestRareChoices" && r.Trials != 2998 {
+				t.Fatalf("missing continuation: %+v %+v", tc, r)
+			}
+			rec, err := s.Get(r.IDs[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var a explore.Archive
+			if err := a.Inspect(rec.Archive); err != nil || len(a.Result.Boundaries) != 0 || len(a.Result.Overrides) != 3 {
+				t.Fatal(err, a.Result.Boundaries, a.Result.Overrides)
+			}
+			if err := (campaignOptions{}).runWorkload(s, "replay", binary, "", r.IDs[0], 42, 1, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

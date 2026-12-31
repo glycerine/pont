@@ -5,8 +5,9 @@
 package runtime
 
 import (
+	"internal/runtime/atomic"
 	"internal/runtime/branch"
-	_ "unsafe" // for go:linkname
+	"unsafe"
 )
 
 // Only set in a single-threaded exploration worker. The scheduler runs on
@@ -22,6 +23,7 @@ var exploration struct {
 	remaining       uint32 // inherited by suffix workers across a parked boundary
 	yields          uint64
 	gc              exploreGCClock
+	started         bool
 }
 
 // Workers inherit a zero clock from the root or the exact clock of a
@@ -99,9 +101,11 @@ func exploreSchedule(log []uint64, used *int, plan [][2]int, position int, choic
 		}
 	}
 	exploration.choices = choices
-	exploration.bubble = nil
-	if choices != nil {
+	// A checkpoint in a nested synctest bubble must not change which
+	// actors use bubble-relative IDs on the other side of the fork.
+	if choices != nil && !exploration.started {
 		exploration.bubble = getg().bubble
+		exploration.started = true
 	}
 	exploration.log = log
 	exploration.used = used
@@ -109,6 +113,47 @@ func exploreSchedule(log []uint64, used *int, plan [][2]int, position int, choic
 	exploration.position = position
 	exploration.index = 0
 	exploration.target = 0
+}
+
+// Only a locating replay or its admission run arms this hook. Call from
+// the user's stack before taking locks, never from a scheduler decision,
+// a timer callback or the interior of a channel operation.
+func explorePoint(kind int) {
+	gp := getg()
+	e := &exploration
+	w := branch.Watch
+	if w == nil || e.choices == nil || e.position < w.Position || e.choices.Count < w.Choices ||
+		gp != gp.m.curg || gp.m.p == 0 || !canPreemptM(gp.m) || gcphase != _GCoff ||
+		gp.m.incgo || gp.asyncSafePoint || gp.parkingOnChan.Load() || netpollAnyWaiters() || isSystemGoroutine(gp, true) {
+		return
+	}
+	var block uint64
+	if w.Count > 0 {
+		// Match the module-relative counter offsets in cfile.ExploreBlocks.
+		// This loop runs in the runtime so it cannot charge compiler polls.
+		var hit bool
+		for _, id := range w.Blocks[:w.Count] {
+			if exploreCovered(id) {
+				block, hit = id, true
+				break
+			}
+		}
+		if !hit {
+			return
+		}
+	}
+	branch.Reached(branch.Site{Position: e.position, Actor: exploreActor(gp), Operation: kind, Block: block})
+}
+
+func exploreCovered(id uint64) bool {
+	for m := &firstmoduledata; m != nil; m = m.next {
+		n := uint64((m.ecovctrs - m.covctrs) / 4)
+		if id < n {
+			return atomic.Load((*uint32)(unsafe.Pointer(m.covctrs+4*uintptr(id)))) != 0
+		}
+		id -= n
+	}
+	return false
 }
 
 // Use local creation order inside the checkpoint bubble. The bubble
@@ -129,6 +174,9 @@ func exploreActor(gp *g) uint64 {
 //
 //go:linkname exploreBuggify testing/explore.buggify
 func exploreBuggify(site uint64) bool {
+	if branch.Watch != nil {
+		explorePoint(branch.BeforeFault)
+	}
 	b := exploration.choices
 	if b == nil {
 		return false

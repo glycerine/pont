@@ -11,6 +11,7 @@ import (
 	"internal/cpu"
 	"internal/goarch"
 	"internal/runtime/atomic"
+	"internal/runtime/branch"
 	"internal/runtime/sys"
 	"unsafe"
 )
@@ -129,6 +130,9 @@ func block() {
 // Also, if the chosen scase was a receive operation, it reports whether
 // a value was received.
 func selectgo(cas0 *scase, order0 *uint16, pc0 *uintptr, nsends, nrecvs, nsticky int, block bool) (int, bool) {
+	if branch.Watch != nil {
+		explorePoint(branch.BeforeSelect)
+	}
 	gp := getg()
 	if debugSelect {
 		print("select: cas0=", cas0, "\n")

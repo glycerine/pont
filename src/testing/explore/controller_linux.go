@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"internal/runtime/branch"
 	"os"
 	"slices"
 	"strconv"
@@ -264,8 +265,13 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 	}
 	stats.Rotation = policy.rotation
 	stats.Policy = policy.mode
-	if c.retain && budgetKiB > 0 && policy.mode != "fifo" && policy.mode != "uniform" && policy.mode != "coverage" {
-		policy.guide.milestones = make([]int, 0)
+	if c.retain && budgetKiB > 0 && policy.mode != "fifo" && policy.mode != "uniform" {
+		if policy.mode != "coverage" {
+			policy.guide.milestones = make([]int, 0)
+		}
+		if policy.mode != "hints" {
+			policy.newBlocks = make([]uint64, 0, len(branch.Target{}.Blocks))
+		}
 	}
 	stats.Policies = policy.policies
 	history, err := policy.loadTraining(setup, &stats)
@@ -326,7 +332,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		switch {
 		case usingProbe:
 			// Already complete. Do not reset its timing and RSS samples.
-		case c.workers > 1:
+		case c.pooled():
 			if err := group.dispatchRound(c, round); err != nil {
 				return costStats{}, err
 			}
@@ -346,6 +352,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		}
 		stats.Rounds++
 		stats.PeakInFlight = max(stats.PeakInFlight, 1)
+		var discovered discovery
 		for j, item := range round {
 			i := first + j
 			current, q := item.search, item.trial
@@ -358,7 +365,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 			case usingProbe:
 				r, elapsed = probe, probeNS
 				probe = Result{}
-			case c.workers > 1:
+			case c.pooled():
 				r, err = c.slot(item.slot).result(q.plan, q.overrides, 0)
 			default:
 				begin := monotonic()
@@ -376,7 +383,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 			} else if resumed {
 				stats.LostPromotions++
 			}
-			if c.workers == 1 && q.parent == -1 && err == nil && r.Status == 0 && budgetKiB > 0 {
+			if !c.pooled() && q.parent == -1 && err == nil && r.Status == 0 && budgetKiB > 0 {
 				p.base = r
 				p.candidates = prices(r, c.box)
 				p.overhead = max(1, elapsed-(c.box.finishNS-c.box.startNS))
@@ -439,13 +446,20 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 				limit = capacity / len(searches)
 			}
 			if c.retain && budgetKiB > 0 {
-				group.expand(current, q, i, r, c.slot(item.slot), limit, policy.guide.milestones, budget-first-len(round))
+				remaining := budget - first - len(round)
+				group.expand(current, q, i, r, c.slot(item.slot), limit, policy.guide.milestones, remaining)
+				if remaining > 0 && limit > 0 {
+					discovered.consider(policy, current, q, i, r, limit)
+				}
 			} else {
 				current.queue = q.extend(current.queue, i, r, limit, stats.Fanout, stats.MaxSqueeze)
 			}
 			if q.parent < 0 && policy.rotation == "short" && group.focus != current {
 				current.initial = len(current.queue)
 			}
+		}
+		if err := discovered.locate(c, &group); err != nil {
+			return stats, err
 		}
 	}
 	if len(searches) > 1 {

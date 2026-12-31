@@ -9,6 +9,7 @@ package runtime
 import (
 	"internal/abi"
 	"internal/runtime/atomic"
+	"internal/runtime/branch"
 	"internal/runtime/sys"
 	"unsafe"
 )
@@ -335,6 +336,9 @@ const verifyTimers = false
 //
 //go:linkname timeSleep time.Sleep
 func timeSleep(ns int64) {
+	if branch.Watch != nil {
+		explorePoint(branch.BeforeSleep)
+	}
 	if ns <= 0 {
 		return
 	}

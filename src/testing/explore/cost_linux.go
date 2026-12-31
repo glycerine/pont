@@ -26,6 +26,7 @@ type campaignTrial struct {
 }
 
 type costStats struct {
+	CheckpointProbes, AutomaticPromotions, CoveragePromotions    int
 	Stopped                                                      bool `json:",omitempty"`
 	CheckpointAdvances, GuidedPromotions, MaxPromotedBoundary    int
 	Workers, PeakInFlight, Rounds                                int

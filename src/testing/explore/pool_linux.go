@@ -29,6 +29,8 @@ func campaignWorkers() (int, error) {
 	return n, nil
 }
 
+func (c *Checkpoint) pooled() bool { return c.workers > 1 || c.retain }
+
 func (c *Checkpoint) slot(i int) *mailbox {
 	return (*mailbox)(unsafe.Pointer(&c.mem[i*c.stride]))
 }
@@ -99,7 +101,7 @@ func (g *stages) dispatchRound(c *Checkpoint, round []reservation) error {
 // The whole round changes ownership at once. Leave each result in its
 // own slot until the controller processes it in logical trial order.
 func (c *Checkpoint) runBatch(n int) error {
-	if c.box == nil || c.workers < 2 || n < 1 || n > 2*c.workers {
+	if c.box == nil || !c.pooled() || n < 1 || n > 2*c.workers {
 		return errors.New("explore: invalid cooperative batch")
 	}
 	m := c.box.suffixCount

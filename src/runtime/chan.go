@@ -24,6 +24,7 @@ import (
 	"internal/abi"
 	"internal/goexperiment"
 	"internal/runtime/atomic"
+	"internal/runtime/branch"
 	"internal/runtime/math"
 	"internal/runtime/sys"
 	"unsafe"
@@ -225,6 +226,9 @@ func chansend1stickyFinal(c *hchan, elem unsafe.Pointer) {
 // If block == false and the send cannot proceed immediately, it returns false.
 // Otherwise, it waits as needed for the send to complete and returns true.
 func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr, sticky, final bool) bool {
+	if branch.Watch != nil && block {
+		explorePoint(branch.BeforeSend)
+	}
 	if c == nil {
 		if !block {
 			return false
@@ -977,6 +981,9 @@ func deletedRecv(c *hchan, ep unsafe.Pointer, block bool) (bool, bool) {
 // Otherwise, fills in *ep with an element and returns (true, true).
 // A non-nil ep must point to the heap or the caller's stack.
 func chanrecv(c *hchan, ep unsafe.Pointer, block, stickyrecv, piperecv bool) (selected, received bool) {
+	if branch.Watch != nil && block {
+		explorePoint(branch.BeforeReceive)
+	}
 	// raceenabled: don't need to check ep, as it is always on the stack
 	// or is new memory allocated by reflect.
 

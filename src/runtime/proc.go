@@ -417,6 +417,9 @@ func forcegchelper() {
 //
 //go:nosplit
 func Gosched() {
+	if branch.Watch != nil {
+		explorePoint(branch.BeforeYield)
+	}
 	checkTimeouts()
 	mcall(gosched_m)
 }
@@ -449,6 +452,9 @@ func goschedguarded() {
 		gp := getg()
 		if pontParked || gp != gp.m.curg || gp.m.p == 0 || !canPreemptM(gp.m) {
 			return
+		}
+		if branch.Watch != nil {
+			explorePoint(branch.BeforePollYield)
 		}
 	}
 	mcall(goschedguarded_m)

@@ -39,6 +39,12 @@ available CPUs, tries alternative schedules, learns from completed
 searches and saves failures in `pont-bugs`. Use `dst list` after stopping.
 Run `dst -h` for the short version or `dst help` for every option.
 
+**You can start with an ordinary Go test.** Automatic checkpoints work
+without `explore.Boundary()`, without importing the SDK and without
+coverage flags. Use atomic coverage for a deeper search. It
+can reveal a rare branch even when that branch makes exactly the same
+number of scheduling decisions as the common path.
+
 Build the runner and the test executable with the same current Pont
 checkout. Rebuild both when upgrading. The test executable contains the
 learning and checkpoint code. Rebuild an older test executable to
@@ -235,9 +241,10 @@ average 1,000 attempts per stage, or 3,000 **stage attempts** in total.
 This is an expectation. Pont can also enumerate alternatives without
 replacement, so the exact counts depend on the search.
 
-Try the [three-event test](misc/dst/demo/rare_test.go) from the Pont
-repository root. Each stage uses a select with 1,000 ready cases. Only
-one case opens the next gate. Rebuild both executables with this checkout.
+Start with the [ordinary three-gate test](misc/dst/test_vectors/unmarked/gates_test.go).
+Each stage uses a select with 1,000 ready cases. Only one case opens
+the next gate. The test has no SDK calls. It fails with `t.Error` after
+all three gates open. From the Pont checkout, run
 
 ```bash
 export GOROOT="$(pwd -P)" CGO_ENABLED=0 GO111MODULE=on
@@ -245,24 +252,59 @@ export PATH="$GOROOT/bin:$PATH"
 cd "$GOROOT/misc/dst"
 work=$(mktemp -d)
 go build -o "$work/dst" .
-go test -c -o "$work/demo.test" ./demo
-"$work/dst" -bin "$work/demo.test" -db "$work/bugs" \
-  -run '^TestThreeRareEvents$' -fresh -seed 42 -workers 24 \
-  -checkpoint-kib 65536 -trials 3001 -report "$work/stages.json" campaign
+go test -c -tags=pontfixture -o "$work/gates.test" ./test_vectors/unmarked
+"$work/dst" -bin "$work/gates.test" -db "$work/bugs" \
+  -run '^TestRareChoices$' -trials 3001 -report "$work/stages.json" campaign
 id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["IDs"][0])' "$work/stages.json")
-"$work/dst" -bin "$work/demo.test" -db "$work/bugs" replay "$id"
+"$work/dst" -bin "$work/gates.test" -db "$work/bugs" replay "$id"
 ```
 
 Keep `-fanout` at zero here so the queue can hold all 999 alternatives
 per gate. With seed 42 the baseline and three groups of alternatives
-take 2,998 trials. The [measured run](DST.md#parallel-checkpoint-promotion)
-found the violation on trial 1,142. Check `GuidedPromotions` for two
-saved stages, `CheckpointAdvances` for one move from the first to the
-second in the same process, and `Resumes` for the number of trials that
-skipped earlier work. `MaxPromotedBoundary` counts from one.
+take 2,998 trials. Opening a gate exposes one more choice than any
+previous trial of the same quantum. The explorer replays that path,
+saves a checkpoint before the next select, and tries its alternatives
+first. A single worker can do this too.
 
-In your test, report a milestone when it actually happens, then mark a
-safe point before the next set of alternatives. For example, in a
+### How automatic checkpoints work
+
+The first trial establishes baseline coverage. During subsequent trials
+the default policy looks for newly executed compiler blocks, new named
+coverage and paths that expose more decisions. It can also use a newly
+reached `Sometimes` goal or a new high from `Maximize`. It compares
+observations within this test visit. Learning can persist across visits.
+
+The controller learns what was new only after the trial returns. It
+replays a promising path from the frozen test and checks the decision
+stream and result. For compiler coverage, it watches the counters for
+the newly reached blocks during that replay. It looks for the first
+safe operation after a hit and after all planned schedule changes.
+Examples include entering a select, sending on a channel and yielding
+at a compiler poll. This preserves the work that led to the discovery.
+
+The controller tries up to one such replay per round. Several discoveries
+can compete for the same checkpoint. A failure is saved directly. A
+block reached after the last choice has no alternatives left to explore.
+If a useful snapshot is too large, the queued plans can still run from
+the initial checkpoint. The report shows what happened.
+
+| Report field | What it tells you |
+|---|---|
+| `CheckpointProbes` | Checked replays to locate an automatic checkpoint |
+| `AutomaticPromotions` | Snapshots retained at automatically selected locations |
+| `CoveragePromotions` | Automatic promotions triggered by compiler blocks |
+| `CheckpointAdvances` | Times a retained process moved to a later checkpoint |
+| `Resumes` | Trials that actually skipped a saved prefix |
+| `BudgetEvictions` | Snapshots dropped because of their memory cost |
+
+In the three-gate example, look for two automatic promotions and one
+advance. For comparison, the [annotated version](misc/dst/demo/rare_test.go)
+uses explicit markers. `MaxPromotedBoundary` numbers those markers from one.
+
+### When hints help
+
+If an important change in state follows the same code and the same
+choices, tell the explorer about that state. For example, in a
 simulation that can delay a write acknowledgment and elect a new leader,
 use a pattern like this.
 
@@ -271,30 +313,25 @@ if !ackDelayed {
     return
 }
 explore.Sometimes("write acknowledgment delayed", true)
-explore.Boundary()
 
 runElection()
 if !newLeader {
     return
 }
 explore.Sometimes("new leader while write pending", true)
-explore.Boundary()
 
 retryWrite()
 explore.Always("write applied at most once", applied <= 1)
 ```
 
 Use distinct, stable names or call `explore.Maximize("stage", n)` with
-increasing values before each marker. Keep the real invariant in
+increasing values at each stage. Keep the real invariant in
 `Always`. A new goal or high-water mark gives the next choices priority
-under `auto`, `hints`, `mixed`, `ucb` and `linucb`. Forced `fifo`,
-`uniform` and `coverage` use cost-based retention only. Place markers
-before the decisions you want to vary. A marker with no remaining
-alternatives gives the explorer nothing to try.
+under `auto`, `hints`, `mixed`, `ucb` and `linucb`. Forced `coverage`
+uses coverage and decision depth. Forced `hints` uses goals and maxima.
+Forced `fifo` and `uniform` retain only profitable explicit markers.
 
-On a multicore machine this search is enabled by default. The example
-pins 24 workers and a 64 MiB budget to reproduce the measurements. You
-can omit both flags. Each test can retain one additional live checkpoint. It advances
+Each test can retain one additional live checkpoint. It advances
 as the search gets deeper. Other plans still use the initial checkpoint.
 The coordinator never forks its learned state into a worker. No Linux
 administrator privileges are needed.
@@ -645,11 +682,25 @@ Prefer bounded categories such as "retry after leader change" or "queue
 full". A unique request ID or timestamp makes nearly every run look new,
 consumes the event buffer and weakens the signal. Repeated calls also
 occupy trace space. Only the first occurrence of a coverage name or
-compiler block in the campaign contributes novelty.
+compiler block in a test visit contributes novelty.
 
-For compiler coverage, build the workload with `-covermode=atomic` and
-`-coverpkg` targeting the packages under test. Narrow that list if the
-report grows too large. Named coverage works without compiler counters.
+For compiler coverage, build with the current Pont toolchain. From the
+package directory, a typical command is
+
+```bash
+go test -c -covermode=atomic -coverpkg=. -o package.test .
+dst -bin package.test campaign
+```
+
+`-covermode=atomic` enables coverage. Plain `-cover` normally produces
+set counters, which the explorer ignores. `-coverpkg=.` selects this
+package. Expand it to include relevant dependencies if needed. Go
+instruments the application code in those packages, excluding the
+`_test.go` files. Coverage is measured in blocks, which can span lines.
+Narrow the package list if the report grows too large. Named coverage
+works without compiler counters. Check `CoverPoints` in the campaign
+report. The Go test coverage percentage measures the controller's
+process and can stay near zero while workers explore new code.
 
 ### Guide the search through protocol states
 
@@ -1278,11 +1329,11 @@ saved over up to 32 candidates and accounts for promotion overhead.
 Each quantum has its own plans. A trial can resume only if its quantum,
 squeezes and choices up to the marker match the checkpoint.
 
-With one worker the runner prices each quantum's baseline and releases
-the checkpoint when switching quanta. With multiple workers it can also
-promote a path discovered by changing a schedule or overriding a choice.
-[Milestones](#keep-progress-across-rare-events) take priority even when
-the prefix itself is cheap.
+With one or more workers, the runner can promote a path discovered by
+changing a schedule or overriding a choice. [Automatic checkpoints](#how-automatic-checkpoints-work)
+can retain rare paths even when the prefix itself is cheap. Use an
+explicit marker when you know an expensive common prefix ends at a
+particular point or want to specify a safe spot after a goal.
 
 The default budget is 128 MiB. To measure the benefit, compare against
 `-checkpoint-kib 0` using identical seeds, trial counts and policies. Check `Promotions`, `Resumes`,

@@ -72,6 +72,7 @@ type mailbox struct {
 	overheadNS        int64
 	prefixNS          int64 // work already done before a cooperative resume
 	boundaryCost      [256]boundarySample
+	watch             checkpointWatch
 
 	limits                 Limits
 	controllerPID, rootPID int
@@ -82,7 +83,7 @@ type mailbox struct {
 	choices                branch.Buffer
 	plan                   [32][2]int
 	n, position            int
-	promote                int // one-based boundary requested, zero for normal execution
+	promote                int // one-based Boundary, -1 for an automatic site, zero for normal execution
 	parked                 bool
 	status                 int32
 	errno                  uintptr
@@ -129,7 +130,10 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	retain := workers > 1 && os.Getenv("PONT_CHECKPOINT_KIB") != "" && os.Getenv("PONT_CHECKPOINT_KIB") != "0"
+	// Even one campaign worker can advance through successive automatic
+	// checkpoints. Keep the legacy serial protocol for the direct Go API.
+	retain := os.Getenv("PONT_OPERATION") == "campaign" && os.Getenv("PONT_CONTROL_DIR") != "" &&
+		os.Getenv("PONT_CHECKPOINT_KIB") != "" && os.Getenv("PONT_CHECKPOINT_KIB") != "0"
 	if retain && l.Processes == 0 {
 		l.Processes = workers + 2
 	}
@@ -172,13 +176,13 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 	if pid == 0 {
 		syscall.Close(fds[0])
 		c.box.errno = uintptr(limitChild(l.AddressSpace))
-		if workers > 1 && c.box.errno == 0 {
+		if c.pooled() && c.box.errno == 0 {
 			c.box.errno = uintptr(inherit(c.box, size, syscall.MADV_DONTFORK))
 		}
 		if !sendByte(fds[1], acknowledged) || c.box.errno != 0 {
 			syscall.Exit(1)
 		}
-		if workers > 1 {
+		if c.pooled() {
 			b, fd := c.awaitBatch(fds[1])
 			if fd >= 0 {
 				worker.pool = c
@@ -305,8 +309,13 @@ func execute(fd int, b *mailbox, fn func()) {
 	b.startNS = monotonic()
 	recording = true
 	cfile.ExploreBlocks(true)
+	// Register once outside park. A recursive reference there would add
+	// a compiler poll to resumed executions and shift the worker quantum.
+	branch.Reached = reached
 	schedule(b.trace[:], &b.used, b.plan[:b.n], 0, &b.choices)
+	armWatch(b)
 	fn()
+	branch.Watch = nil
 	b.finishNS = monotonic()
 	schedule(nil, nil, nil, 0, nil)
 	out := Result{Events: events, Boundaries: worker.boundaries}
@@ -344,6 +353,11 @@ func Boundary() {
 	if b.promote != len(worker.boundaries) || b.used < 0 {
 		return
 	}
+	park(b)
+}
+
+func park(b *mailbox) {
+	branch.Watch = nil
 	schedule(nil, nil, nil, 0, nil)
 	b.server = syscall.Getpid()
 	b.parked = true
@@ -359,6 +373,7 @@ func Boundary() {
 		syscall.Exit(0)
 	}
 	schedule(b.trace[:], &b.used, b.plan[:b.n], b.position, &b.choices)
+	armWatch(b)
 }
 
 func (c *Checkpoint) exchange(request byte) error {
@@ -406,7 +421,7 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 	if err := c.prepareRun(c.box, plan, overrides, promote); err != nil {
 		return Result{}, err
 	}
-	if c.workers > 1 {
+	if c.pooled() {
 		if err := c.runBatch(1); err != nil {
 			return Result{}, err
 		}
@@ -460,11 +475,12 @@ func (c *Checkpoint) prepareRun(b *mailbox, plan []Action, overrides []Override,
 	x.Used, x.Count, x.Applied, x.Invalid = 0, 0, 0, false
 	b.used, b.position, b.size, b.status, b.errno = 0, 0, 0, 0, 0
 	b.explicit, b.parked, b.promote = false, false, promote
-	if c.workers > 1 {
+	if c.pooled() {
 		b.server = 0
 	}
 	b.suffixCount = 0
 	b.prefixNS = 0
+	b.watch = checkpointWatch{}
 	b.timeout = false
 	b.concurrentKiB = 0
 	suffix := plan

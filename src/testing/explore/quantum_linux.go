@@ -50,11 +50,12 @@ type quantumStats struct {
 // Contest indices and the residual poll budget at a Boundary depend on
 // the quantum. Never move a child or a priced prefix to another queue.
 type quantumSearch struct {
-	initial   int // untried baseline children at the front during a short rotation
-	stats     quantumStats
-	feedback  arm
-	queue     []campaignTrial
-	retention retention
+	maxDecisions int // longest nonfailing path seen for this quantum
+	initial      int // untried baseline children at the front during a short rotation
+	stats        quantumStats
+	feedback     arm
+	queue        []campaignTrial
+	retention    retention
 }
 
 // chooseQuantum allocates one trial before choose selects its intervention.

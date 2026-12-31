@@ -19,6 +19,7 @@ import (
 // the process boundary. Each later stage replaces the previous snapshot.
 type stage struct {
 	pricedBoundary
+	auto           *checkpointWatch
 	search         *quantumSearch
 	trial          campaignTrial
 	trace, choices []uint64
@@ -80,17 +81,30 @@ func (p pricedBoundary) after(q campaignTrial) bool {
 }
 
 func newStage(s *quantumSearch, q campaignTrial, r Result, b *mailbox, p pricedBoundary, guided bool, gain int64) *stage {
+	n := p.index + 1
+	var sample boundarySample
+	if p.index < 0 {
+		n = min(b.watch.manual, len(b.boundaryCost))
+		sample = b.watch.sample
+	} else {
+		sample = b.boundaryCost[p.index]
+	}
 	end := 0
 	for _, d := range r.Choices[:p.contests] {
 		end += branch.Header + len(d.Candidates)
 	}
-	return &stage{
+	st := &stage{
 		pricedBoundary: p, search: s, trial: q, guided: guided, gain: gain,
-		trace:   slices.Clone(r.Trace[:r.Boundaries[p.index]]),
+		trace:   slices.Clone(r.Trace[:sample.words]),
 		choices: slices.Clone(b.choices.Words[:end]),
-		costs:   slices.Clone(b.boundaryCost[:p.index+1]),
-		events:  slices.Clone(r.Events[:b.boundaryCost[p.index].events]),
+		costs:   slices.Clone(b.boundaryCost[:n]),
+		events:  slices.Clone(r.Events[:sample.events]),
 	}
+	if p.index < 0 {
+		w := b.watch
+		st.auto = &w
+	}
+	return st
 }
 
 // On a new milestone, reserve queue space for continuations after it.
@@ -118,24 +132,9 @@ func (g *stages) expand(s *quantumSearch, q campaignTrial, i int, r Result, b *m
 			if j > 0 && candidates[j-1].after(q) && b.boundaryCost[j-1].events > milestones[len(milestones)-1] {
 				continue
 			}
-			children := q.extendAfter(nil, i, r, limit, g.stats.Fanout, g.stats.MaxSqueeze, &p)
-			if len(children) == 0 {
-				continue
+			if g.focusAfter(s, q, i, r, b, limit, p) {
+				return
 			}
-			g.focus, g.remaining = s, len(children)
-			s.initial = 0
-			s.queue = append(children, s.queue[:min(len(s.queue), limit-len(children))]...)
-			// Keep earlier alternatives searchable behind the milestone.
-			// Bound both halves together by the same fanout and queue limits.
-			fanout := g.stats.Fanout
-			if fanout == 0 || len(children) < fanout {
-				before := r
-				before.Trace = before.Trace[:r.Boundaries[j]]
-				before.Choices = before.Choices[:p.contests]
-				s.queue = q.extendAfter(s.queue, i, before, limit, max(0, fanout-len(children)), g.stats.MaxSqueeze, origin)
-			}
-			g.candidate = newStage(s, q, r, b, p, true, 0)
-			return
 		}
 	}
 	start := len(s.queue)
@@ -166,6 +165,32 @@ func (g *stages) expand(s *quantumSearch, q campaignTrial, i int, r Result, b *m
 	}
 }
 
+// Reserve the next decisions after the discovery. Keep the earlier
+// alternatives behind them within the same queue and fanout limits.
+func (g *stages) focusAfter(s *quantumSearch, q campaignTrial, i int, r Result, b *mailbox, limit int, p pricedBoundary) bool {
+	children := q.extendAfter(nil, i, r, limit, g.stats.Fanout, g.stats.MaxSqueeze, &p)
+	if len(children) == 0 {
+		return false
+	}
+	g.candidate = newStage(s, q, r, b, p, true, 0)
+	if p.index < 0 {
+		// The automatic probe ran after the round had queued ordinary
+		// descendants of this trial. Replace them, never enqueue twice.
+		s.queue = slices.DeleteFunc(s.queue, func(t campaignTrial) bool { return t.parent == i })
+	}
+	g.focus, g.remaining = s, len(children)
+	s.initial = 0
+	s.queue = append(children, s.queue[:min(len(s.queue), limit-len(children))]...)
+	fanout := g.stats.Fanout
+	if fanout == 0 || len(children) < fanout {
+		before := r
+		before.Trace = before.Trace[:len(g.candidate.trace)]
+		before.Choices = before.Choices[:p.contests]
+		s.queue = q.extendAfter(s.queue, i, before, limit, max(0, fanout-len(children)), g.stats.MaxSqueeze, &pricedBoundary{})
+	}
+	return true
+}
+
 func (g *stages) release(c *Checkpoint) error {
 	if g.active == nil || c.box == nil {
 		return nil
@@ -175,7 +200,9 @@ func (g *stages) release(c *Checkpoint) error {
 }
 
 func (g *stages) admit(c *Checkpoint, p *stage) error {
-	advance := g.active.matches(p.search, p.trial) && p.index > g.active.index
+	advance := g.active.matches(p.search, p.trial) &&
+		(p.position > g.active.position || p.contests > g.active.contests ||
+			p.auto == nil && g.active.auto == nil && p.index > g.active.index)
 	if !advance {
 		if err := g.release(c); err != nil {
 			return err
@@ -186,6 +213,11 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 	c.quantum = p.search.stats.Quantum
 	if err := c.prepareRun(b, p.trial.plan, p.trial.overrides, p.index+1); err != nil {
 		return err
+	}
+	if p.auto != nil {
+		b.promote = -1
+		b.watch.target = p.auto.target
+		b.watch.enabled = true
 	}
 	request := byte(poolAdmit)
 	if advance {
@@ -205,6 +237,9 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 		if c.box != nil && (errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOMEM) || errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.EMFILE)) {
 			return nil
 		}
+		if p.auto != nil {
+			return fmt.Errorf("explore: could not reproduce automatic checkpoint: %w", err)
+		}
 		return fmt.Errorf("explore: could not promote boundary %d: %w", p.index+1, err)
 	}
 	if advance && b.server != g.active.pid {
@@ -217,7 +252,7 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 		return errors.New("explore: promotion observation buffer exhausted")
 	}
 	expected := make([]byte, b.size)
-	if !b.parked || b.used != len(p.trace) || x.Used != len(p.choices) || x.Invalid || x.Applied != x.N ||
+	if !b.parked || p.auto != nil && !p.auto.matches(b.watch) || b.used != len(p.trace) || x.Used != len(p.choices) || x.Invalid || x.Applied != x.N ||
 		x.Count != p.contests || prefixObservations(expected, p.events) != b.size || !slices.Equal(expected, b.data[:b.size]) ||
 		!slices.Equal(p.trace, b.trace[:b.used]) || !slices.Equal(p.choices, x.Words[:x.Used]) {
 		return errors.New("explore: cooperative promotion prefix diverged")
@@ -240,6 +275,12 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 		return g.release(c)
 	}
 	g.stats.Promotions++
+	if p.auto != nil {
+		g.stats.AutomaticPromotions++
+		if p.auto.target.Count > 0 {
+			g.stats.CoveragePromotions++
+		}
+	}
 	if advance {
 		g.stats.CheckpointAdvances++
 	}

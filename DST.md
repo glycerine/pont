@@ -39,6 +39,55 @@ an interrupted workload, before closing YogaDB. Only successfully
 published training is eligible for reuse. The latest pass replaces
 `dst.out.json` atomically. The corpus retains findings across passes.
 
+## Automatic checkpoint placement
+
+An ordinary test can now retain a rare path without importing
+`testing/explore`. With the default policy a successful intervention
+that exposes a longer sequence of contested scheduling decisions and
+choices can trigger a checkpoint. With `-covermode=atomic`, a new
+application block can trigger one even at constant decision depth.
+See [the user guide](DST_USER_GUIDE.md#how-automatic-checkpoints-work).
+
+The [controller](src/testing/explore/sites_linux.go) compares results in
+reservation order. Each visit starts with fresh coverage sets. Baselines
+establish coverage and the longest decision stream for each quantum.
+Later discoveries compete for one locating replay per round. A usable
+explicit goal marker wins first. Otherwise new goals or measurement
+highs precede new compiler or named coverage, followed by decision depth.
+Ties keep the earliest reservation. This bounds extra executions when
+many workers make simultaneous discoveries. Learning still sees every
+trial. A skipped discovery has no guarantee of later promotion.
+
+The controller replays the complete discovering plan from the frozen
+test, with the normal online decision checks and final report comparison.
+Only this replay and admission arm the [runtime hook](src/runtime/explore.go)
+through [internal/runtime/branch](src/internal/runtime/branch/branch.go).
+The watch can check up to 64 newly seen binary-local counter offsets from
+that trial. It requires a hit before the candidate site. Event targets
+use the number of observations already recorded. A depth discovery
+targets the first eligible operation after the discovering interventions.
+
+The hook runs on a user goroutine before channel and select operations,
+semaphore waits, sleeps, yields and simulated fault choices. It never
+forks while making a scheduler decision. The first eligible point records
+the actor, operation, counter, trace and choice offsets, explicit marker
+count, observations and compiler yield count. The controller requires
+later choices to explore. A second run parks at that same site and checks
+the prefix before serving any children. A mismatch fails the campaign.
+Neither probe nor admission earns policy credit. Automatic sites stay
+out of the archived manual boundary list. Replay starts from the original
+test, including when a checkpoint was advanced inside a synctest bubble.
+
+[End-to-end tests](misc/dst/runner_test.go) build two
+[ordinary workloads](misc/dst/test_vectors/unmarked). At seed 42 the
+uncovered three-gate test explored 2,998 plans with 1, 4 and 48 workers.
+All three runs promoted twice, advanced once, and saved the same
+replayable failure. The four-worker run resumed 1,407 trials. The second
+test always makes three 32-way choices. Atomic coverage alone located
+both successful intermediate branches. With automatic policy and four
+workers it found the failure on trial 68 of 512. The same test with
+coverage disabled supplied no automatic checkpoint signal.
+
 ## Cost-based promotion and policy qualification
 
 Campaigns use [automatic policy selection](#automatic-policy-selection)
@@ -50,7 +99,11 @@ budget allows it. [Parallel checkpoint promotion](#parallel-checkpoint-promotion
 can advance through a sequence of rare events. Both modes work as an
 ordinary Linux user.
 
-With one worker, the controller measures wall time to each of the first 256 FIFO boundaries and the time
+The serial cost model below describes the direct Go checkpoint API and
+the original measurements. Current `dst` campaigns with retention use the
+[staged controller](#parallel-checkpoint-promotion) even at width one.
+
+The serial controller measures wall time to each of the first 256 FIFO boundaries and the time
 spent outside the FIFO callback. It considers up to 32 queued trials.
 A boundary is eligible when every intervening squeeze and override in the
 projected reuse group starts at or after that boundary. The estimated
@@ -1027,9 +1080,9 @@ in the resulting execution. Plans must be ordered, positive in duration,
 nonoverlapping and no longer than 32 actions. A plan may run past the
 end of a trace. Use `r.Plan()` to reconstruct it from a result.
 
-For automatic exploration, place `explore.Boundary()` at safe protocol
-boundaries in the callback. A boundary is optional. The search also
-works without a physical snapshot of the prefix.
+The direct `SearchTree` API can reuse explicit `explore.Boundary()`
+markers in the callback. For [automatic checkpoint placement](#automatic-checkpoint-placement),
+run a `dst` campaign.
 
 ```go
 campaign, err := c.SearchTree(64, 3) // up to 64 trials, up to 3 squeezes
@@ -1611,15 +1664,17 @@ cover all workers in one test visit.
 #### Parallel checkpoint promotion
 
 Use [the staged search example](DST_USER_GUIDE.md#keep-progress-across-rare-events)
-with multiple workers and a positive `-checkpoint-kib` budget. The
+with any worker count and the default checkpoint budget. The
 [controller](src/testing/explore/stages_linux.go) separates the decision
 to explore a promising path from the decision to keep a process alive.
 
-* A previously unseen `Sometimes` goal or a new `Maximize` high earns
-  priority for continuations after the next usable `Boundary`. If one
+* [Automatic checkpoint placement](#automatic-checkpoint-placement)
+  works without explicit markers. When markers are present, a previously
+  unseen `Sometimes` goal or a new `Maximize` high earns priority for
+  continuations after the next usable `Boundary`. If one
   trial crosses several new milestones, prefer the latest one with
-  alternatives. Only successful trials and their first 256 markers are
-  eligible. The discovering plan must have finished all interventions by
+  alternatives. Explicit promotion considers the first 256 markers of
+  successful trials. The discovering plan must have finished all interventions by
   the marker. A squeeze cannot straddle it.
 * The guided search tries those continuations first, after mandatory
   quantum baselines, keeping earlier alternatives behind them within the
@@ -1631,8 +1686,10 @@ to explore a promising path from the decision to keep a process alive.
 * Unhinted candidates compete on prefix time multiplied by projected
   reuses less one admission run and measured fork/report overhead. The
   estimate looks at up to 32 new children. A guided checkpoint takes
-  priority over these candidates. Forced FIFO, uniform and coverage
-  policies keep the original schedule-first order and use only cost.
+  priority over these candidates. Forced FIFO and uniform use only
+  cost-based promotion at explicit markers. The coverage policy uses
+  automatic discovery from coverage and decision depth, independent of
+  the goals and high-water marks used by the hints policy.
 * An admission runs the discovered path once in a clean child of the
   initial supervisor. For a compatible later milestone the parked process
   advances from its current point after the previous children exit.

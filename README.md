@@ -42,7 +42,7 @@ Project Ogilvie is derived from [Pont, our superset of Go.](https://github.com/g
 
 The regular Pont readme follows.
 
-![image](ogilvie_tartan.png)
+![image](branching_tartan_gophers.png)
 
 # Pont
 

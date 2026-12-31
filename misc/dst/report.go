@@ -75,6 +75,7 @@ func campaignSummary(results []testResult) (string, error) {
 	var calls, injected, fires uint64
 	var squeezed, swaps, workers, peak uint64
 	var promotions, resumes, guided, advances, evicted uint64
+	var probes, automatic, coverage uint64
 	haveSwaps := true
 	allocations := make(map[string]uint64)
 	var incomplete strings.Builder
@@ -91,6 +92,7 @@ func campaignSummary(results []testResult) (string, error) {
 		}
 		var s struct {
 			Promotions, Resumes, GuidedPromotions, CheckpointAdvances, BudgetEvictions uint64
+			CheckpointProbes, AutomaticPromotions, CoveragePromotions                  uint64
 			Workers, PeakInFlight                                                      uint64
 			Trials, Skipped, ComputeYields, CombinedTrials, DistinctFailures           uint64
 			SqueezedTrials                                                             uint64
@@ -109,6 +111,9 @@ func campaignSummary(results []testResult) (string, error) {
 			skipped++
 		}
 		promotions += s.Promotions
+		probes += s.CheckpointProbes
+		automatic += s.AutomaticPromotions
+		coverage += s.CoveragePromotions
 		resumes += s.Resumes
 		guided += s.GuidedPromotions
 		advances += s.CheckpointAdvances
@@ -151,6 +156,11 @@ func campaignSummary(results []testResult) (string, error) {
 	if workers > 1 {
 		row("Worker limit per test", workers)
 		row("Peak in flight per test", peak)
+	}
+	if probes > 0 {
+		row("Checkpoint probes", probes)
+		row("Automatic promotions", automatic)
+		row("Compiler coverage promotions", coverage)
 	}
 	if promotions+evicted > 0 {
 		row("Checkpoints promoted", promotions)
