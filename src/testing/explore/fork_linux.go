@@ -66,7 +66,7 @@ type boundarySample struct {
 // Shared only for transport. The socket transfers exclusive ownership.
 // No Go pointers may be stored here.
 type mailbox struct {
-	suffixCount       int
+	poolIndex         int // one-based parked supervisor, zero for the initial process
 	explicit          bool
 	startNS, finishNS int64
 	overheadNS        int64
@@ -135,7 +135,7 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 	retain := os.Getenv("PONT_OPERATION") == "campaign" && os.Getenv("PONT_CONTROL_DIR") != "" &&
 		os.Getenv("PONT_CHECKPOINT_KIB") != "" && os.Getenv("PONT_CHECKPOINT_KIB") != "0"
 	if retain && l.Processes == 0 {
-		l.Processes = workers + 2
+		l.Processes = workers + 1 + maxRetained
 	}
 	if err := l.check(growth, workers); err != nil {
 		return nil, err
@@ -478,7 +478,7 @@ func (c *Checkpoint) prepareRun(b *mailbox, plan []Action, overrides []Override,
 	if c.pooled() {
 		b.server = 0
 	}
-	b.suffixCount = 0
+	b.poolIndex = 0
 	b.prefixNS = 0
 	b.watch = checkpointWatch{}
 	b.timeout = false

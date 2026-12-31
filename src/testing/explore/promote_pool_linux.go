@@ -13,7 +13,9 @@ import (
 )
 
 // Counts 1..2*MaxWorkers are ordinary batch requests. These operations
-// go only to the initial supervisor, which owns the parked process.
+// go only to the initial supervisor, which owns all parked processes.
+const maxRetained = 8
+
 const (
 	poolAdmit = 2*MaxWorkers + 1 + iota
 	poolRelease
@@ -65,29 +67,49 @@ func (p *supervisor) mailbox(c *Checkpoint, index int) (*mailbox, syscall.Errno)
 	return c.box, e
 }
 
-// Only the initial supervisor uses this socket. No trial can consume an
-// acknowledgment or a request meant for a different generation.
+// The root is the only owner of the controller ends of these sockets.
+// Close every inherited sibling endpoint in each new child, including
+// an admission child that will itself become a supervisor.
+type parkedSet [maxRetained]parkedPool
 type parkedPool struct{ pid, fd int }
 
+func (set *parkedSet) closeInherited() {
+	for i := range set {
+		if set[i].pid != 0 {
+			closeRaw(set[i].fd)
+		}
+	}
+}
+
+// Individual retirement is only allowed between batches. Other parked
+// processes are live children, so wait for this PID alone.
 func (a *parkedPool) retire() syscall.Errno {
 	if a.pid == 0 {
 		return 0
 	}
 	closeRaw(a.fd)
-	// Until wait4 this child owns its PID. No initial-snapshot trials
-	// are live here. Reap every adopted grandchild before reusing slots.
 	syscall.RawSyscall(syscall.SYS_KILL, uintptr(a.pid), uintptr(syscall.SIGKILL), 0)
-	if e := reap(a.pid, nil, nil); e != 0 {
-		return e
+	e := reap(a.pid, nil, nil)
+	*a = parkedPool{}
+	return e
+}
+
+// If a supervisor disappears in flight, the root adopts its children.
+// Quiesce the entire set before waiting for adopted workers. Until then
+// they may still write into any slot of the uncommitted batch.
+func (set *parkedSet) drain() {
+	for i := range set {
+		if set[i].retire() != 0 {
+			syscall.Exit(1)
+		}
 	}
-	a.pid = 0
 	for {
 		e := reap(-1, nil, nil)
 		if e == syscall.ECHILD {
-			return 0
+			return
 		}
 		if e != 0 {
-			return e
+			syscall.Exit(1)
 		}
 	}
 }
@@ -140,10 +162,6 @@ func (a *parkedPool) admit(c *Checkpoint, control int) (int, syscall.Errno) {
 	return -1, 0
 }
 
-func (a *parkedPool) resume(c *Checkpoint, control, n int) bool {
-	return a.pid != 0 && sendByte(a.fd, byte(n)) && a.ready(control, c.batchTimeout(n))
-}
-
 // Called after schedule has paused the simulation. A disposable child returns
 // false with its own slot. To advance to another boundary the parked
 // process itself resumes from slot zero, keeping its private socket.
@@ -165,7 +183,11 @@ func (c *Checkpoint) serveSuffix(fd int) bool {
 		if count < 1 || count > 2*c.workers {
 			syscall.Exit(0)
 		}
-		b, e := p.dispatch(c, 0, count)
+		first := receiveByte(fd)
+		if first < 0 || first+count > 2*c.workers {
+			syscall.Exit(1)
+		}
+		b, e := p.dispatch(c, first, first+count)
 		if b != nil {
 			return false
 		}

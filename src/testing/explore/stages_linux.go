@@ -19,25 +19,27 @@ import (
 // the process boundary. Each later stage replaces the previous snapshot.
 type stage struct {
 	pricedBoundary
-	auto           *checkpointWatch
-	search         *quantumSearch
-	trial          campaignTrial
-	trace, choices []uint64
-	costs          []boundarySample
-	events         []Event
-	pid            int
-	guided         bool
-	gain           int64
+	auto             *checkpointWatch
+	search           *quantumSearch
+	trial            campaignTrial
+	trace, choices   []uint64
+	costs            []boundarySample
+	events           []Event
+	pid, slot        int
+	source, lastUsed int // learning arm and most recent trial using the prefix
+	dirtyKiB         int64
+	guided           bool
+	gain             int64
 }
 
 type stages struct {
-	active, candidate *stage
-	budgetKiB         int64
-	stats             *costStats
-	// A new goal gets first choice of its immediate continuations.
-	// The frontier is independent of measured costs and snapshot loss.
-	focus     *quantumSearch
-	remaining int
+	live      [maxRetained]*stage
+	pending   []*stage
+	backlog   []discovery
+	budgetKiB int64
+	stats     *costStats
+	policy    *allocator
+	round     []reservation // demand for the current batch, only during admission
 }
 
 // Reuse the report buffer for an exact admission check. Encoding with
@@ -110,12 +112,17 @@ func newStage(s *quantumSearch, q campaignTrial, r Result, b *mailbox, p pricedB
 // On a new milestone, reserve queue space for continuations after it.
 // Otherwise leave the policy's original order intact and retain only a
 // prefix whose projected reuses pay for a separate admission run.
-func (g *stages) expand(s *quantumSearch, q campaignTrial, i int, r Result, b *mailbox, limit int, milestones []int, remaining int) {
+func (g *stages) expand(s *quantumSearch, q campaignTrial, i int, r Result, b *mailbox, limit, remaining int) {
+	milestones := g.policy.guide.milestones
 	var candidates []pricedBoundary
 	if !r.Failed() && remaining > 0 && limit > 0 {
 		candidates = prices(r, b)
 	}
 	var origin *pricedBoundary
+	var d discovery
+	if remaining > 0 && limit > 0 {
+		d.consider(g.policy, s, q, i, r)
+	}
 	// All discovery-guided policies must extend in execution order,
 	// including coverage when it has no explicit hint milestones.
 	if milestones != nil || g.stats.Policy == "coverage" {
@@ -139,15 +146,21 @@ func (g *stages) expand(s *quantumSearch, q campaignTrial, i int, r Result, b *m
 			}
 		}
 	}
+	// Defer expansion along with the discovery. No child can be
+	// dispatched and later reinserted by a delayed locating replay.
+	if d.search != nil && g.enqueue(d) {
+		return
+	}
 	start := len(s.queue)
 	s.queue = q.extendAfter(s.queue, i, r, limit, g.stats.Fanout, g.stats.MaxSqueeze, origin)
-	if remaining < 2 || len(s.queue)-start < 2 || g.candidate != nil && g.candidate.guided || g.active != nil && g.active.guided {
+	parent := g.best(s, q)
+	if remaining < 2 || len(s.queue)-start < 2 || parent != nil && parent.guided {
 		return
 	}
 	var best pricedBoundary
 	var bestGain int64
 	for _, p := range candidates {
-		if !p.after(q) || g.active != nil && g.active.search == s && p.index <= g.active.index {
+		if !p.after(q) || parent != nil && p.index <= parent.index {
 			continue
 		}
 		candidate := stage{pricedBoundary: p, search: s, trial: q}
@@ -162,8 +175,8 @@ func (g *stages) expand(s *quantumSearch, q campaignTrial, i int, r Result, b *m
 			best, bestGain = p, gain
 		}
 	}
-	if bestGain > 0 && (g.candidate == nil || bestGain > g.candidate.gain) {
-		g.candidate = newStage(s, q, r, b, best, false, bestGain)
+	if bestGain > 0 {
+		g.offer(newStage(s, q, r, b, best, false, bestGain), i)
 	}
 }
 
@@ -174,41 +187,42 @@ func (g *stages) focusAfter(s *quantumSearch, q campaignTrial, i int, r Result, 
 	if len(children) == 0 {
 		return false
 	}
-	g.candidate = newStage(s, q, r, b, p, true, 0)
-	if p.index < 0 {
-		// The automatic probe ran after the round had queued ordinary
-		// descendants of this trial. Replace them, never enqueue twice.
-		s.queue = slices.DeleteFunc(s.queue, func(t campaignTrial) bool { return t.parent == i })
+	st := newStage(s, q, r, b, p, true, 0)
+	if st.auto != nil && st.auto.target.External {
+		// The plan is still valuable, but children would share host state.
+		g.stats.ExternalSkips++
+	} else {
+		g.offer(st, i)
 	}
-	g.focus, g.remaining = s, len(children)
+	s.focused = min(limit, s.focused+len(children))
 	s.initial = 0
 	s.queue = append(children, s.queue[:min(len(s.queue), limit-len(children))]...)
 	fanout := g.stats.Fanout
 	if fanout == 0 || len(children) < fanout {
 		before := r
-		before.Trace = before.Trace[:len(g.candidate.trace)]
+		before.Trace = before.Trace[:len(st.trace)]
 		before.Choices = before.Choices[:p.contests]
 		s.queue = q.extendAfter(s.queue, i, before, limit, max(0, fanout-len(children)), g.stats.MaxSqueeze, &pricedBoundary{})
 	}
 	return true
 }
 
-func (g *stages) release(c *Checkpoint) error {
-	if g.active == nil || c.box == nil {
-		return nil
-	}
-	g.active = nil
-	return c.poolCommand(poolRelease, 1000000000)
-}
-
 func (g *stages) admit(c *Checkpoint, p *stage) error {
-	advance := g.active.matches(p.search, p.trial) &&
-		(p.position > g.active.position || p.contests > g.active.contests ||
-			p.auto == nil && g.active.auto == nil && p.index > g.active.index)
-	if !advance {
-		if err := g.release(c); err != nil {
+	parent := g.best(p.search, p.trial)
+	deeper := parent != nil && (p.position > parent.position || p.contests > parent.contests ||
+		p.auto == nil && parent.auto == nil && p.index > parent.index)
+	// Rebuild a deeper prefix independently if consuming the parent
+	// would discard useful alternatives. A single remaining slot can
+	// still make progress by advancing the parked process in place.
+	advance := deeper && !g.keepParent(c, parent, p)
+	if advance {
+		p.slot = parent.slot
+	} else {
+		slot, err := g.makeRoom(c, p)
+		if err != nil || slot == 0 {
 			return err
 		}
+		p.slot = slot
 	}
 	start := monotonic()
 	b := c.box
@@ -221,17 +235,18 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 		b.watch.target = p.auto.target
 		b.watch.enabled = true
 	}
+	b.poolIndex = p.slot
 	request := byte(poolAdmit)
 	if advance {
 		// Consume the parked process only after its previous children
 		// have been reaped. It need execute only the newly discovered leg.
-		g.active.restore(b)
+		parent.restore(b)
 		request = poolAdvance
 	}
 	if err := c.poolCommand(request, int64(b.limits.Timeout)); err != nil {
 		if advance && err == errLost {
 			// The initial supervisor has reaped the entire lost subtree.
-			g.active = nil
+			g.live[parent.slot-1] = nil
 			g.stats.LostPromotions++
 			return g.admit(c, p)
 		}
@@ -244,11 +259,12 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 		}
 		return fmt.Errorf("explore: could not promote boundary %d: %w", p.index+1, err)
 	}
-	if advance && b.server != g.active.pid {
+	if advance && b.server != parent.pid {
 		return errors.New("explore: promoted process changed during advance")
 	}
 	p.pid = b.server
-	g.active = p
+	p.lastUsed = g.stats.Trials
+	g.live[p.slot-1] = p
 	x := &b.choices
 	if b.size < 0 || b.size > len(b.data) {
 		return errors.New("explore: promotion observation buffer exhausted")
@@ -269,13 +285,23 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 	g.stats.PromotionNS += monotonic() - start
 	if err != nil {
 		g.stats.FailedPromotions++
-		return g.release(c)
+		return g.evict(c, p)
 	}
 	g.stats.PeakPrivateDirtyKiB = max(g.stats.PeakPrivateDirtyKiB, dirty)
 	if dirty > g.budgetKiB {
 		g.stats.BudgetEvictions++
-		return g.release(c)
+		return g.evict(c, p)
 	}
+	p.dirtyKiB = dirty
+	for g.used() > g.budgetKiB {
+		victim := g.leastUseful()
+		g.stats.BudgetEvictions++
+		if err := g.evict(c, victim); err != nil || victim == p {
+			return err
+		}
+	}
+	g.stats.PeakRetainedKiB = max(g.stats.PeakRetainedKiB, g.used())
+	g.stats.PeakRetained = max(g.stats.PeakRetained, g.count())
 	g.stats.Promotions++
 	if p.auto != nil {
 		g.stats.AutomaticPromotions++
@@ -283,8 +309,11 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 			g.stats.CoveragePromotions++
 		}
 	}
-	if advance {
+	if deeper {
 		g.stats.CheckpointAdvances++
+		if !advance && g.live[parent.slot-1] == parent {
+			g.stats.ParentsPreserved++
+		}
 	}
 	if p.guided {
 		g.stats.GuidedPromotions++
@@ -295,6 +324,7 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 
 func (p *stage) restore(b *mailbox) {
 	b.server = p.pid
+	b.poolIndex = p.slot
 	b.prefixNS = p.ns
 	b.position = p.position
 	b.used = copy(b.trace[:], p.trace)

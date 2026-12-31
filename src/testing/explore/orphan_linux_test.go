@@ -71,7 +71,7 @@ func controllerDeath(t *testing.T, pool, promoted bool) {
 			announce(c.pid)
 			if promoted {
 				g, s := admitForTest(t, c)
-				announce(g.active.pid)
+				announce(g.live[0].pid)
 				t.Fatalf("suffixes returned before controller death: %v", g.dispatchRound(c, []reservation{{search: s}, {search: s}}))
 			}
 			prepareBatch(t, c, 65536, 65536)

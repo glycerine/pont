@@ -32,3 +32,9 @@ func TestRareChoices(t *testing.T) {
 	}
 	t.Error("crossed all three gates")
 }
+
+func TestIndependentPaths(t *testing.T) {
+	if n := independentPaths(); n < 0 || n >= 28 {
+		t.Errorf("invalid path %d", n)
+	}
+}

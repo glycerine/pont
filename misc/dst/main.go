@@ -59,7 +59,7 @@ func run() (err error) {
 	flag.StringVar(&options.rotation, "rotation", "", "automatic strategy rotation with -quanta: full or short")
 	flag.IntVar(&options.fanout, "fanout", 0, "maximum candidates per trial, sampled across the trace (zero uses queue capacity)")
 	flag.StringVar(&options.policy, "policy", "", "campaign allocation: auto (default), fifo, uniform, coverage, hints, ucb, mixed or linucb")
-	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "retained checkpoint budget per test in KiB (default 131072, zero disables retention)")
+	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "total retained checkpoint budget per test in KiB (default automatic, zero disables retention)")
 	flag.DurationVar(&options.wall, "wall", 0, "run one pass with a soft time limit per test, checked between rounds")
 	flag.StringVar(&options.report, "report", "", "campaign JSON report path (default "+defaultReport+")")
 	flag.BoolVar(&options.ids, "ids", false, "print one JSON array of finding IDs per pass on stdout, status on stderr")
@@ -92,9 +92,7 @@ func run() (err error) {
 	}
 	if args[0] == "campaign" {
 		options.autoWorkers = !set["workers"]
-		if !set["checkpoint-kib"] {
-			options.checkpointKiB = 128 << 10
-		}
+		options.autoCheckpoints = !set["checkpoint-kib"]
 		if !set["trials"] && options.wall > 0 {
 			*budget = 100000
 		} else if !set["trials"] && options.wall == 0 {

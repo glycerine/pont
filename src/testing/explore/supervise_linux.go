@@ -19,8 +19,8 @@ import (
 
 // Limits apply to a checkpoint and its descendants. Processes includes
 // the checkpoint but excludes the controller. A cooperative campaign
-// needs one process per worker plus the initial checkpoint and one more
-// for optional promotion. AddressSpace is an absolute
+// needs one process per worker, the initial checkpoint and one process
+// per retained checkpoint (up to eight). AddressSpace is an absolute
 // Linux RLIMIT_AS in bytes, including inherited virtual mappings.
 type Limits struct {
 	Timeout      time.Duration
@@ -48,7 +48,7 @@ func (l *Limits) check(growth uint64, workers int) error {
 	if l.Processes == 0 {
 		l.Processes = max(3, workers+1)
 	}
-	if l.Timeout < time.Millisecond || l.Timeout > 24*time.Hour || l.Processes < 2 || l.Processes > MaxWorkers+2 {
+	if l.Timeout < time.Millisecond || l.Timeout > 24*time.Hour || l.Processes < 2 || l.Processes > MaxWorkers+1+maxRetained {
 		return errors.New("explore: invalid checkpoint limits")
 	}
 	if l.Processes < workers+1 {

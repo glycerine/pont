@@ -191,7 +191,7 @@ func TestCooperativeRetainedPool(t *testing.T) {
 	if err = g.admit(c, p); err != nil {
 		t.Fatal(err)
 	}
-	if g.active == nil {
+	if g.live[0] == nil {
 		t.Fatal(st)
 	}
 	defer g.release(c)
@@ -245,7 +245,7 @@ func admitForTest(t *testing.T, c *Checkpoint) (*stages, *quantumSearch) {
 	s := &quantumSearch{stats: quantumStats{Quantum: c.quantum}}
 	g := &stages{budgetKiB: 65536, stats: &costStats{}}
 	p := newStage(s, campaignTrial{}, r, c.box, prices(r, c.box)[0], true, 0)
-	if err := g.admit(c, p); err != nil || g.active == nil {
+	if err := g.admit(c, p); err != nil || g.live[0] == nil {
 		t.Fatal(err, g.stats)
 	}
 	return g, s
@@ -273,7 +273,7 @@ func TestCooperativeLossInFlight(t *testing.T) {
 	if err := g.dispatchRound(c, round); err != nil {
 		t.Fatal(err)
 	}
-	if g.stats.LostPromotions != 1 || g.stats.Resumes != 0 || g.active != nil {
+	if g.stats.LostPromotions != 1 || g.stats.Resumes != 0 || g.live[0] != nil {
 		t.Fatal(g.stats)
 	}
 	for _, v := range round {
@@ -316,11 +316,11 @@ func TestCooperativeLostAdvance(t *testing.T) {
 		}
 		p := newStage(s, q, r, c.box, prices(r, c.box)[i], true, 0)
 		if i == 1 {
-			if err := syscall.Kill(g.active.pid, syscall.SIGKILL); err != nil {
+			if err := syscall.Kill(g.live[0].pid, syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := g.admit(c, p); err != nil || g.active == nil {
+		if err := g.admit(c, p); err != nil || g.live[0] == nil {
 			t.Fatal(err, g.stats)
 		}
 	}

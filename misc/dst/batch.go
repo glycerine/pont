@@ -40,6 +40,7 @@ type batchSpec struct {
 	Workers, Trials, Fanout, Quantum, MaxSqueeze        int
 	Timeout, Wall                                       time.Duration
 	CheckpointKiB                                       int64
+	AutoCheckpoints                                     bool `json:",omitempty"`
 	Fresh                                               bool
 	Runtime                                             map[string]string
 }
@@ -93,7 +94,7 @@ func fileDigest(path string) ([32]byte, error) {
 func (o campaignOptions) openBatch(binary, pattern string, seed uint64, budget int, timeout time.Duration, names []string) (*batchJournal, error) {
 	spec := batchSpec{Version: 1, Continuous: o.continuous != nil, Pattern: pattern, Policy: o.policy, Quanta: o.quanta, Rotation: o.rotation,
 		Tests: names, Seed: seed, Workers: o.workers, Trials: budget, Fanout: o.fanout, Quantum: o.quantum, MaxSqueeze: o.maxSqueeze,
-		Timeout: timeout, Wall: o.wall, CheckpointKiB: o.checkpointKiB, Fresh: o.fresh, Inputs: o.inputs,
+		Timeout: timeout, Wall: o.wall, CheckpointKiB: o.checkpointKiB, AutoCheckpoints: o.autoCheckpoints, Fresh: o.fresh, Inputs: o.inputs,
 		Runtime: map[string]string{}}
 	for _, k := range []string{"GOGC", "GODEBUG", "GOMEMLIMIT", "GOMAXPROCS"} {
 		spec.Runtime[k] = os.Getenv(k)

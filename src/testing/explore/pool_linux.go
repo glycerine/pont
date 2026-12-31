@@ -35,80 +35,76 @@ func (c *Checkpoint) slot(i int) *mailbox {
 	return (*mailbox)(unsafe.Pointer(&c.mem[i*c.stride]))
 }
 
-// Keep semantic order in round, even when only some reservations match
-// the retained checkpoint. Contiguous slots let the two supervisors take
-// turns without exceeding the worker limit or sharing writable reports.
+// Place each supervisor's plans in a contiguous range of mailbox slots.
+// Results are still consumed in reservation order. Never credit a partial
+// batch, even when some supervisors completed before another was lost.
 func (g *stages) dispatchRound(c *Checkpoint, round []reservation) error {
-	if p := g.candidate; p != nil {
-		for _, item := range round {
-			if p.matches(item.search, item.trial) {
-				g.candidate = nil
-				if err := g.admit(c, p); err != nil {
-					return err
-				}
-				break
-			}
-		}
+	if err := g.admitPending(c, round); err != nil {
+		return err
 	}
 	for {
-		m := 0
-		for _, item := range round {
-			if g.active.matches(item.search, item.trial) {
-				m++
-			}
-		}
-		next, initial := 0, m
+		var counts, next [maxRetained + 1]int
+		var resumed int
+		var saved int64
 		for i := range round {
 			item := &round[i]
-			resume := g.active.matches(item.search, item.trial)
-			if resume {
-				item.slot = next
-				next++
-			} else {
-				item.slot = initial
-				initial++
+			item.slot = 0
+			if p := g.best(item.search, item.trial); p != nil {
+				item.slot = p.slot
+				resumed++
+				saved += p.ns
 			}
+			counts[item.slot]++
+		}
+		for i := 1; i < len(next); i++ {
+			next[i] = next[i-1] + counts[i-1]
+		}
+		for i := range round {
+			item := &round[i]
+			slot := item.slot
+			item.slot = next[slot]
+			next[slot]++
 			b := c.slot(item.slot)
 			c.quantum = item.search.stats.Quantum
 			if err := c.prepareRun(b, item.trial.plan, item.trial.overrides, 0); err != nil {
 				return err
 			}
-			if resume {
-				g.active.restore(b)
+			if slot != 0 {
+				g.live[slot-1].restore(b)
 			}
 		}
-		c.box.suffixCount = m
 		err := c.runBatch(len(round))
-		if err == errLost && m > 0 {
-			// All suffix children have been reaped. Discard the entire round
-			// and retry the same reservations without changing policy state.
-			g.active = nil
-			g.stats.LostPromotions++
+		if err == errLost && resumed > 0 {
+			// The root has drained every supervisor and adopted child.
+			g.stats.LostPromotions += g.count()
+			g.live = [maxRetained]*stage{}
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		if m > 0 {
-			g.stats.Resumes += m
-			g.stats.ReusedPrefixNS += int64(m) * g.active.ns
+		sources := 0
+		for i, n := range counts[1:] {
+			if n > 0 {
+				sources++
+				g.live[i].lastUsed = g.stats.Trials + len(round)
+			}
 		}
-		g.stats.PeakInFlight = max(g.stats.PeakInFlight, min(c.workers, max(m, len(round)-m)))
+		if sources > 1 {
+			g.stats.MultiCheckpointRounds++
+		}
+		g.stats.Resumes += resumed
+		g.stats.ReusedPrefixNS += saved
+		g.stats.PeakInFlight = max(g.stats.PeakInFlight, min(c.workers, len(round)))
 		return nil
 	}
 }
 
-// The whole round changes ownership at once. Leave each result in its
-// own slot until the controller processes it in logical trial order.
 func (c *Checkpoint) runBatch(n int) error {
 	if c.box == nil || !c.pooled() || n < 1 || n > 2*c.workers {
 		return errors.New("explore: invalid cooperative batch")
 	}
-	m := c.box.suffixCount
-	if m < 0 || m > n {
-		return errors.New("explore: invalid suffix count")
-	}
-	return c.poolCommand(byte(n), c.batchTimeout(m)+c.batchTimeout(n-m))
+	return c.poolCommand(byte(n), c.batchTimeout(n)+1000000000)
 }
 
 func (c *Checkpoint) batchTimeout(n int) int64 {
@@ -137,89 +133,117 @@ func closeRaw(fd int) {
 // Only a disposable child returns a mailbox. The frozen process keeps
 // the entire supervisor on its stack and never touches the allocator.
 func (c *Checkpoint) awaitBatch(control int) (*mailbox, int) {
-	var parked parkedPool
+	var parked parkedSet
 	var pool supervisor
 	pool.poll[0] = pollFD{fd: int32(control), events: 1}
 	for {
 		count := receiveByte(control)
-		switch count {
-		case -1:
-			parked.retire()
+		if count == -1 {
+			parked.drain()
 			syscall.Exit(0)
-		case poolAdmit:
-			fd, e := parked.admit(c, control)
-			if fd >= 0 {
-				return c.box, fd
+		}
+		reply := byte(acknowledged)
+		if count >= poolAdmit {
+			index := c.box.poolIndex - 1
+			if index < 0 || index >= len(parked) || index >= c.box.limits.Processes-c.workers-1 {
+				syscall.Exit(1)
 			}
-			c.box.errno = uintptr(e)
-			if !sendByte(control, acknowledged) {
-				parked.retire()
-				syscall.Exit(0)
-			}
-			continue
-		case poolAdvance:
-			reply := byte(acknowledged)
-			if parked.pid == 0 || !sendByte(parked.fd, poolAdvance) || !parked.ready(control, int64(c.box.limits.Timeout)) {
-				if parked.retire() != 0 {
+			a := &parked[index]
+			c.box.errno = 0
+			switch count {
+			case poolAdmit:
+				fd, e := a.admit(c, control)
+				if fd >= 0 {
+					parked.closeInherited()
+					return c.box, fd
+				}
+				c.box.errno = uintptr(e)
+			case poolAdvance:
+				if a.pid == 0 || !sendByte(a.fd, poolAdvance) || !a.ready(control, int64(c.box.limits.Timeout)) {
+					if a.retire() != 0 {
+						syscall.Exit(1)
+					}
+					reply = poolMiss
+				}
+			case poolRelease:
+				if a.retire() != 0 {
 					syscall.Exit(1)
+				}
+			default:
+				syscall.Exit(1)
+			}
+		} else {
+			if count < 1 || count > 2*c.workers {
+				syscall.Exit(1)
+			}
+			b, e := parked.batch(c, control, &pool, count)
+			if b != nil {
+				parked.closeInherited()
+				return b, -1
+			}
+			if e != 0 {
+				for _, s := range pool.slots[:pool.active] {
+					syscall.RawSyscall(syscall.SYS_KILL, uintptr(s.pid), uintptr(syscall.SIGKILL), 0)
+					reap(s.pid, nil, nil)
+				}
+				parked.drain()
+				if e != syscall.ESRCH {
+					c.box.errno = uintptr(e)
+					sendByte(control, acknowledged)
+					syscall.Exit(0)
 				}
 				reply = poolMiss
 			}
-			if !sendByte(control, reply) {
-				parked.retire()
-				syscall.Exit(0)
-			}
-			continue
-		case poolRelease:
-			if parked.retire() != 0 {
-				syscall.Exit(1)
-			}
-			c.box.errno = 0
-			if !sendByte(control, acknowledged) {
-				syscall.Exit(0)
-			}
-			continue
 		}
-		if count < 1 || count > 2*c.workers {
-			syscall.Exit(1)
-		}
-		m := c.box.suffixCount
-		if m < 0 || m > count {
-			syscall.Exit(1)
-		}
-		if m != 0 && !parked.resume(c, control, m) {
-			if parked.retire() != 0 {
-				syscall.Exit(1)
-			}
-			if !sendByte(control, poolMiss) {
-				syscall.Exit(0)
-			}
-			continue
-		}
-		b, e := pool.dispatch(c, m, count)
-		if b != nil {
-			if parked.pid != 0 {
-				closeRaw(parked.fd)
-			}
-			return b, -1
-		}
-		if e != 0 {
-			// Do not publish any partial result, even if earlier children
-			// succeeded. The root exits after the error receipt.
-			for _, s := range pool.slots[:pool.active] {
-				syscall.RawSyscall(syscall.SYS_KILL, uintptr(s.pid), uintptr(syscall.SIGKILL), 0)
-				reap(s.pid, nil, nil)
-			}
-			parked.retire()
-			c.box.errno = uintptr(e)
-			sendByte(control, acknowledged)
-			syscall.Exit(0)
-		}
-		if !sendByte(control, acknowledged) {
-			parked.retire()
+		if !sendByte(control, reply) {
+			parked.drain()
 			syscall.Exit(0)
 		}
 	}
+}
+
+// Homogeneous batches keep the sliding worker window. A mixed batch runs
+// in at most two waves. Each supervisor launches only its portion of the
+// wave, so all prefixes can run concurrently under one worker limit.
+// Root slots precede the increasing, contiguous parked ranges.
+func (set *parkedSet) batch(c *Checkpoint, control int, pool *supervisor, count int) (*mailbox, syscall.Errno) {
+	width := c.workers
+	if c.box.poolIndex == c.slot(count-1).poolIndex {
+		width = count
+	}
+	for first := 0; first < count; first += width {
+		end := min(first+width, count)
+		rootEnd := first
+		for rootEnd < end && c.slot(rootEnd).poolIndex == 0 {
+			rootEnd++
+		}
+		var sent [maxRetained]bool
+		for i := rootEnd; i < end; {
+			slot := c.slot(i).poolIndex
+			if slot < 1 || slot > len(set) || sent[slot-1] {
+				return nil, syscall.EINVAL
+			}
+			j := i + 1
+			for j < end && c.slot(j).poolIndex == slot {
+				j++
+			}
+			a := &set[slot-1]
+			if a.pid == 0 || !sendByte(a.fd, byte(j-i)) || !sendByte(a.fd, byte(i)) {
+				return nil, syscall.ESRCH
+			}
+			sent[slot-1] = true
+			i = j
+		}
+		if b, e := pool.dispatch(c, first, rootEnd); b != nil || e != 0 {
+			return b, e
+		}
+		for i, active := range sent {
+			if active && !set[i].ready(control, c.batchTimeout(end-first)) {
+				return nil, syscall.ESRCH
+			}
+		}
+	}
+	return nil, 0
 }
 
 type supervisor struct {

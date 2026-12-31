@@ -429,3 +429,42 @@ func TestAutomaticCheckpoints(t *testing.T) {
 		}
 	}
 }
+
+// Unannotated, fixed-depth workload. Each discovery has three useful
+// suffixes. Losing a deferred discovery would force root reexecution or
+// leave an incomplete 7 x 4 search.
+func TestAutomaticIndependentPaths(t *testing.T) {
+	d := t.TempDir()
+	binary := filepath.Join(d, "paths.test")
+	if out, err := exec.Command("go", "test", "-c", "-tags=pontfixture", "-covermode=atomic", "-coverpkg=./test_vectors/unmarked", "-o", binary, "./test_vectors/unmarked").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	s, err := bugs.Open(filepath.Join(d, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, kib := range []int64{65536, 1} {
+		opts := campaignOptions{workers: 4, checkpointKiB: kib, fresh: true, report: filepath.Join(d, "report.json")}
+		if err := opts.runWorkload(s, "campaign", binary, "^TestIndependentPaths$", "", 42, 64, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		var r struct {
+			Trials, CheckpointProbes, CoveragePromotions, PeakRetained, MultiCheckpointRounds, DiscoveriesDeferred, Resumes, BudgetEvictions int
+			CheckpointBudgetKiB, PeakRetainedKiB                                                                                             int64
+			IDs                                                                                                                              []string
+		}
+		b, err := os.ReadFile(opts.report)
+		if err != nil || json.Unmarshal(b, &r) != nil || r.Trials != 28 || len(r.IDs) != 0 || r.CheckpointProbes != 6 || r.DiscoveriesDeferred == 0 ||
+			r.CheckpointBudgetKiB != kib || r.PeakRetainedKiB > kib {
+			t.Fatalf("%v %s", err, b)
+		}
+		if kib == 1 {
+			if r.Resumes != 0 || r.PeakRetained != 0 || r.BudgetEvictions != 6 {
+				t.Fatal(r)
+			}
+		} else if r.CoveragePromotions != 6 || r.Resumes != 18 || r.PeakRetained != 6 || r.MultiCheckpointRounds == 0 {
+			t.Fatal(r)
+		}
+	}
+}

@@ -26,6 +26,12 @@ type campaignTrial struct {
 }
 
 type costStats struct {
+	ParentsPreserved                                                        int
+	CheckpointBudgetKiB, PeakRetainedKiB                                    int64
+	PeakRetained, ProcessEvictions                                          int
+	DiscoveriesQueued, DiscoveriesDeferred, DiscoveryFallbacks, PeakBacklog int
+	MultiCheckpointRounds                                                   int
+
 	CheckpointProbes, AutomaticPromotions, CoveragePromotions    int
 	ExternalSkips                                                int
 	Stopped                                                      bool `json:",omitempty"`

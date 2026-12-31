@@ -23,23 +23,24 @@ import (
 )
 
 type campaignOptions struct {
-	continuous     context.Context // non-nil while running successive passes
-	autoWorkers    bool
-	jobs, workers  int
-	resume, inputs string
-	dbPath         string
-	journal        *batchJournal
-	quantum        int
-	quanta         string
-	fanout         int
-	maxSqueeze     int
-	rotation       string
-	policy, report string
-	ids            bool
-	fresh          bool
-	build          string
-	checkpointKiB  int64
-	wall           time.Duration
+	continuous      context.Context // non-nil while running successive passes
+	autoWorkers     bool
+	jobs, workers   int
+	resume, inputs  string
+	dbPath          string
+	journal         *batchJournal
+	quantum         int
+	quanta          string
+	fanout          int
+	maxSqueeze      int
+	rotation        string
+	policy, report  string
+	ids             bool
+	fresh           bool
+	build           string
+	checkpointKiB   int64
+	autoCheckpoints bool
+	wall            time.Duration
 }
 
 func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, input string, seed uint64, budget int, timeout time.Duration) error {
@@ -289,6 +290,9 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 	if options.wall > 0 {
 		wall = options.wall.String()
 	}
+	if options.autoCheckpoints {
+		options.checkpointKiB = checkpointBudget(options.jobs, os.ReadFile)
+	}
 	cmd.Env = append(os.Environ(),
 		"PONT_CONTINUOUS="+strconv.FormatBool(options.continuous != nil),
 		"PONT_TRACE_CHUNKS=1", "PONT_WORKERS="+strconv.Itoa(options.workers),
@@ -466,8 +470,8 @@ func (options *campaignOptions) listTests(binary, pattern string, seed uint64, t
 		return nil, fmt.Errorf("test binary lacks -policy %s: rebuild it with the current Pont go test -c", options.policy)
 	}
 	names := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+	options.jobs = min(options.jobs, len(names))
 	if options.autoWorkers {
-		options.jobs = min(options.jobs, len(names))
 		options.workers = availableWorkers(options.jobs)
 		if options.resume != "" {
 			if err := options.resumeWidth(); err != nil {
@@ -478,7 +482,7 @@ func (options *campaignOptions) listTests(binary, pattern string, seed uint64, t
 	if options.workers > 1 && !strings.Contains(trailer, "\nPONT_WORKERS_V1\n") {
 		return nil, errors.New("test binary lacks -workers: rebuild it with the current Pont go test -c")
 	}
-	if options.workers > 1 && options.checkpointKiB > 0 && !strings.Contains(trailer, "\nPONT_POOL_PROMOTION_V1\n") {
+	if options.workers > 1 && (options.autoCheckpoints || options.checkpointKiB > 0) && !strings.Contains(trailer, "\nPONT_POOL_PROMOTION_V1\n") {
 		return nil, errors.New("test binary lacks parallel promotion: rebuild it with the current Pont go test -c")
 	}
 	for _, name := range names {

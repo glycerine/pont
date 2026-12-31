@@ -50,6 +50,7 @@ type quantumStats struct {
 // Contest indices and the residual poll budget at a Boundary depend on
 // the quantum. Never move a child or a priced prefix to another queue.
 type quantumSearch struct {
+	focused      int // prioritized children shared across discoveries on this quantum
 	maxDecisions int // longest nonfailing path seen for this quantum
 	initial      int // untried baseline children at the front during a short rotation
 	stats        quantumStats
@@ -65,10 +66,16 @@ func (a *allocator) chooseQuantum(searches []quantumSearch, step int) *quantumSe
 	if step < len(searches) {
 		return &searches[step]
 	}
+	// Compete among all quanta with new continuations before returning
+	// to ordinary work. Policy feedback still determines the allocation.
+	focused := false
+	for i := range searches {
+		focused = focused || searches[i].focused > 0
+	}
 	var live [maxQuanta]*quantumSearch
 	n := 0
 	for i := range searches {
-		if len(searches[i].queue) != 0 {
+		if len(searches[i].queue) != 0 && (!focused || searches[i].focused > 0) {
 			live[n] = &searches[i]
 			n++
 		}

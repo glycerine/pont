@@ -118,10 +118,10 @@ func TestContinuousCampaign(t *testing.T) {
 			t.Fatalf("%v %s", err, b)
 		}
 		if flags[0] == "-workers" {
-			if spec.Workers != 1 || spec.CheckpointKiB != 0 {
+			if spec.Workers != 1 || spec.CheckpointKiB != 0 || spec.AutoCheckpoints {
 				t.Fatal(spec)
 			}
-		} else if spec.Workers != availableWorkers(1) || spec.CheckpointKiB != 128<<10 {
+		} else if spec.Workers != availableWorkers(1) || !spec.AutoCheckpoints {
 			t.Fatal(spec)
 		}
 	}

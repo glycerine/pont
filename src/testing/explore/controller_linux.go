@@ -126,7 +126,7 @@ type reservation struct {
 	slot     int
 }
 
-func (a *allocator) reserve(searches []quantumSearch, first int, pending []reservation, g *stages) []reservation {
+func (a *allocator) reserve(searches []quantumSearch, first int, pending []reservation) []reservation {
 	if first < len(searches) {
 		// No descendant can compete against an unobserved quantum.
 		pending = pending[:min(len(pending), len(searches)-first)]
@@ -134,17 +134,15 @@ func (a *allocator) reserve(searches []quantumSearch, first int, pending []reser
 	for j := range pending {
 		i := first + j
 		a.selectStrategy(i - len(searches))
-		var s *quantumSearch
-		if g.remaining > 0 && i >= len(searches) {
-			s = g.focus
-			k := a.choose(s.queue[:g.remaining], i, s.stats.Quantum)
+		s := a.chooseQuantum(searches, i)
+		if s == nil {
+			return pending[:j]
+		}
+		if s.focused > 0 && i >= len(searches) {
+			k := a.choose(s.queue[:s.focused], i, s.stats.Quantum)
 			s.queue[0], s.queue[k] = s.queue[k], s.queue[0]
-			g.remaining--
+			s.focused--
 		} else {
-			s = a.chooseQuantum(searches, i)
-			if s == nil {
-				return pending[:j]
-			}
 			s.selectTrial(a, i)
 		}
 		q := s.queue[0]
@@ -265,6 +263,8 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 	}
 	stats.Rotation = policy.rotation
 	stats.Policy = policy.mode
+	stats.CheckpointBudgetKiB = budgetKiB
+	group.policy = policy
 	if c.retain && budgetKiB > 0 && policy.mode != "fifo" && policy.mode != "uniform" {
 		if policy.mode != "coverage" {
 			policy.guide.milestones = make([]int, 0)
@@ -325,7 +325,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		if usingProbe {
 			width = 1
 		}
-		round := policy.reserve(searches, first, pending[:width], &group)
+		round := policy.reserve(searches, first, pending[:width])
 		if len(round) == 0 {
 			break
 		}
@@ -352,7 +352,11 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		}
 		stats.Rounds++
 		stats.PeakInFlight = max(stats.PeakInFlight, 1)
-		var discovered discovery
+		// Keep the cumulative capacity fixed, including deferred expansions.
+		limit := capacity - first - len(round)
+		if len(searches) > 1 {
+			limit = capacity / len(searches)
+		}
 		for j, item := range round {
 			i := first + j
 			current, q := item.search, item.trial
@@ -438,28 +442,19 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 					return costStats{}, err
 				}
 			}
-			// Preserve the fixed search's cumulative queue limit. For multiple
-			// roots, split live slots evenly and recycle them as work completes,
-			// so a long first trace cannot starve the other quanta.
-			limit := capacity - first - len(round)
-			if len(searches) > 1 {
-				limit = capacity / len(searches)
-			}
 			if c.retain && budgetKiB > 0 {
-				remaining := budget - first - len(round)
-				group.expand(current, q, i, r, c.slot(item.slot), limit, policy.guide.milestones, remaining)
-				if remaining > 0 && limit > 0 {
-					discovered.consider(policy, current, q, i, r, limit)
-				}
+				group.expand(current, q, i, r, c.slot(item.slot), limit, budget-first-len(round))
 			} else {
 				current.queue = q.extend(current.queue, i, r, limit, stats.Fanout, stats.MaxSqueeze)
 			}
-			if q.parent < 0 && policy.rotation == "short" && group.focus != current {
+			if q.parent < 0 && policy.rotation == "short" && current.focused == 0 {
 				current.initial = len(current.queue)
 			}
 		}
-		if err := discovered.locate(c, &group); err != nil {
-			return stats, err
+		if stats.Trials < budget {
+			if err := group.locate(c, searches, limit, len(round)); err != nil {
+				return stats, err
+			}
 		}
 	}
 	if len(searches) > 1 {

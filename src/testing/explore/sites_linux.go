@@ -8,6 +8,7 @@ package explore
 import (
 	"fmt"
 	"internal/runtime/branch"
+	"slices"
 )
 
 // Automatic sites are controller metadata. Do not add them to the
@@ -50,18 +51,17 @@ func reached(site branch.Site) {
 	}
 }
 
-// Keep at most one locating replay per round, independent of worker
-// completion order. A goal takes precedence over new blocks, then a
-// previously unreachable depth of the decision stream.
+// Discoveries own their reports until the probe has compared both the
+// decision stream and observations. No pointers refer into a mailbox.
 type discovery struct {
-	search                 *quantumSearch
-	trial                  campaignTrial
-	index, limit, priority int
-	result                 Result
-	target                 branch.Target
+	search                        *quantumSearch
+	trial                         campaignTrial
+	index, priority, round, bytes int
+	result                        Result
+	target                        branch.Target
 }
 
-func (d *discovery) consider(a *allocator, s *quantumSearch, q campaignTrial, i int, r Result, limit int) {
+func (d *discovery) consider(a *allocator, s *quantumSearch, q campaignTrial, i int, r Result) {
 	if r.Failed() || a.mode == "fifo" || a.mode == "uniform" {
 		return
 	}
@@ -97,19 +97,77 @@ func (d *discovery) consider(a *allocator, s *quantumSearch, q campaignTrial, i 
 		target.Count = 0
 		priority = 3
 	}
-	if priority > d.priority {
-		*d = discovery{search: s, trial: q, index: i, limit: limit, priority: priority, result: r, target: target}
+	if priority > 0 {
+		*d = discovery{search: s, trial: q, index: i, priority: priority, result: r, target: target}
 	}
+}
+
+// Bound saved reports independently of the trial budget. Large traces
+// can contain both packed scheduler words and decoded choice arrays.
+// Overflow takes the normal expansion path without another execution.
+const (
+	discoveryLimit = 32
+	discoveryBytes = 32 << 20
+)
+
+func (g *stages) enqueue(d discovery) bool {
+	r := &d.result
+	size := 4096 + 8*(cap(r.Trace)+cap(r.Blocks)+cap(r.Boundaries)) + 64*cap(r.Choices) + 48*cap(r.Events)
+	for _, ch := range r.Choices {
+		size += 8 * cap(ch.Candidates)
+	}
+	for _, e := range r.Events {
+		size += len(e.Kind) + len(e.Name) + len(e.Value)
+	}
+	available := discoveryBytes
+	for i := range g.backlog {
+		available -= g.backlog[i].bytes
+	}
+	if len(g.backlog) >= discoveryLimit || size > available {
+		g.stats.DiscoveryFallbacks++
+		return false
+	}
+	d.round, d.bytes = g.stats.Rounds, size
+	g.backlog = append(g.backlog, d)
+	g.stats.DiscoveriesQueued++
+	g.stats.PeakBacklog = max(g.stats.PeakBacklog, len(g.backlog))
+	return true
+}
+
+// Goals outrank coverage, then depth. Age a waiting discovery by one
+// priority level per round. Ties keep the earlier reservation. Keep
+// probing if there is no other runnable work, including at width one.
+func (g *stages) locate(c *Checkpoint, searches []quantumSearch, limit, width int) error {
+	allowance := min(4, 1+width/4)
+	for len(g.backlog) != 0 && limit > 0 {
+		if allowance <= 0 && slices.ContainsFunc(searches, func(s quantumSearch) bool { return len(s.queue) != 0 }) {
+			break
+		}
+		allowance--
+		best := 0
+		for i := 1; i < len(g.backlog); i++ {
+			d, prev := &g.backlog[i], &g.backlog[best]
+			if d.priority-d.round > prev.priority-prev.round {
+				best = i
+			}
+		}
+		d := g.backlog[best]
+		g.backlog = slices.Delete(g.backlog, best, best+1)
+		if d.round < g.stats.Rounds {
+			g.stats.DiscoveriesDeferred++
+		}
+		if err := d.locate(c, g, limit); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // The original worker has already exited when the learner knows what's
 // new. Locate the first safe point after that observation in a checked
 // replay. Do not train on this replay or spend another search trial.
 // Slot zero is free only after all of the round's results were consumed.
-func (d *discovery) locate(c *Checkpoint, g *stages) error {
-	if d.search == nil || g.candidate != nil && g.candidate.guided {
-		return nil
-	}
+func (d *discovery) locate(c *Checkpoint, g *stages, limit int) error {
 	g.stats.CheckpointProbes++
 	c.quantum = d.search.stats.Quantum
 	b := c.box
@@ -132,19 +190,12 @@ func (d *discovery) locate(c *Checkpoint, g *stages) error {
 		return fmt.Errorf("explore: checkpoint probe of trial %d: %w", d.index+1, err)
 	}
 	w := &b.watch
-	if w.site.Operation == 0 {
-		return nil
-	}
 	p := pricedBoundary{-1, w.site.Position, w.sample.contests, w.sample.ns}
-	if !p.after(d.trial) || !g.focusAfter(d.search, d.trial, d.index, d.result, b, d.limit, p) {
-		return nil
-	}
-	if w.target.External {
-		// Keep the priority of the new continuations, but run them from
-		// the initial checkpoint. Files created in the prefix would be
-		// shared by all of the children of a retained process.
-		g.stats.ExternalSkips++
-		g.candidate = nil
+	if w.site.Operation == 0 || !p.after(d.trial) || !g.focusAfter(d.search, d.trial, d.index, d.result, b, limit, p) {
+		// No safe site or no later choices. Explore the ordinary children
+		// exactly once, using the current remaining queue capacity.
+		s := d.search
+		s.queue = d.trial.extendAfter(s.queue, d.index, d.result, limit, g.stats.Fanout, g.stats.MaxSqueeze, &pricedBoundary{})
 	}
 	return nil
 }

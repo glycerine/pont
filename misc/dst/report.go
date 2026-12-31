@@ -74,8 +74,9 @@ func campaignSummary(results []testResult) (string, error) {
 	var trials, yields, combined, failures uint64
 	var calls, injected, fires uint64
 	var squeezed, swaps, workers, peak uint64
-	var promotions, resumes, guided, advances, evicted uint64
+	var promotions, resumes, guided, advances, preserved, evicted uint64
 	var probes, automatic, coverage, external uint64
+	var maxBudget, maxUsed, retained, shared, delayed, fallback, replaced uint64
 	haveSwaps := true
 	allocations := make(map[string]uint64)
 	var incomplete strings.Builder
@@ -91,14 +92,16 @@ func campaignSummary(results []testResult) (string, error) {
 			continue
 		}
 		var s struct {
-			Promotions, Resumes, GuidedPromotions, CheckpointAdvances, BudgetEvictions uint64
-			CheckpointProbes, AutomaticPromotions, CoveragePromotions, ExternalSkips   uint64
-			Workers, PeakInFlight                                                      uint64
-			Trials, Skipped, ComputeYields, CombinedTrials, DistinctFailures           uint64
-			SqueezedTrials                                                             uint64
-			SchedulerSwaps                                                             *uint64
-			BuggifyCalls, BuggifyTrials, BuggifyFires                                  uint64
-			Policies                                                                   []struct {
+			Promotions, Resumes, GuidedPromotions, CheckpointAdvances, BudgetEvictions  uint64
+			CheckpointProbes, AutomaticPromotions, CoveragePromotions, ExternalSkips    uint64
+			CheckpointBudgetKiB, PeakRetainedKiB, PeakRetained, MultiCheckpointRounds   uint64
+			ParentsPreserved, DiscoveriesDeferred, DiscoveryFallbacks, ProcessEvictions uint64
+			Workers, PeakInFlight                                                       uint64
+			Trials, Skipped, ComputeYields, CombinedTrials, DistinctFailures            uint64
+			SqueezedTrials                                                              uint64
+			SchedulerSwaps                                                              *uint64
+			BuggifyCalls, BuggifyTrials, BuggifyFires                                   uint64
+			Policies                                                                    []struct {
 				Name   string
 				Trials uint64
 			}
@@ -115,9 +118,17 @@ func campaignSummary(results []testResult) (string, error) {
 		automatic += s.AutomaticPromotions
 		coverage += s.CoveragePromotions
 		external += s.ExternalSkips
+		maxBudget = max(maxBudget, s.CheckpointBudgetKiB)
+		maxUsed = max(maxUsed, s.PeakRetainedKiB)
+		retained = max(retained, s.PeakRetained)
+		shared += s.MultiCheckpointRounds
+		delayed += s.DiscoveriesDeferred
+		fallback += s.DiscoveryFallbacks
+		replaced += s.ProcessEvictions
 		resumes += s.Resumes
 		guided += s.GuidedPromotions
 		advances += s.CheckpointAdvances
+		preserved += s.ParentsPreserved
 		evicted += s.BudgetEvictions
 		workers = max(workers, s.Workers)
 		peak = max(peak, s.PeakInFlight)
@@ -158,6 +169,19 @@ func campaignSummary(results []testResult) (string, error) {
 		row("Worker limit per test", workers)
 		row("Peak in flight per test", peak)
 	}
+	if maxBudget > 0 {
+		row("Peak checkpoint budget (KiB)", maxBudget)
+		row("Peak retained per test (KiB)", maxUsed)
+		row("Peak checkpoints per test", retained)
+		row("Rounds using multiple checkpoints", shared)
+		row("Discoveries checked later", delayed)
+		if fallback > 0 {
+			row("Unprobed discoveries expanded", fallback)
+		}
+		if replaced > 0 {
+			row("Checkpoint process limit evictions", replaced)
+		}
+	}
 	if probes > 0 {
 		row("Checkpoint probes", probes)
 		row("Automatic promotions", automatic)
@@ -170,6 +194,9 @@ func campaignSummary(results []testResult) (string, error) {
 		row("Checkpoints promoted", promotions)
 		row("Guided promotions", guided)
 		row("Checkpoint advances", advances)
+		if preserved > 0 {
+			row("Advances keeping the parent", preserved)
+		}
 		row("Trials resumed", resumes)
 		row("Checkpoint budget evictions", evicted)
 	}

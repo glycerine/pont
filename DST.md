@@ -51,12 +51,20 @@ See [the user guide](DST_USER_GUIDE.md#how-automatic-checkpoints-work).
 The [controller](src/testing/explore/sites_linux.go) compares results in
 reservation order. Each visit starts with fresh coverage sets. Baselines
 establish coverage and the longest decision stream for each quantum.
-Later discoveries compete for one locating replay per round. A usable
-explicit goal marker wins first. Otherwise new goals or measurement
-highs precede new compiler or named coverage, followed by decision depth.
-Ties keep the earliest reservation. This bounds extra executions when
-many workers make simultaneous discoveries. Learning still sees every
-trial. A skipped discovery has no guarantee of later promotion.
+An explicit goal marker can establish the site directly. Other
+discoveries enter a queue with their checked replay inputs. New goals
+or measurement highs precede compiler or named coverage, followed by
+decision depth. Each round of waiting adds one priority level. Ties
+keep the earliest reservation. The normal probe allowance per round is
+one plus one per four trials, capped at four. If no runnable plan remains,
+the controller can keep probing until it has work or the queue empties.
+
+The queue holds up to 32 reports with an estimated total size of 32 MiB.
+Excess discoveries expand normally. While a report waits, the controller
+defers expanding that trial. This avoids reinserting plans that ran in
+the meantime. If the probe finds no usable site, the controller expands
+the original result once. Learning sees every trial immediately. A visit
+can end with reports still waiting for probes.
 
 The controller replays the complete discovering plan from the frozen
 test, with the normal online decision checks and final report comparison.
@@ -88,7 +96,7 @@ the controller still prioritizes its continuations and counts an
 checks the flag. This is a partial check for automatic sites. Tests remain
 responsible for isolating external state, including at explicit boundaries.
 
-[End-to-end tests](misc/dst/runner_test.go) build two
+[End-to-end tests](misc/dst/runner_test.go) build the
 [ordinary workloads](misc/dst/test_vectors/unmarked). At seed 42 the
 uncovered three-gate test explored 2,998 plans with 1, 4 and 48 workers.
 All three runs promoted twice, advanced once, and saved the same
@@ -98,16 +106,34 @@ both successful intermediate branches. With automatic policy and four
 workers it found the failure on trial 68 of 512. The same test with
 coverage disabled supplied no automatic checkpoint signal.
 
+The independent-paths test makes a seven-way choice followed by a
+four-way choice. Only the compiler blocks distinguish the seven paths.
+At seed 42 with 1, 4, 48 and 64 workers each search explored all 28
+plans, retained six checkpoints and resumed 18 trials. With four workers
+three discoveries waited for a later round and three rounds used
+multiple checkpoints. A 1 KiB allowance forced all six evictions while
+preserving all 28 plans.
+
 ## Cost-based promotion and policy qualification
 
 Campaigns use [automatic policy selection](#automatic-policy-selection)
-unless the caller forces a strategy with `-policy`. Use `-checkpoint-kib N`
-to change the default 128 MiB (131,072 KiB) retained checkpoint budget.
-Zero KiB starts each trial from the initial checkpoint. A positive
-budget permits one additional live checkpoint per test when the process
-budget allows it. [Parallel checkpoint promotion](#parallel-checkpoint-promotion)
-can advance through a sequence of rare events. Both modes work as an
-ordinary Linux user.
+unless the caller forces a strategy with `-policy`. At each launch the
+[runner](misc/dst/memory_linux.go) reads Linux `MemAvailable` and
+checks cgroup headroom up to the root of the hierarchy. It uses the
+smallest available value, including `memory.high` and `memory.max`
+less `memory.current` on cgroup v2. It divides one eighth of available
+memory by the number of concurrent test jobs, with a ceiling of 2 GiB
+per test and a floor of 1 KiB. If no measurement is available the jobs
+share 128 MiB. The resume manifest records automatic sizing so a later
+visit can adapt to a different load.
+
+An explicit `-checkpoint-kib N` sets a fixed total per test. Zero
+disables promotion and probing. A positive budget applies to the sum
+of admitted private dirty KiB across up to eight parked processes.
+This excludes the initial checkpoint, trial workers, controller and
+runner. Admission itself can temporarily exceed the allowance.
+[Parallel checkpoint promotion](#parallel-checkpoint-promotion) works
+as an ordinary Linux user.
 
 The serial cost model below describes the direct Go checkpoint API and
 the original measurements. Current `dst` campaigns with retention use the
@@ -1116,7 +1142,7 @@ ancestor gets half as much as its child. Statistics and novelty sets
 span all prefixes of this search and reset on a new campaign. This is
 a heuristic with changing rewards and a growing set of arms.
 
-The controller holds at most one extra live snapshot. When a prefix
+The direct `SearchTree` API holds at most one extra live snapshot. When a prefix
 has more suffixes to try, the controller can rerun it to the latest
 marked boundary between squeezes. It verifies the recorded schedule
 prefix. The worker waits on the control socket and
@@ -1251,7 +1277,7 @@ the explorer experimental.
 | 1. Replay | Versioned archives bind the workload, setup and seed. Replay checks each decision and reports divergence. | [Archive](src/testing/explore/archive_linux.go), [divergence and identity tests](src/testing/explore/supervise_linux_test.go), [independent RPC replays](#runtime-compatibility) |
 | 2. Fork and cleanup | The runtime checks fork state, restores the worker poller and tracks parent death. The supervisor limits workers, reaps them and recovers from lost promotions. | [Runtime](src/runtime/explore_linux.go), [resource checks](src/testing/explore/supervise_linux.go), [controller death](src/testing/explore/orphan_linux_test.go), [stress test](src/testing/explore/soak_linux_test.go) |
 | 3. Interventions and reduction | Campaigns combine squeezes, selects, timers and named faults. Large findings share trace chunks. Reduction verifies the failure by replay. | [Candidate generation](src/testing/explore/controller_linux.go), [trace storage](src/testing/explore/spool_linux.go), [corpus round trip](misc/dst/runner_test.go) |
-| 4. Checkpoint budget | The runner allows one retained prefix per test with a default 128 MiB admission budget. [Parallel workers](#parallel-checkpoint-promotion) can advance it through successive milestones. | [Parity tests](src/testing/explore/cost_linux_test.go), [time and memory measurements](#whole-campaign-measurements) |
+| 4. Checkpoint budget | The runner sizes a shared allowance for up to eight retained prefixes per test. [Parallel workers](#parallel-checkpoint-promotion) can resume several branches in a round. | [Retention tests](src/testing/explore/retained_linux_test.go), [budget tests](misc/dst/memory_linux_test.go), [time and memory measurements](#whole-campaign-measurements) |
 | 5. Policy evaluation | Automatic selection, LinUCB, discounted credit, adaptive quantum allocation, developer guidance and bounded training history are implemented. | [Held-out comparisons](#held-out-policy-evaluation), [guidance](#developer-guidance-experiments), [training transfer](#learning-across-campaigns) |
 | 6. Runner and integration | `dst` discovers ordinary tests, runs continuous or finite campaigns, saves Greenpack findings in YogaDB and supports replay and reduction. The Tube probe checks client writes through two leader crashes. | [Runner](misc/dst/runner.go), [store](misc/dst/bugs/store.go), [failover probe](misc/dsim/tubeprobe/cluster_test.go), [release script](misc/dst/release-soak.sh) |
 
@@ -1627,8 +1653,10 @@ dst                             owns YogaDB and the batch journal
   └─ test process               setup, then campaign coordinator
        └─ initial checkpoint    raw Linux supervision
             ├─ trial            private copy, one writable report slot
-            └─ promoted prefix  optional, parked at Boundary
-                 ├─ trial       begins at that boundary
+            ├─ promoted prefix  automatic site or explicit boundary
+            │    └─ trial       resumes this prefix
+            └─ promoted prefix  another branch, up to eight per test
+                 ├─ trial
                  └─ trial
 ```
 
@@ -1700,25 +1728,35 @@ to explore a promising path from the decision to keep a process alive.
   cost-based promotion at explicit markers. The coverage policy uses
   automatic discovery from coverage and decision depth, independent of
   the goals and high-water marks used by the hints policy.
+* The [retention controller](src/testing/explore/retained_linux.go)
+  keeps up to 16 proposed prefixes until compatible plans are reserved.
+  It prefers guided proposals and ranks cost-based proposals by expected
+  savings. For live checkpoints it favors demand in the current round,
+  then guidance and the learning arm's mean reward. Recency breaks ties.
+  Each plan uses its deepest compatible prefix within the same quantum.
 * An admission runs the discovered path once in a clean child of the
   initial supervisor. For a compatible later milestone the parked process
-  advances from its current point after the previous children exit.
-  It only executes the new leg. The controller compares the entire
+  normally advances in place after the previous children exit. If at least
+  two sibling plans still need the parent and resources permit, the root
+  builds the deeper checkpoint separately. `ParentsPreserved` counts
+  these advances. The controller compares the entire
   scheduler trace, choice records, applied overrides, observations,
   boundary offsets and compute yield counts. A mismatch stops the campaign.
   It checks private dirty KiB at each admission, including an advance.
   A rejected process leaves the same scheduled plans available.
-* One parked process can serve many workers. The initial supervisor
-  delegates the matching subset of each round over a private socket.
+* Each parked process has a private socket. The initial supervisor
+  assigns contiguous ranges of slots to the selected prefixes.
   The [promotion supervisor](src/testing/explore/promote_pool_linux.go)
   maps each assigned memfd slot at its single inherited transport address
   before forking. Disposable trials close the backing descriptor. Each
   sees one slot with its own complete prefix and remaining interventions.
-  After those suffixes finish, the initial supervisor runs any incompatible
-  plans, including other quanta. Both groups share one worker limit.
-  Results return to the learner in original reservation order.
-* If a promotion dies during a round the initial supervisor reaps its
-  descendants before reporting the loss. The controller retries the same
+  Mixed rounds run in up to two waves. The root and several parked
+  supervisors may run their assigned plans concurrently within the
+  shared worker limit. A single-source round refills each worker slot
+  as it becomes free. The learner consumes results in reservation order.
+* Normal eviction reaps just the selected PID. If a supervisor dies
+  while serving a batch, the root retires the whole set and waits for
+  all adopted children before reusing slots. The controller retries the same
   reservations from the initial checkpoint and credits each result once.
   Learning history and complete findings persist in YogaDB. Live processes
   last only for the current campaign.
@@ -1854,6 +1892,25 @@ host I/O. The memory-only Tube tests `TestCASKeyMustNotExistCreatesOnlyIfAbsent`
 and `TestElectionAfterHigherTermPreVoteDenial` retained three and one
 snapshots respectively and resumed 17 and 10 trials. All three campaigns
 completed without findings.
+
+After adding the checkpoint set, a paired run on Tube `6b26c81a`
+used an atomic coverage build, `-fresh -seed 42 -jobs 2 -workers 4
+-trials 64` and the two memory-only tests above. Automatic sizing gave
+each test a 2 GiB ceiling. With `-checkpoint-kib 1`, all seven admission
+attempts were evicted. The two runs matched on policy allocations and
+rewards, coverage counts, scheduler swaps, compute yields, decision
+depth, combined trials and findings. No failures were reported.
+
+| Test | Peak retained | Rounds using several checkpoints | Resumed trials | Automatic seconds | 1 KiB seconds |
+|---|---:|---:|---:|---:|---:|
+| CAS | 4 | 6 | 55 of 64 | 4.91 | 8.21 |
+| Election | 1 | 0 | 47 of 64 | 12.90 | 22.91 |
+
+These are single `WallNS` samples on a shared host. The CAS campaign
+preserved the parent on all three advances. The election campaign
+advanced twice in place. The [isolation tests](src/testing/explore/retained_linux_test.go)
+also cover concurrent suffixes, aggregate memory pressure, explicit
+process caps, lost supervisors, backlog overflow and replay.
 
 #### Why feedback rounds are bounded
 

@@ -94,10 +94,9 @@ a stopping point.
 
 The default search processes one test at a time using the logical CPUs
 Linux makes available to `dst`, up to 64. Each worker is a separate
-single-threaded process. An extra checkpoint can retain up to 128 MiB
-of private dirty memory at admission. This is a limit on one reusable
-snapshot per test. Memory is allocated on demand and the workers also
-need memory. No tuning is required to [reuse rare events](#keep-progress-across-rare-events).
+single-threaded process. The runner automatically sizes a memory budget
+for up to eight reusable checkpoints per test. Active workers also need
+memory. No tuning is required to [reuse rare events](#keep-progress-across-rare-events).
 
 Stop with Ctrl-C or send `SIGTERM`. The runner stops starting tests,
 gives controllers up to two seconds to finish a round and imports
@@ -289,11 +288,13 @@ safe operation after a hit and after all planned schedule changes.
 Examples include entering a select, sending on a channel and yielding
 at a compiler poll. This preserves the work that led to the discovery.
 
-The controller tries up to one such replay per round. Several discoveries
-can compete for the same checkpoint. A failure is saved directly. A
-block reached after the last choice has no alternatives left to explore.
-If a useful snapshot is too large, the queued plans can still run from
-the initial checkpoint.
+Several workers can discover useful branches in the same round. The
+controller queues those discoveries and normally checks one to four
+per round. Goals come first, followed by coverage and deeper schedules.
+Older discoveries move up in priority. If the queue fills, the explorer
+can still try the ordinary follow-up plans without a locating replay.
+It saves a failure directly. A block reached after the last choice has
+no alternatives left to explore.
 
 A fork preserves process memory. Children would share any files the
 test created before the fork. If the replay detects operations such as
@@ -305,12 +306,17 @@ isolate other external effects or protect an explicit `Boundary()`.
 | Report field | What it tells you |
 |---|---|
 | `CheckpointProbes` | Checked replays to locate an automatic checkpoint |
+| `DiscoveriesQueued`, `PeakBacklog` | Discoveries queued for replay and the largest number waiting at once |
+| `DiscoveriesDeferred`, `DiscoveryFallbacks` | Discoveries checked in a later round and those expanded normally because the queue was full |
 | `AutomaticPromotions` | Snapshots retained at automatically selected locations |
 | `CoveragePromotions` | Automatic promotions triggered by compiler blocks |
 | `ExternalSkips` | Automatic snapshots skipped after detecting host I/O |
-| `CheckpointAdvances` | Times a retained process moved to a later checkpoint |
+| `CheckpointAdvances`, `ParentsPreserved` | Deeper checkpoints reached and how often the earlier one stayed available |
+| `PeakRetained`, `MultiCheckpointRounds` | Most snapshots retained together and rounds that resumed from more than one |
+| `CheckpointBudgetKiB`, `PeakRetainedKiB` | Resolved budget and largest total admitted private dirty memory |
 | `Resumes` | Trials that actually skipped a saved prefix |
 | `BudgetEvictions` | Snapshots dropped because of their memory cost |
+| `ProcessEvictions` | Snapshots replaced or declined because all checkpoint slots were occupied |
 
 In the three-gate example, look for two automatic promotions and one
 advance. For comparison, the [annotated version](misc/dst/demo/rare_test.go)
@@ -346,15 +352,27 @@ under `auto`, `hints`, `mixed`, `ucb` and `linucb`. Forced `coverage`
 uses coverage and decision depth. Forced `hints` uses goals and maxima.
 Forced `fifo` and `uniform` retain only profitable explicit markers.
 
-Each test can retain one additional live checkpoint. It advances
-as the search gets deeper. Other plans still use the initial checkpoint.
-The coordinator never forks its learned state into a worker. No Linux
-administrator privileges are needed.
+Each test can keep up to eight checkpoints alongside its initial
+checkpoint. For example, after an election the explorer can keep both
+the state just after the vote and a later state where replication stalled.
+Workers can explore both in the same round. The policy selects plans
+across branches. Each plan resumes from its deepest compatible checkpoint
+or runs from the initial one. The coordinator never forks its learned
+state into a worker. No Linux administrator privileges are needed.
 
-A zero budget still lets a plan repeat the choices that reached a rare
-state. It reruns the code leading there. With promotion, workers can skip
-that code. A rejected checkpoint increments `BudgetEvictions` if it was
-too large. The queued plans still run. Check `PeakPrivateDirtyKiB` in
+At each test launch, the runner takes one eighth of available memory,
+accounting for Linux cgroup limits, divides it among simultaneous test
+jobs and caps each test's share at 2 GiB. If it cannot read memory
+availability, it divides 128 MiB among the jobs. Set `-checkpoint-kib N`
+only if you want a fixed total per test. This allowance covers the
+retained processes' private dirty pages measured at admission. The
+initial checkpoint, controller, trial workers and database use additional
+memory.
+
+A zero budget disables promotion and automatic checkpoint guidance.
+Use `-checkpoint-kib 1` to keep guidance while forcing ordinary
+snapshots over budget. This lets you compare the same guided plans
+with and without reuse. Check `PeakPrivateDirtyKiB` in
 the JSON report before raising the budget. For example, the
 [Tube failover probe](DST.md#reusing-a-tube-failover) needed about
 122 MiB with `rpc_hybrid` and about 452 MiB with `rpc25519`. On the
@@ -1271,7 +1289,7 @@ include examples where good hints helped and misleading hints hurt.
 | `-resume-key` | Empty | External input identity to check with `-resume` |
 | `-wall` | Half of `-timeout` in continuous mode | Positive values select one pass with a soft time limit per test. Must be below `-timeout` |
 | `-timeout` | 1m | Hard deadline per test in each pass, including setup and cleanup |
-| `-checkpoint-kib` | 131072 (128 MiB) | Private dirty KiB allowed for one retained prefix at admission. Zero uses only the initial checkpoint |
+| `-checkpoint-kib` | automatic | Total private dirty KiB for retained checkpoints per test. Zero disables promotion |
 | `-report` | `dst.out.json` | Latest pass report, including its finding IDs |
 | `-ids` | Off | Print a JSON array of finding IDs per pass on stdout and status on stderr |
 | `-db` | `pont-bugs` | Local YogaDB corpus directory |
@@ -1291,7 +1309,8 @@ checkpoint descendants of the controller. Two allows an initial checkpoint
 and one worker. The serial default of three also permits one promotion.
 For a cooperative search, leave `Processes` at zero to size it automatically.
 For an explicit cap with N workers, N+1 allows the initial checkpoint
-and N+2 also allows a promoted checkpoint. `AddressSpace`
+and N+2 also allows one promoted checkpoint. N+9 permits all eight.
+`AddressSpace`
 is the absolute Linux virtual address limit in bytes for a child. The
 explicit checkpoint default allows the inherited address space plus
 1 GiB. Automatic whole-test workers allow 16 GiB of growth for setup,
@@ -1350,8 +1369,9 @@ can retain rare paths even when the prefix itself is cheap. Use an
 explicit marker when you know an expensive common prefix ends at a
 particular point or want to specify a safe spot after a goal.
 
-The default budget is 128 MiB. To measure the benefit, compare against
-`-checkpoint-kib 0` using identical seeds, trial counts and policies. Check `Promotions`, `Resumes`,
+To measure the benefit of reuse, compare the default with
+`-checkpoint-kib 1` using the same binary, seed, worker count, trial count
+and policy. Use `-fresh` for both runs. Check `Promotions`, `Resumes`,
 `PromotionNS`, estimated `ReusedPrefixNS`, `BudgetEvictions` and
 `UnprofitableEvictions`. `PeakPrivateDirtyKiB` includes rejected candidates.
 `PeakWorkerKiB` reports the largest individual worker's RSS.
