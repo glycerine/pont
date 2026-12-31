@@ -74,7 +74,7 @@ initialization and `TestMain`, which also run during discovery. Use
 simulated services and storage. Check tests that expect relative fixtures
 or state left by a previous test before exploring the entire suite.
 
-The campaign prints a summary table and lists each incomplete test with
+The campaign prints a [summary table](#9-read-a-campaign-report) and lists each incomplete test with
 its error. Completed tests include skips. Trial, yield and distinct failure
 totals come from completed tests. Findings saved also include any records
 recovered before a timeout. A runner timeout leaves a test incomplete
@@ -816,3 +816,84 @@ Only open trusted local artifacts. Some Linux configurations restrict
 pidfds or procfs. The runtime rejects unsupported state such as active
 profiling, signal subscriptions, writable shared mappings, sockets and
 poll waiters. Keep the simulation isolated from real services.
+
+## 9. Read a campaign report
+
+**This Tube campaign saved no findings, but six tests ran out of time.**
+Here is the terminal summary for a run with seed 0 and a budget of
+64 trials per test. The table uses the saved Tube statistics, with the
+six runner timeouts reproduced to show the current output format.
+
+```bash
+cd ~/rpc_hybrid/tube
+dst -bin tube.test -db pont-bugs -seed 0 -trials 64 campaign
+```
+
+```text
+Metric                                      Result
+--------------------------------------------------
+Tests selected                                 379
+Tests completed                                373
+Tests skipped                                   25
+Completed trials                             4,232
+Compute yields                           1,184,369
+Trials with combined interventions             247
+Distinct failures                                0
+Findings saved                                   0
+Runner timeouts                                  6
+
+Incomplete tests (6)
+  - TestLocalReadRetryRenewsSessionOnEveryReplica: context deadline exceeded signal: killed
+  - TestPar_live_recovering_leader_crosses_partition_and_reconfiguration: context deadline exceeded signal: killed
+  - TestPar_live_removed_replica_snapshot_after_reconfiguration: context deadline exceeded signal: killed
+  - TestPar_live_shadow_is_the_only_intact_donor: context deadline exceeded signal: killed
+  - Test051_partition_and_rejoin: context deadline exceeded signal: killed
+  - Test052_partition_leader_away_and_rejoin: context deadline exceeded signal: killed
+
+JSON report: dst.out.json
+```
+
+### Did the search find a bug?
+
+Read **Findings saved** and **Distinct failures** together. The first
+counts finding IDs saved to YogaDB during this run. The second counts
+unique failure signatures within each completed test, then adds those
+counts across tests. Three schedules that violate the same assertion in
+one test can produce three findings and one distinct failure. A test that
+times out can still leave saved findings even if it never published its
+statistics. [Replay a finding](#2-replay-reduce-and-retrieve-the-evidence)
+with the original test executable to verify it.
+
+### How much did the search cover?
+
+| Metric | How to read this run |
+|---|---|
+| Tests selected, completed and skipped | Of 379 top-level tests, 373 returned statistics. Those 373 include the 25 tests that reported a skip in at least one trial. The remaining six were incomplete. |
+| Completed trials | The 373 completed tests reported 4,232 attempts, including baselines. The budget of 64 was a ceiling per test. In this run 308 tests stopped after one trial. A baseline with no eligible alternatives gives the search nothing to branch on. |
+| Compute yields | Workers yielded at compiler-inserted scheduling checks 1,184,369 times. A yield can resume the same goroutine. It counts as a squeeze opportunity only when eligible goroutines compete to run. |
+| Trials with combined interventions | In 247 trials the search combined at least two changes. These can be goroutine squeezes, select overrides or timer overrides. This row counts trials, so it cannot tell you how many scheduler swaps occurred. |
+
+### What should I retry?
+
+**Runner timeouts** count tests whose whole process exceeded `-timeout`.
+Here the runner killed six processes and exited nonzero. This alone
+doesn't tell you whether a test hung or simply needed longer to explore
+64 trials. A worker timeout inside a trial can separately produce a
+replayable finding. Other runner errors, when present, have their own row.
+
+For this multi-test report, use `jq` to select the timed-out tests by
+name. Keep the original seed and budget, allow ten minutes per test, and
+write a separate report so you can compare the two runs.
+
+```bash
+names=$(jq -r '[.[] | select(.TimedOut) | .Test] | join("|")' dst.out.json)
+if [[ -n "$names" ]]; then
+  dst -bin tube.test -db pont-bugs -run "^($names)$" \
+    -seed 0 -trials 64 -timeout 10m -report retry.json campaign
+fi
+```
+
+If a test still times out, run it alone with `-trials 1` to see whether
+its baseline completes. If it does, increase the budget gradually.
+Even a completed campaign with zero findings covers only the schedules
+it explored.
