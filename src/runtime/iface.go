@@ -479,6 +479,14 @@ func assertE2I2(inter *interfacetype, t *_type) *itab {
 	return getitab(inter, t, true)
 }
 
+// Heap profiling and opportunistic interface cache updates share cheaprand.
+// A different live harness can shift a sample, then a cache allocation,
+// changing the worker's GC budget and compute yields. Workers can read
+// inherited entries but leave misses on the normal uncached path.
+func updateInterfaceCaches() bool {
+	return abi.UseInterfaceSwitchCache(goarch.ArchFamily) && exploration.choices == nil
+}
+
 // typeAssert builds an itab for the concrete type t and the
 // interface type s.Inter. If the conversion is not possible it
 // panics if s.CanFail is false and returns nil if s.CanFail is true.
@@ -492,7 +500,7 @@ func typeAssert(s *abi.TypeAssert, t *_type) *itab {
 		tab = getitab(s.Inter, t, s.CanFail)
 	}
 
-	if !abi.UseInterfaceSwitchCache(goarch.ArchFamily) {
+	if !updateInterfaceCaches() {
 		return tab
 	}
 
@@ -592,7 +600,7 @@ func interfaceSwitch(s *abi.InterfaceSwitch, t *_type) (int, *itab) {
 		}
 	}
 
-	if !abi.UseInterfaceSwitchCache(goarch.ArchFamily) {
+	if !updateInterfaceCaches() {
 		return case_, tab
 	}
 

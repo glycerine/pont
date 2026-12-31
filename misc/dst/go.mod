@@ -4,7 +4,7 @@ go 1.28
 
 require (
 	github.com/glycerine/greenpack v0.542.0
-	github.com/glycerine/yogadb v0.27.2
+	github.com/glycerine/yogadb v0.27.5
 )
 
 require (

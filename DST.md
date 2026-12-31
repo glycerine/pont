@@ -1164,11 +1164,14 @@ checkpoints. The executable hashes checked out. This run preceded
 the additional scavenger change described below.
 
 The eight-policy [external evaluation](misc/dst/evaluate.py) completed
-both paired runs on seeds 3001–3004 with matching executable manifests.
+both paired runs on seeds 3001–3004 with the revised GC and matching
+executable manifests.
 Each ran 96 campaigns of 24 trials on RPC, Tube isolation and Tube
-recovery. Fanout six produced 1,745 combined trials, versus zero with
-the default queue. Neither run found a failure. A complete replacement
-for the interrupted 16-seed run on seeds 2003–2018 finished all 384
+recovery. Fanout six produced 1,746 combined trials and 1,965 scheduler
+swaps. The default queue produced zero combined trials and 1,431 swaps.
+Neither run found a failure or an unreachable choice. After the scavenger
+fix and before the change to GC pacing, a complete replacement for the
+interrupted 16-seed run on seeds 2003–2018 finished all 384
 campaigns and 9,216 trials, with 6,200 scheduler swaps, no failures
 and no unreachable choices. The two paired searches and the longer
 run regenerated identical ledgers and summaries with `--resume`.
@@ -1283,6 +1286,24 @@ The [worker tests](src/testing/explore/gc_linux_test.go) cover different
 live heaps, promoted prefixes, allocation paths, GC controls and memory
 pressure. Outside exploration, Go retains its regular heap-based goal.
 
+Heap sampling also affected allocations indirectly. In a Tube symlink
+test, the first differing request was a 56-byte interface switch cache
+allocated by `fmt.Sprint` before the first worker collection. The
+runtime used the same `cheaprand` stream to sample heap profiles and
+decide when to grow interface caches. Disabling automatic GC left the
+divergence in place. Disabling memory profiling made seven traces match.
+[Forked workers](src/runtime/iface.go) now use inherited cache hits and
+resolve misses without sampling new cache entries. This keeps profiling
+enabled. Ordinary processes still update their caches. The new
+`TestWorkerInterfaceCaches` failed on the old runtime and passed on
+the revised runtime.
+
+With a simulated clock throughout the test and its dependencies, the
+revised worker matched all 8,000 samples in seven runs with different
+environment sizes. Each sample checked compute yields, remaining
+quantum, GC charges, unused charge and collection count immediately
+before or after one of 4,000 checks against the symlink oracle.
+
 Checking a heap threshold less often still depended on that threshold.
 Counting unrounded allocation bytes moved three collection sites between
 repeat runs. A fixed 32 MiB interval also caused 17 collections per
@@ -1300,6 +1321,20 @@ The three searches produced the same baseline finding ID. These are
 measurements for one executable and input. GC positions are diagnostic
 measurements outside the PONT2 stream. Different application allocations,
 dispatches or actual memory pressure can change the collection sequence.
+
+On the uninstrumented runtime, two fresh runs per policy at seed 1106
+used different temporary directories and environment sizes. Each pair
+returned the same eight finding IDs in order for uniform, mixed, auto
+and FIFO. All 64 fresh-process replays passed. The [ten-second Brief
+comparison](DST_USER_GUIDE.md#reproduce-the-workload-comparisons)
+completed 48 campaigns and 328 trials with no inconclusive results.
+All 23 positive campaigns were on the old Brief build. All 24 campaigns
+on the fixed revision passed. At seed 1103 the original schedule again
+passed. Uniform and mixed first failed on trial three, FIFO on trial
+four and both auto arms on trial eight. Reduction left one timer choice
+for uniform, mixed and FIFO, and two for auto. Every reduced example
+reproduced. Decision indices and successful interventions can change
+when rebuilding the runtime.
 
 ### Measuring squeezes
 
@@ -1332,6 +1367,16 @@ reduced the count of trials with multiple interventions from 1,280 to
 1,159. The two-second historical comparison also produced the same 27
 positive campaigns with each limit. There is no demonstrated reason
 to increase the default.
+
+The repeat with the revised GC hit the three-minute runner deadline
+on `Test051_partition_and_rejoin`. With `-timeout 6m`, both 379-test
+sweeps reproduced the counts above, including the 68 tests with longer
+actions. On the build with interface cache isolation that test took
+185.62 and 179.80 seconds. The separate two-second historical comparison
+completed all 132 campaigns (664 trials)
+and reproduced and reduced all 27 positives. Its five discoveries after
+clean baselines took 2.60–2.73 seconds with FIFO and 7.36 seconds with
+mixed. The time limit applies between trials.
 
 ### Short searches across quanta
 
@@ -1416,6 +1461,30 @@ throughput results as a resource tradeoff. Repeating each command
 against its journal reproduced its own entire report. The two-test
 fixture separately checks serial and parallel finding IDs on a failing
 workload.
+
+With the revised GC and interface cache isolation, the same serial and
+four-job comparison took 281.41 and 74.89 seconds and peaked at 623,224
+and 1,588,240 KiB.
+The two runs agreed on trial counts, swaps and IDs for every test.
+Each journal rebuilt its report exactly. Across jobs, six tests had
+different coverage counts and one had a different compute yield count.
+Matching IDs alone says little about replay on a suite with no findings.
+
+Two kinds of real time also affected these tests. We mapped the differing
+coverage counters in two tests to comparisons with the host clock in
+Tube's `HLC.CreateAndNow` and `HLC.ReceiveMessageWithHLC`. A
+`synctest.Test` bubble stabilized both tests. YogaDB v0.27.2 also uses
+`runtime.nanotime` directly in `physNow`, bypassing the bubble clock.
+With the updated runtime and a bubble alone, 19 of 30 replays of the
+three key-value tests diverged, 14 on scheduling and five on yield counts.
+In a private copy we used `time.Now().UnixNano()` there and kept the
+tests in bubbles. Across the two clock tests and three key-value
+tests, 86 fresh recordings produced one byte-identical archive per
+test. All 86 replays passed with different temporary paths and up to
+16 KiB of environment padding. These are controlled experiments.
+The 379-test runs used Tube `6ce748c4` and its original YogaDB v0.27.2
+dependency. Upgrading a checkout alone will not change a test executable
+that still links the old module.
 
 <details>
 <summary>Original acceptance criteria for the six milestones</summary>

@@ -6,6 +6,7 @@
 package explore
 
 import (
+	"errors"
 	"math"
 	"runtime"
 	"runtime/debug"
@@ -84,6 +85,48 @@ func TestWorkerSmallAllocations(t *testing.T) {
 				Always("small allocation charges", m.NumGC-start == uint32(i/7000))
 			}
 		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if r, err := c.Run(Action{}); err != nil || r.Failed() {
+		t.Fatal(err, r)
+	}
+}
+
+// Keep both interface sites cold in the parent. The normal cache update
+// draws from the same random stream as heap sampling. An otherwise
+// allocation-free loop must not charge those updates to the worker.
+//
+//go:noinline
+func workerInterfaceChecks(x any, wantError bool) bool {
+	_, ok := x.(error)
+	switch x.(type) {
+	case interface{ Timeout() bool }:
+		return false
+	case error:
+		return ok && wantError
+	default:
+		return !ok && !wantError
+	}
+}
+
+func TestWorkerInterfaceCaches(t *testing.T) {
+	runtime.ResetDsimSeed(1106)
+	c, err := Freeze(func() {
+		sample := errors.New("test")
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		start := m.Mallocs
+		for i := 0; i < 1<<16; i++ {
+			if !workerInterfaceChecks(0, false) || !workerInterfaceChecks(sample, true) {
+				Always("interface dispatch", false)
+				return
+			}
+		}
+		runtime.ReadMemStats(&m)
+		Always("no sampled cache allocations", m.Mallocs == start)
 	})
 	if err != nil {
 		t.Fatal(err)

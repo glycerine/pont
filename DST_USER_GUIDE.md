@@ -83,6 +83,18 @@ initialization and `TestMain`, which also run during discovery. Use
 simulated services and storage. Check tests that expect relative fixtures
 or state left by a previous test before exploring the entire suite.
 
+**Check which clock the test reads.** The `synctest` build tag selects
+source files. A call to `synctest.Test` creates the bubble that gives
+`time.Now` and timers a virtual clock. Outside a bubble, two calls can
+straddle a real clock tick in just one of the runs. That can change a
+branch and cause a coverage mismatch on replay, even for a test with
+no scheduling choices. For a time-sensitive test, put its setup and
+operations in the same bubble as in the [workload example](#3-add-a-workload).
+Check the clocks used by dependencies too. A library that reads
+`runtime.nanotime` directly still sees host time. Use a simulated clock
+for that library during a test. See the
+[Tube results](DST.md#parallel-test-campaigns) for an example.
+
 The campaign prints a [summary table](#9-read-a-campaign-report) and lists each incomplete test with
 its error. Completed tests include skips. Trial, yield and distinct failure
 totals come from completed tests. Findings saved also include any records
@@ -139,6 +151,12 @@ can interleave. The report and ID list follow test discovery order.
 Start small and watch memory. Running more jobs can also change how many
 trials fit within a wall-clock budget. Leave `-jobs` at one for tests
 that share external resources or for timing comparisons.
+
+Allow time for the slowest test to run its entire trial budget. For
+example, at 24 trials the Tube partition and rejoin test exceeded three
+minutes on a shared machine. Both [suite comparisons](DST.md#measuring-squeezes)
+completed with `-timeout 6m`. A different timeout changes the batch
+settings, so use a new journal when increasing it.
 
 ## 1. Find your first bug
 
@@ -1022,6 +1040,11 @@ counts allocations even in a loop with no handoffs. A promoted checkpoint
 preserves the partially used interval. Changing the schedule can change
 which goroutines allocate and when a collection is due.
 
+Workers also stop adding random entries to Go's interface caches.
+This keeps heap profiler sampling from changing the allocation budget.
+Existing entries still work and misses use the normal lookup. Leave
+memory profiling at its usual setting.
+
 Use `GOGC=50` for half the interval or `GOGC=200` for twice the interval.
 The minimum is one unit. Changing the percentage with
 `debug.SetGCPercent` starts a new budget. `GOGC=off` disables periodic collection.
@@ -1149,6 +1172,39 @@ choice, and Brief's in-memory linearizability checker. See the
 [fixture changes and results](DST.md#historical-failures) before interpreting
 the findings. A positive control that already fails at baseline verifies
 the checker. Look at `baselineMissed` for additional discoveries.
+
+For the longer Brief comparison, keep the same shell and run
+
+```bash
+python3 -B misc/dst/historical.py --rpc-hybrid "$hybrid" --output "$out/brief" \
+  --cases brief --seconds 10 --seeds 1103 1104 1105 1106 \
+  --trials 8 --wall-ms 0 --max-squeeze 4
+```
+
+Here `--seconds 10` sets simulated time. `--wall-ms 0` leaves only the
+trial budget comparison. At seed 1103 the original schedule passed and
+FIFO found an illegal history on the old Brief revision. To replay that
+reduced example from your own run, read its ID from the ledger and use
+the exact saved executable, seed and simulated duration.
+
+```bash
+(
+  cd "$out/brief" || exit 1
+  id=$(python3 - <<'PY'
+import json
+for row in map(json.loads, open("trials.jsonl")):
+    if (row["stage"], row["seed"], row["mode"]) == ("before", 1103, "fifo"):
+        for finding in row["findings"].values():
+            if finding["replayed"]:
+                print(finding["reduced"])
+                raise SystemExit
+raise SystemExit("No verified FIFO finding for seed 1103 in this run")
+PY
+  ) || exit 1
+  BRIEF_DST_SEED=1103 BRIEF_DST_SECS=10 \
+    ./runner -db corpus -bin ./brief-before -timeout 3m replay "$id"
+)
+```
 
 ### Diagnose a surprising run
 
