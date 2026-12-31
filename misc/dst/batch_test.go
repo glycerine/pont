@@ -93,7 +93,7 @@ func TestParallelResume(t *testing.T) {
 	}
 	for _, mutate := range []func(*campaignOptions){
 		func(o *campaignOptions) { o.inputs = "other" }, func(o *campaignOptions) { o.fresh = true },
-		func(o *campaignOptions) { o.fanout = 1 }, func(o *campaignOptions) { o.rotation = "full" },
+		func(o *campaignOptions) { o.workers = 2 }, func(o *campaignOptions) { o.fanout = 1 }, func(o *campaignOptions) { o.rotation = "full" },
 	} {
 		bad := o
 		mutate(&bad)

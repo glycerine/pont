@@ -128,3 +128,50 @@ func TestInterruptedCampaign(t *testing.T) {
 		t.Fatal(string(b), err)
 	}
 }
+
+// Exercise automatic and explicit checkpoints in the same suite. The
+// second campaign reuses the first one's learning and replays serially.
+func TestCooperativeLearning(t *testing.T) {
+	d := t.TempDir()
+	binary := filepath.Join(d, "demo.test")
+	if out, err := exec.Command("go", "test", "-c", "-o", binary, "./demo").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	s, err := bugs.Open(filepath.Join(d, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	options := campaignOptions{workers: 4, jobs: 2, quanta: "65536,16384", maxSqueeze: 4, report: filepath.Join(d, "report.json")}
+	saved := map[string]int{}
+	for round := range 2 {
+		if err := options.runWorkload(s, "campaign", binary, "^Test(LostReply|Ordering)$", "", 42, 32, 30*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(options.report)
+		var results []testResult
+		if err != nil || json.Unmarshal(data, &results) != nil || len(results) != 2 {
+			t.Fatal(string(data), err)
+		}
+		for _, r := range results {
+			var stats struct {
+				Workers, PeakInFlight, Rounds, Trials, BaselineTrials, TrainingLoaded, TrainingSaved int
+				Policies                                                                             []struct{ Trials int }
+			}
+			if json.Unmarshal(r.Stats, &stats) != nil || r.Error != "" || len(r.IDs) == 0 || stats.Workers != 4 || stats.PeakInFlight < 2 || stats.Rounds < 2 || stats.BaselineTrials != 2 || stats.Trials > 32 || stats.TrainingLoaded != saved[r.Test] || stats.TrainingSaved != stats.TrainingLoaded+stats.Trials-2 {
+				t.Fatalf("round %d %s: %s %s", round, r.Test, r.Stats, r.Error)
+			}
+			n := 0
+			for _, p := range stats.Policies {
+				n += p.Trials
+			}
+			if n != stats.Trials-2 {
+				t.Fatal("wrong policy credit", stats)
+			}
+			saved[r.Test] = stats.TrainingSaved
+			if err := (campaignOptions{}).runWorkload(s, "replay", binary, "", r.IDs[0], 42, 32, 30*time.Second); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

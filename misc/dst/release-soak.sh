@@ -8,7 +8,7 @@ GOROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 export GOROOT CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
 # Only the dedicated invocations below should run the opt-in experiments.
-unset PONT_ROTATION PONT_MAX_SQUEEZE PONT_QUANTUM PONT_QUANTA PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED PONT_LEARNING_BUILD PONT_TRACE_CHUNKS PONT_POLICY
+unset PONT_WORKERS PONT_ROTATION PONT_MAX_SQUEEZE PONT_QUANTUM PONT_QUANTA PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED PONT_LEARNING_BUILD PONT_TRACE_CHUNKS PONT_POLICY
 seconds=${1:-3600}
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || exit 2
 out=$(mktemp -d "${TMPDIR:-/tmp}/pont-soak.XXXXXXXX")
@@ -74,7 +74,7 @@ PYTHON
 # Exercise a forced GC across the automatic probe and explicit replay. A
 # variable number of background scavenger yields used to change this queue.
 record_replay_probe ./rpc TestForkRPC 1010 rpc.pont
-PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Quanta|Guidance|Training|Rotation)$' -test.v -test.timeout=10m
+PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Cooperative|Quanta|Guidance|Training|Rotation)$' -test.v -test.timeout=10m
 sha256sum explore runner rpc demo batch.test > builds.sha256
 if [[ -f tube ]]; then sha256sum tube >> builds.sha256; fi
 # A single long-lived root reveals leaks across promotions that would be
@@ -98,22 +98,23 @@ while (( SECONDS-start < seconds )); do
  policies=(auto linucb uniform coverage hints ucb mixed fifo)
  mode=${policies[iteration % ${#policies[@]}]}
  ./explore -test.shuffle="$seed" -test.timeout=90s
- ./runner -db corpus -bin ./demo -run TestOrdering -seed 42 -trials 128 -report ordering.json -ids campaign > ids.json
+ ./runner -db corpus -bin ./demo -run TestOrdering -workers 4 -seed 42 -trials 128 -report ordering.json -ids campaign > ids.json
  python3 - "$iteration" <<'PYTHON'
 import json, sys
 with open("ordering.json") as stream:
     stats = json.load(stream)
-    if (stats.get("TrainingSaved", 0) == 0 or
+    if (stats["Workers"] != 4 or stats["PeakInFlight"] < 2 or stats["Rounds"] < 2 or
+            stats.get("TrainingSaved", 0) == 0 or
             bool(stats.get("TrainingLoaded")) != (int(sys.argv[1]) > 0) or
             min(stats["PeakConcurrentKiB"], stats["PeakControllerKiB"]) <= 0):
         raise SystemExit(f"missing history or memory sample: {stats}")
 PYTHON
  id=$(python3 -c 'import json; print(json.load(open("ids.json"))[0])')
  ./runner -db corpus -bin ./demo -run TestOrdering replay "$id"
- ./runner -db corpus -bin ./demo -run TestBrokenBatch -seed 42 -quanta auto -policy "$mode" -trials 12 -ids campaign > batch-ids.json
+ ./runner -db corpus -bin ./demo -run TestBrokenBatch -workers 4 -seed 42 -quanta auto -policy "$mode" -trials 12 -ids campaign > batch-ids.json
  batch_id=$(python3 -c 'import json; print(json.load(open("batch-ids.json"))[0])')
  ./runner -db corpus -bin ./demo -run TestBrokenBatch replay "$batch_id"
- ./runner -db corpus -bin ./demo -run TestBatch -seed 42 -quanta auto -policy "$mode" -trials 12 -ids campaign > fixed-batch-ids.json
+ ./runner -db corpus -bin ./demo -run TestBatch -workers 4 -seed 42 -quanta auto -policy "$mode" -trials 12 -ids campaign > fixed-batch-ids.json
  python3 -c 'import json, sys; sys.exit(json.load(open("fixed-batch-ids.json")) != [])'
  ./runner -db corpus export "$id" result.greenpack
  echo "$id  result.greenpack" | sha256sum --check

@@ -44,6 +44,7 @@ func ControlTest(name string, run func() (ok, skipped bool)) (handled bool, err 
 	if err != nil {
 		return false, err
 	}
+	c.automatic = true
 	handled, err = c.Control(seed, setup)
 	if errors.Is(err, errExplicit) {
 		handled, err = false, nil

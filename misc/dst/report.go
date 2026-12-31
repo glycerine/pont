@@ -73,7 +73,7 @@ func campaignSummary(results []testResult) (string, error) {
 	var completed, skipped, timeouts, findings int
 	var trials, yields, combined, failures uint64
 	var calls, injected, fires uint64
-	var squeezed, swaps uint64
+	var squeezed, swaps, workers, peak uint64
 	haveSwaps := true
 	allocations := make(map[string]uint64)
 	var incomplete strings.Builder
@@ -89,6 +89,7 @@ func campaignSummary(results []testResult) (string, error) {
 			continue
 		}
 		var s struct {
+			Workers, PeakInFlight                                            uint64
 			Trials, Skipped, ComputeYields, CombinedTrials, DistinctFailures uint64
 			SqueezedTrials                                                   uint64
 			SchedulerSwaps                                                   *uint64
@@ -105,6 +106,8 @@ func campaignSummary(results []testResult) (string, error) {
 		if s.Skipped > 0 {
 			skipped++
 		}
+		workers = max(workers, s.Workers)
+		peak = max(peak, s.PeakInFlight)
 		trials += s.Trials
 		yields += s.ComputeYields
 		combined += s.CombinedTrials
@@ -138,6 +141,10 @@ func campaignSummary(results []testResult) (string, error) {
 	row("Tests completed", uint64(completed))
 	row("Tests skipped", uint64(skipped))
 	row("Completed trials", trials)
+	if workers > 1 {
+		row("Worker limit per test", workers)
+		row("Peak in flight per test", peak)
+	}
 	row("Compute yields", yields)
 	if haveSwaps && completed > 0 {
 		row("Trials with scheduler swaps", squeezed)

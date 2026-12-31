@@ -105,11 +105,12 @@ func TestCampaignFlags(t *testing.T) {
 	run := func(opts campaignOptions) error {
 		return opts.runWorkload(s, "campaign", binary, "TestOrdering", "", 42, 24, 30*time.Second)
 	}
-	for _, opts := range []campaignOptions{{jobs: 257}, {inputs: "key"}, {maxSqueeze: 33}, {rotation: "short"}, {rotation: "invalid", quanta: "auto"}, {policy: "mixed", rotation: "full", quanta: "auto"}, {quanta: "auto", quantum: 512}, {quanta: "1,1"}, {quantum: -1}, {quantum: 1 << 32}, {policy: "typo"}, {fanout: -1}, {fanout: 100001}, {checkpointKiB: -1}, {wall: -1}, {wall: time.Minute}} {
+	for _, opts := range []campaignOptions{{workers: -1}, {workers: 65}, {jobs: 5, workers: 64}, {workers: 2, checkpointKiB: 1}, {jobs: 257}, {inputs: "key"}, {maxSqueeze: 33}, {rotation: "short"}, {rotation: "invalid", quanta: "auto"}, {policy: "mixed", rotation: "full", quanta: "auto"}, {quanta: "auto", quantum: 512}, {quanta: "1,1"}, {quantum: -1}, {quantum: 1 << 32}, {policy: "typo"}, {fanout: -1}, {fanout: 100001}, {checkpointKiB: -1}, {wall: -1}, {wall: time.Minute}} {
 		if run(opts) == nil {
 			t.Fatalf("accepted invalid opts %+v", opts)
 		}
 	}
+	t.Setenv("PONT_WORKERS", "invalid")
 	t.Setenv("PONT_FANOUT", "invalid")
 	t.Setenv("PONT_QUANTUM", "invalid")
 	t.Setenv("PONT_QUANTA", "invalid")

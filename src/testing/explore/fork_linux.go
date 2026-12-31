@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"internal/coverage/cfile"
 	"internal/runtime/branch"
+	"os"
 	"runtime"
 	"slices"
 	"syscall"
@@ -86,12 +87,14 @@ type mailbox struct {
 
 // Checkpoint is a frozen process. Use serially and always call Close.
 type Checkpoint struct {
-	quantum  uint32
-	pid, fd  int
-	mem      []byte
-	box      *mailbox
-	cache    *prefix
-	expected *Result
+	workers, stride int
+	automatic       bool
+	quantum         uint32
+	pid, fd         int
+	mem             []byte
+	box             *mailbox
+	cache           *prefix
+	expected        *Result
 }
 
 // Freeze snapshots the current heap and goroutines. Call runtime.ResetDsimSeed
@@ -114,13 +117,23 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 	if recording || fn == nil || !runtime.InSimulationMode() {
 		return nil, errors.New("explore: need a simulation and callback")
 	}
-	if err := l.check(growth); err != nil {
+	workers, err := campaignWorkers()
+	if err != nil {
+		return nil, err
+	}
+	if err := l.check(growth, workers); err != nil {
 		return nil, err
 	}
 	if err := checkResources(); err != nil {
 		return nil, err
 	}
-	mem, err := syscall.Mmap(-1, 0, int(unsafe.Sizeof(mailbox{})), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED|syscall.MAP_ANON)
+	mask := os.Getpagesize() - 1
+	stride := (int(unsafe.Sizeof(mailbox{})) + mask) &^ mask
+	size := stride
+	if workers > 1 {
+		size *= 2 * workers
+	}
+	mem, err := syscall.Mmap(-1, 0, size, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED|syscall.MAP_ANON)
 	if err != nil {
 		return nil, err
 	}
@@ -129,8 +142,11 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 		syscall.Munmap(mem)
 		return nil, err
 	}
-	c := &Checkpoint{fd: fds[0], mem: mem, box: (*mailbox)(unsafe.Pointer(&mem[0]))}
-	c.box.limits = l
+	c := &Checkpoint{workers: workers, stride: stride, fd: fds[0], mem: mem}
+	c.box = c.slot(0)
+	for i := range size / stride {
+		c.slot(i).limits = l
+	}
 	c.quantum = l.Quantum
 	if c.quantum == 0 {
 		c.quantum = branch.DefaultQuantum
@@ -140,10 +156,18 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 	if pid == 0 {
 		syscall.Close(fds[0])
 		c.box.errno = uintptr(limitChild(l.AddressSpace))
+		if workers > 1 && c.box.errno == 0 {
+			c.box.errno = uintptr(inherit(c.box, size, syscall.MADV_DONTFORK))
+		}
 		if !sendByte(fds[1], acknowledged) || c.box.errno != 0 {
 			syscall.Exit(1)
 		}
-		serve(fds[1], c.box, fn)
+		if workers > 1 {
+			b := c.awaitBatch(fds[1])
+			execute(-1, b, fn)
+		} else if awaitWorker(fds[1], c.box) {
+			execute(fds[1], c.box, fn)
+		}
 		syscall.Exit(0)
 	}
 	syscall.Close(fds[1])
@@ -162,7 +186,7 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 		c.Close()
 		return nil, fmt.Errorf("explore: checkpoint initialization failed (%d)", err)
 	}
-	mailboxes[c.fd] = uintptr(unsafe.Pointer(c.box))
+	mailboxes[c.fd] = mapping{uintptr(unsafe.Pointer(c.box)), uintptr(size)}
 	return c, nil
 }
 
@@ -252,10 +276,7 @@ var worker struct {
 	boundaries []int
 }
 
-func serve(fd int, b *mailbox, fn func()) {
-	if !awaitWorker(fd, b) {
-		return
-	}
+func execute(fd int, b *mailbox, fn func()) {
 	worker.fd, worker.box = fd, b
 	b.startNS = monotonic()
 	recording = true
@@ -273,7 +294,7 @@ func serve(fd int, b *mailbox, fn func()) {
 		b.size = copy(b.data[:], data)
 	}
 	// Sample only after disabling the decision stream and freezing the
-	// report. All the other processes are parked during this sample.
+	// report. In a pool this samples only the reporting worker and its ancestors.
 	if b.controllerPID != 0 {
 		b.concurrentKiB = concurrentRSS(b.controllerPID, b.rootPID, b.server, syscall.Getpid())
 	}
@@ -347,24 +368,46 @@ func (c *Checkpoint) RunPlan(plan []Action) (Result, error) {
 }
 
 func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Result, error) {
-	var r Result
-	if recording || c.box == nil || len(plan) > len(c.box.plan) {
-		return r, errors.New("explore: closed checkpoint or invalid plan")
+	if err := c.prepareRun(c.box, plan, overrides, promote); err != nil {
+		return Result{}, err
+	}
+	if c.workers > 1 {
+		if err := c.runBatch(1); err != nil {
+			return Result{}, err
+		}
+	} else {
+		request := byte(runRoot)
+		if c.cache != nil {
+			request = runSuffix
+		}
+		if err := c.exchange(request); err != nil {
+			if err == errLost && promote == 0 {
+				return c.run(plan, overrides, 0)
+			}
+			return Result{}, err
+		}
+	}
+	return c.box.result(plan, overrides, promote)
+}
+
+func (c *Checkpoint) prepareRun(b *mailbox, plan []Action, overrides []Override, promote int) error {
+	if recording || c.box == nil || len(plan) > len(b.plan) {
+		return errors.New("explore: closed checkpoint or invalid plan")
 	}
 	end := 0
 	for _, a := range plan {
 		if a.Start < end || a.Duration <= 0 || a.Start+a.Duration < a.Start {
-			return r, errors.New("explore: invalid or overlapping squeeze")
+			return errors.New("explore: invalid or overlapping squeeze")
 		}
 		end = a.Start + a.Duration
 	}
-	b := c.box
+
 	if len(overrides) > len(b.choices.Overrides) {
-		return r, errors.New("explore: too many overrides")
+		return errors.New("explore: too many overrides")
 	}
 	for i, o := range overrides {
 		if o.Index < 0 || o.Pick < 0 || !validChoiceKind(o.Kind) || i > 0 && overrides[i-1].Index >= o.Index {
-			return r, errors.New("explore: invalid choice override")
+			return errors.New("explore: invalid choice override")
 		}
 	}
 	x := &b.choices
@@ -375,32 +418,32 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 	rp.Offset, rp.Index, rp.Size, rp.Diverged = 0, 0, 0, false
 	if rp.Enabled {
 		if err := prepareReplay(rp, *c.expected); err != nil {
-			return r, err
+			return err
 		}
 	}
 	x.N = copy(x.Overrides[:], overrides)
 	x.Used, x.Count, x.Applied, x.Invalid = 0, 0, 0, false
 	b.used, b.position, b.size, b.status, b.errno = 0, 0, 0, 0, 0
-	b.parked, b.promote = false, promote
+	b.explicit, b.parked, b.promote = false, false, promote
 	b.timeout = false
 	b.concurrentKiB = 0
 	suffix := plan
 	if p := c.cache; p != nil {
 		if p.quantum != c.quantum {
-			return r, errors.New("explore: promoted checkpoint has a different quantum")
+			return errors.New("explore: promoted checkpoint has a different quantum")
 		}
 		if !p.matches(plan) {
-			return r, errors.New("explore: plan outside promoted prefix")
+			return errors.New("explore: plan outside promoted prefix")
 		}
 		b.used, b.position = p.words, p.position
 		x.Used, x.Count = p.choiceWords, p.contests
 		if rp.Enabled {
 			prefix, err := encodeStream(Result{Trace: b.trace[:p.words], Choices: decodeChoices(x)}, nil)
 			if err != nil {
-				return r, err
+				return err
 			}
 			if rp.Size < len(prefix) || !slices.Equal(prefix, rp.Words[:len(prefix)]) {
-				return r, errors.New("explore: replay differs before promoted boundary")
+				return errors.New("explore: replay differs before promoted boundary")
 			}
 			rp.Index, rp.Offset = p.position+p.contests, len(prefix)
 		}
@@ -410,16 +453,13 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 	for i, a := range suffix {
 		b.plan[i] = [2]int{a.Start, a.Duration}
 	}
-	request := byte(runRoot)
-	if c.cache != nil {
-		request = runSuffix
-	}
-	if err := c.exchange(request); err != nil {
-		if err == errLost && promote == 0 {
-			return c.run(plan, overrides, 0)
-		}
-		return r, err
-	}
+	return nil
+}
+
+func (b *mailbox) result(plan []Action, overrides []Override, promote int) (Result, error) {
+	var r Result
+	x := &b.choices
+	rp := &x.Replay
 	if b.explicit {
 		return r, errExplicit
 	}

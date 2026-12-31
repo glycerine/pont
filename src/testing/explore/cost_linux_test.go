@@ -51,7 +51,7 @@ func TestCostRetention(t *testing.T) {
 		p := retention{stats: new(costStats), base: base, candidates: slices.Clone(candidates), overhead: tc.overhead, budgetKiB: tc.budget}
 		var results []Result
 		for i, q := range pending {
-			if err := p.prepare(c, pending[i:]); err != nil {
+			if err := p.prepare(c, q, pending[i+1:]); err != nil {
 				t.Fatal(err)
 			}
 			if c.cache != nil {

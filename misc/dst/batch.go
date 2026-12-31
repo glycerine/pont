@@ -33,7 +33,7 @@ type batchSpec struct {
 	Database, Pattern, Policy, Quanta, Rotation, Inputs string
 	Tests                                               []string
 	Seed                                                uint64
-	Trials, Fanout, Quantum, MaxSqueeze                 int
+	Workers, Trials, Fanout, Quantum, MaxSqueeze        int
 	Timeout, Wall                                       time.Duration
 	CheckpointKiB                                       int64
 	Fresh                                               bool
@@ -65,7 +65,7 @@ func fileDigest(path string) ([32]byte, error) {
 
 func (o campaignOptions) openBatch(binary, pattern string, seed uint64, budget int, timeout time.Duration, names []string) (*batchJournal, error) {
 	spec := batchSpec{Version: 1, Pattern: pattern, Policy: o.policy, Quanta: o.quanta, Rotation: o.rotation,
-		Tests: names, Seed: seed, Trials: budget, Fanout: o.fanout, Quantum: o.quantum, MaxSqueeze: o.maxSqueeze,
+		Tests: names, Seed: seed, Workers: o.workers, Trials: budget, Fanout: o.fanout, Quantum: o.quantum, MaxSqueeze: o.maxSqueeze,
 		Timeout: timeout, Wall: o.wall, CheckpointKiB: o.checkpointKiB, Fresh: o.fresh, Inputs: o.inputs,
 		Runtime: map[string]string{}}
 	for _, k := range []string{"GOGC", "GODEBUG", "GOMEMLIMIT", "GOMAXPROCS"} {

@@ -24,7 +24,7 @@ processes. The explorer is experimental and intended for trusted simulations.
 For a fresh checkout, set `GOROOT_BOOTSTRAP` to a Go 1.26 or newer
 installation and run `(cd src && ./make.bash)` from the repository root.
 
-[Quick start](#1-find-your-first-bug) · [Replay](#2-replay-reduce-and-retrieve-the-evidence) · [Add a workload](#3-add-a-workload) · [Assertions](#4-place-assertions-that-guide-learning) · [Scheduling](#5-control-scheduling-compression) · [Policies](#6-choose-and-evaluate-a-learning-policy) · [Budgets](#7-set-the-time-memory-and-process-budgets) · [CI](#8-put-the-search-in-ci)
+[Quick start](#1-find-your-first-bug) · [Multiple cores](#use-several-cores-for-one-test) · [Replay](#2-replay-reduce-and-retrieve-the-evidence) · [Add a workload](#3-add-a-workload) · [Assertions](#4-place-assertions-that-guide-learning) · [Scheduling](#5-control-scheduling-compression) · [Policies](#6-choose-and-evaluate-a-learning-policy) · [Budgets](#7-set-the-time-memory-and-process-budgets) · [CI](#8-put-the-search-in-ci)
 
 ## Explore an existing test suite
 
@@ -118,6 +118,56 @@ dst -bin tube.test -db bugs -trials 20 reduce "$id"
 For one selected test, `record FILE` writes one baseline. For multiple
 tests, `record DIRECTORY` creates a new directory with a `TestName.pont`
 file for each successful recording.
+
+### Use several cores for one test
+
+Use `-workers` to share a single test's search across CPU cores. Keep
+`-jobs` for running different tests at once. Rebuild both executables
+as above. An older test binary cannot supervise concurrent trials.
+
+```bash
+dst -bin tube.test -db bugs \
+  -run '^TestPar_live_recovering_leader_crosses_partition_and_reconfiguration$' \
+  -workers 24 -trials 100 -max-squeeze 4 -fanout 12 \
+  -quanta 65536,16384 -rotation short -timeout 6m \
+  -report reconfiguration.json campaign
+```
+
+Here the entire test gets **100 trials total**. The coordinator reserves
+different plans from one queue per quantum. A frozen child launches up to
+24 single-threaded trial processes at a time. When a process finishes,
+the next waiting plan can run immediately. All trials start from the same
+snapshot, even after the coordinator has learned from thousands of trials.
+Only the outer `dst` process writes findings and training to YogaDB.
+
+The coordinator commits results in plan order after each round. All
+workers benefit from the same coverage, assertion history, strategy
+scores and model on the next round. Rounds hold up to twice the worker
+count. After the baselines, all policies except FIFO also cap a round
+at one quarter of the non-baseline trial budget, rounded down with a
+minimum of two slots. This leaves time for deeper branches to appear.
+Try four workers first. For more feedback rounds, increase `-trials`
+or reduce `-workers`. A low `-fanout` can leave cores idle until the
+search has enough branches.
+
+Check `Workers` for the configured limit, `PeakInFlight` for the largest
+number of trials under supervision at once and `Rounds` for the number
+of feedback rounds, including baselines. A test with no alternatives
+can stop after a single baseline. Check `SchedulerSwaps` to see how much
+squeezing actually happened. For performance comparisons use `-fresh`
+and the same seed, binary and trial budget. Changing width can change
+the adaptive search. In a [controlled experiment](DST.md#why-feedback-rounds-are-bounded),
+increasing the budget from 24 to 48 at a 24-worker limit raised the
+number of campaigns that found the three-stage bug from 85 to 250
+out of 384.
+Keep the width and budget fixed with `-resume`. Replay and reduction
+use one worker and the saved plan, independently of the original width.
+
+Each simultaneous trial can dirty its own copy of the fixture. Trials
+share a working directory and inherited file descriptions. Use simulated
+I/O and enough memory for all active workers. The product of `-jobs`
+and `-workers` must be at most 256. With several workers leave
+`-checkpoint-kib` at zero. A retained prefix requires serial execution.
 
 ### Run a large suite and resume it
 
@@ -992,9 +1042,10 @@ include examples where good hints helped and misleading hints hurt.
 | `-fanout` | 0 | Children per parent, 0–100,000. Zero uses remaining queue space |
 | `-fresh` | Off | Ignore saved training and leave it unchanged |
 | `-jobs` | 1 | Concurrent top-level test campaigns, 1–256 |
+| `-workers` | 1 | Concurrent trials within each test, 1–64 |
 | `-resume` | Off | Directory for a new or interrupted campaign journal |
 | `-resume-key` | Empty | External input identity to check with `-resume` |
-| `-wall` | 0 | Soft campaign duration checked between trials. Trial one always runs. Positive values must be below `-timeout` |
+| `-wall` | 0 | Soft campaign duration checked between trials or cooperative rounds. Trial one always runs. Positive values must be below `-timeout` |
 | `-timeout` | 1m | Hard deadline per test process, including setup and cleanup |
 | `-checkpoint-kib` | 0 | Private dirty KiB allowed for one retained prefix at admission. Zero runs from the root |
 | `-report` | `dst.out.json` | File for the full campaign report, including finding IDs |
@@ -1013,7 +1064,9 @@ c, err := explore.FreezeWith(explore.Limits{
 Import `time` for this example. The default worker deadline is ten real
 seconds. The allowed range is 1 ms to 24 hours. The process count covers
 checkpoint descendants of the controller. Two permits a root and a worker.
-Three, the default, also permits one promoted checkpoint. `AddressSpace`
+The serial default of three also permits one promoted checkpoint.
+For a cooperative search, leave `Processes` at zero to size it
+automatically or allow at least one plus the worker count. `AddressSpace`
 is the absolute Linux virtual address limit in bytes for a child. The
 explicit checkpoint default allows the inherited address space plus
 1 GiB. Automatic whole-test workers allow 16 GiB of growth for setup,
@@ -1075,6 +1128,8 @@ zero using identical seeds and policies. Check `Promotions`, `Resumes`,
 `PeakControllerKiB` is the controller's lifetime high-water mark.
 `PeakConcurrentKiB` is the largest sample of the summed RSS of the
 controller, live checkpoints and worker at a completed worker report.
+For cooperative campaigns this includes the reporting worker and its
+ancestors only. Monitor the whole process group for total memory use.
 It counts shared pages once per process and can miss brief spikes. Use
 it to compare process footprints. Use `WallNS` for search time and a
 host timer around the command for cold start and storage costs.

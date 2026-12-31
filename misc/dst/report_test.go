@@ -90,6 +90,10 @@ echo '{"Seed":18446744073709551615,"Trials":1}' > stats
 	if err == nil || !strings.Contains(log, "rebuild") || out != "" {
 		t.Fatalf("accepted legacy workload for auto: %q %q %v", out, log, err)
 	}
+	out, log, err = run("-run", "TestOK", "-workers", "4")
+	if err == nil || !strings.Contains(log, "lacks -workers") || out != "" {
+		t.Fatalf("silent serial fallback: %q %q %v", out, log, err)
+	}
 	out, log, err = run("-run", "legacy", "-policy", "mixed")
 	if err != nil || !strings.Contains(out, "Tests completed") {
 		t.Fatalf("legacy override: %q %q %v", out, log, err)

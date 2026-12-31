@@ -46,6 +46,9 @@ func decisions(trace []uint64) int {
 // Its trace prefix stays in the mailbox. Suffix workers inherit events
 // and compiler counters through copy-on-write.
 func (c *Checkpoint) promote(r Result, boundary int) error {
+	if c.workers > 1 {
+		return errors.New("explore: cannot promote a cooperative checkpoint")
+	}
 	if c.box.limits.Processes < 3 {
 		return errors.New("explore: promotion exceeds process budget")
 	}
@@ -183,7 +186,7 @@ func (c *Checkpoint) searchTree(budget, depth int, promote bool) (out Campaign, 
 			// Reuse the latest boundary between the last squeeze and
 			// the next one. A squeeze in progress has a live target
 			// and cannot be restarted from its middle.
-			if promote && c.box.limits.Processes == 3 && c.cache == nil && parent > 0 && n.available() && budget-step >= 2 {
+			if promote && c.workers == 1 && c.box.limits.Processes >= 3 && c.cache == nil && parent > 0 && n.available() && budget-step >= 2 {
 				r := out.Trials[parent]
 				last := n.plan[len(n.plan)-1]
 				next := plan[len(plan)-1]

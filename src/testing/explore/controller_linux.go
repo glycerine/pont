@@ -116,6 +116,57 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 	return c.runCampaign(seed, budget, write, "")
 }
 
+// A round separates selection from feedback. Preserve the selecting
+// strategy and parent even when subsequent reservations choose other arms.
+type reservation struct {
+	search   *quantumSearch
+	trial    campaignTrial
+	selected *policyStats
+}
+
+func (a *allocator) reserve(searches []quantumSearch, first int, pending []reservation) []reservation {
+	if first < len(searches) {
+		// No descendant can compete against an unobserved quantum.
+		pending = pending[:min(len(pending), len(searches)-first)]
+	}
+	for j := range pending {
+		i := first + j
+		a.selectStrategy(i - len(searches))
+		s := a.chooseQuantum(searches, i)
+		if s == nil {
+			return pending[:j]
+		}
+		s.selectTrial(a, i)
+		q := s.queue[0]
+		s.queue[0] = campaignTrial{}
+		s.queue = s.queue[1:]
+		pending[j] = reservation{s, q, a.selected}
+		// Include outstanding visits in UCB and round-robin decisions.
+		// Replace these provisional visits when the real reward arrives.
+		s.stats.Trials++
+		s.feedback.visits++
+		if a.selected != nil {
+			a.selected.Trials++
+		}
+		if q.parent >= 0 {
+			a.arms[q.parent].visits++
+		}
+	}
+	return pending
+}
+
+func (a *allocator) attribute(p reservation) {
+	a.selected = p.selected
+	if p.selected != nil {
+		a.strategy = p.selected.Name
+		p.selected.Trials--
+	}
+	p.search.feedback.visits--
+	if p.trial.parent >= 0 {
+		a.arms[p.trial.parent].visits--
+	}
+}
+
 func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Result) error, setup string) (stats costStats, err error) {
 	if c.box == nil || recording {
 		return stats, errors.New("explore: campaign requires an open checkpoint")
@@ -156,27 +207,50 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		}
 	}
 	oldQuantum := c.quantum
-	box := c.box
-	box.controllerPID, box.rootPID = os.Getpid(), c.pid
+	stats.Workers = c.workers
+	if c.workers > 1 && budgetKiB > 0 {
+		return stats, errors.New("explore: cooperative campaigns require root-only checkpoints")
+	}
+	slots := len(c.mem) / c.stride
+	for i := range slots {
+		box := c.slot(i)
+		box.controllerPID, box.rootPID = os.Getpid(), c.pid
+	}
 	defer func() {
 		if c.box != nil {
-			box.controllerPID, box.rootPID = 0, 0
+			for i := range slots {
+				box := c.slot(i)
+				box.controllerPID, box.rootPID = 0, 0
+			}
 		}
 		err = errors.Join(err, c.release())
 		c.quantum = oldQuantum
 		stats.sampleController()
 		stats.WallNS = monotonic() - startNS
 	}()
-	policy, err := newAllocator(mode, seed)
-	if err != nil {
-		return costStats{}, err
-	}
 	stats.MaxSqueeze = 1
 	if value := os.Getenv("PONT_MAX_SQUEEZE"); value != "" {
 		stats.MaxSqueeze, err = strconv.Atoi(value)
 		if err != nil || stats.MaxSqueeze < 1 || stats.MaxSqueeze > 32 {
 			return stats, errors.New("explore: max squeeze must be between 1 and 32")
 		}
+	}
+	// Resolve the automatic/explicit handoff before constructing a
+	// learner. On an ordinary test the probe is the first real baseline.
+	var probe Result
+	var probeNS int64
+	if c.automatic {
+		c.quantum = quanta[0]
+		begin := monotonic()
+		probe, err = c.RunPlan(nil)
+		if err != nil {
+			return stats, err
+		}
+		probeNS = monotonic() - begin
+	}
+	policy, err := newAllocator(mode, seed)
+	if err != nil {
+		return costStats{}, err
 	}
 	if err := policy.configureRotation(os.Getenv("PONT_ROTATION"), len(quanta)); err != nil {
 		return stats, err
@@ -201,113 +275,149 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		capacity = min(100000, 4*budget)
 	}
 
-	var current *quantumSearch
-	for i := range budget {
-		policy.selectStrategy(i - len(searches))
-		next := policy.chooseQuantum(searches, i)
-		if next == nil {
-			break
-		}
-		if i > 0 && wall > 0 && monotonic()-startNS >= int64(wall) {
+	var previous *quantumSearch
+	pending := make([]reservation, slots)
+	for stats.Trials < budget {
+		first := stats.Trials
+		if first > 0 && wall > 0 && monotonic()-startNS >= int64(wall) {
 			stats.WallLimitReached = true
 			break
 		}
-		if current != nil && next != current {
-			if err := current.retention.endGroup(c); err != nil {
+		usingProbe := first == 0 && c.automatic
+		width := min(slots, budget-first)
+		if first >= len(searches) && policy.mode != "fifo" {
+			// Give adaptive searches at least four chances to use feedback
+			// when the budget permits. Otherwise a wide first round can
+			// consume every trial before any deeper plans become selectable.
+			// Keep a pair runnable even on very small budgets.
+			width = min(width, max(2, (budget-len(searches))/4))
+		}
+		if usingProbe {
+			width = 1
+		}
+		round := policy.reserve(searches, first, pending[:width])
+		if len(round) == 0 {
+			break
+		}
+		switch {
+		case usingProbe:
+			// Already complete. Do not reset its timing and RSS samples.
+		case c.workers > 1:
+			if err := c.dispatchRound(round); err != nil {
+				return costStats{}, err
+			}
+		default:
+			s := round[0].search
+			if previous != nil && s != previous {
+				if err := previous.retention.endGroup(c); err != nil {
+					return costStats{}, err
+				}
+			}
+			previous = s
+			c.quantum = s.stats.Quantum
+			remaining := s.queue[:min(len(s.queue), budget-first-1)]
+			if err := s.retention.prepare(c, round[0].trial, remaining); err != nil {
 				return costStats{}, err
 			}
 		}
-		current = next
-		c.quantum = current.stats.Quantum
-		p := &current.retention
-		queue := current.queue
-		current.selectTrial(policy, i)
-		q := queue[0]
-		if err := p.prepare(c, queue[:min(budget-i, len(queue))]); err != nil {
-			return costStats{}, err
-		}
-		queue[0] = campaignTrial{}
-		current.queue = queue[1:]
-		resumed := c.cache != nil
-		begin := monotonic()
-		r, err := c.RunChoices(q.plan, q.overrides)
-		elapsed := monotonic() - begin
-		stats.Trials++
-		current.stats.Trials++
-		if q.parent < 0 {
-			stats.BaselineTrials++
-		}
-		if resumed && c.cache != nil {
-			stats.Resumes++
-			stats.ReusedPrefixNS += p.active.ns
-		} else if resumed {
-			stats.LostPromotions++
-		}
-		if q.parent == -1 && err == nil && r.Status == 0 && budgetKiB > 0 {
-			p.base = r
-			p.candidates = prices(r, c.box)
-			p.overhead = max(1, elapsed-(c.box.finishNS-c.box.startNS))
-			stats.RootOverheadNS += p.overhead
-		}
-		if i != 0 && err == errExplicit {
-			return costStats{}, errors.New("explore: test switched to an explicit checkpoint after the baseline")
-		}
-		if err == errChoice {
-			stats.Unreachable++
-			current.stats.Unreachable++
-			policy.observe(Result{}, q, current)
-			continue
-		}
-		if err != nil {
-			return costStats{}, err
-		}
-		stats.recordSqueezes(q.plan, r.Trace, &current.stats)
-		depth := len(q.plan) + len(q.overrides)
-		if depth > 1 {
-			stats.CombinedTrials++
-		}
-		stats.MaxDepth = max(depth, stats.MaxDepth)
-		policy.observe(r, q, current)
-		fires := 0
-		for _, d := range r.Choices {
-			if d.Kind == Fault {
-				stats.BuggifyCalls++
-				fires += d.Pick
+		stats.Rounds++
+		stats.PeakInFlight = max(stats.PeakInFlight, min(len(round), c.workers))
+		for j, item := range round {
+			i := first + j
+			current, q := item.search, item.trial
+			p := &current.retention
+			resumed := c.cache != nil
+			var r Result
+			var elapsed int64
+			var err error
+			switch {
+			case usingProbe:
+				r, elapsed = probe, probeNS
+				probe = Result{}
+			case c.workers > 1:
+				r, err = c.slot(j).result(q.plan, q.overrides, 0)
+			default:
+				begin := monotonic()
+				r, err = c.RunChoices(q.plan, q.overrides)
+				elapsed = monotonic() - begin
 			}
-		}
-		if fires > 0 {
-			stats.BuggifyTrials++
-			stats.BuggifyFires += fires
-		}
-		current.stats.ComputeYields += r.ComputeYields
-		stats.ComputeYields += r.ComputeYields
-		stats.MinorFaults += r.MinorFaults
-		stats.PeakWorkerKiB = max(stats.PeakWorkerKiB, r.PeakKiB)
-		stats.PeakConcurrentKiB = max(stats.PeakConcurrentKiB, box.concurrentKiB)
-		if slices.ContainsFunc(r.Events, func(e Event) bool { return e.Kind == "skip" }) {
-			stats.Skipped++
-		}
-		if r.Failed() {
-			current.stats.Failures++
-			if stats.FirstFailureTrial == 0 {
-				stats.FirstFailureTrial = i + 1
-				stats.FirstFailureNS = monotonic() - startNS
+			policy.attribute(item)
+			stats.Trials++
+			if q.parent < 0 {
+				stats.BaselineTrials++
 			}
-			failures[r.Signature()] = true
-			if err = write(fmt.Sprintf("bug-%06d", i), r); err != nil {
+			if resumed && c.cache != nil {
+				stats.Resumes++
+				stats.ReusedPrefixNS += p.active.ns
+			} else if resumed {
+				stats.LostPromotions++
+			}
+			if q.parent == -1 && err == nil && r.Status == 0 && budgetKiB > 0 {
+				p.base = r
+				p.candidates = prices(r, c.box)
+				p.overhead = max(1, elapsed-(c.box.finishNS-c.box.startNS))
+				stats.RootOverheadNS += p.overhead
+			}
+			if i != 0 && err == errExplicit {
+				return costStats{}, errors.New("explore: test switched to an explicit checkpoint after the baseline")
+			}
+			if err == errChoice {
+				stats.Unreachable++
+				current.stats.Unreachable++
+				policy.observe(Result{}, q, current)
+				continue
+			}
+			if err != nil {
 				return costStats{}, err
 			}
-		}
-		// Preserve the fixed search's cumulative queue limit. For multiple
-		// roots, split live slots evenly and recycle them as work completes,
-		// so a long first trace cannot starve the other quanta.
-		limit := capacity - i - 1
-		if len(searches) > 1 {
-			limit = capacity / len(searches)
-		}
-		current.queue = q.extend(current.queue, i, r, limit, stats.Fanout, stats.MaxSqueeze)
-		if q.parent < 0 && policy.rotation == "short" {
-			current.initial = len(current.queue)
+			stats.recordSqueezes(q.plan, r.Trace, &current.stats)
+			depth := len(q.plan) + len(q.overrides)
+			if depth > 1 {
+				stats.CombinedTrials++
+			}
+			stats.MaxDepth = max(depth, stats.MaxDepth)
+			policy.observe(r, q, current)
+			fires := 0
+			for _, d := range r.Choices {
+				if d.Kind == Fault {
+					stats.BuggifyCalls++
+					fires += d.Pick
+				}
+			}
+			if fires > 0 {
+				stats.BuggifyTrials++
+				stats.BuggifyFires += fires
+			}
+			current.stats.ComputeYields += r.ComputeYields
+			stats.ComputeYields += r.ComputeYields
+			stats.MinorFaults += r.MinorFaults
+			stats.PeakWorkerKiB = max(stats.PeakWorkerKiB, r.PeakKiB)
+			stats.PeakConcurrentKiB = max(stats.PeakConcurrentKiB, c.slot(j).concurrentKiB)
+			if slices.ContainsFunc(r.Events, func(e Event) bool { return e.Kind == "skip" }) {
+				stats.Skipped++
+			}
+			if r.Failed() {
+				current.stats.Failures++
+				if stats.FirstFailureTrial == 0 {
+					stats.FirstFailureTrial = i + 1
+					stats.FirstFailureNS = monotonic() - startNS
+				}
+				failures[r.Signature()] = true
+				if err = write(fmt.Sprintf("bug-%06d", i), r); err != nil {
+					return costStats{}, err
+				}
+			}
+			// Preserve the fixed search's cumulative queue limit. For multiple
+			// roots, split live slots evenly and recycle them as work completes,
+			// so a long first trace cannot starve the other quanta.
+			limit := capacity - first - len(round)
+			if len(searches) > 1 {
+				limit = capacity / len(searches)
+			}
+			current.queue = q.extend(current.queue, i, r, limit, stats.Fanout, stats.MaxSqueeze)
+			if q.parent < 0 && policy.rotation == "short" {
+				current.initial = len(current.queue)
+			}
 		}
 	}
 	if len(searches) > 1 {

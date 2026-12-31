@@ -20,6 +20,12 @@ import (
 // A Linux subreaper adopts this test's descendants when their parents die.
 // This lets the test check the exit status of every generation directly.
 func TestControllerDeath(t *testing.T) {
+	controllerDeath(t, false)
+}
+func TestCooperativeControllerDeath(t *testing.T) {
+	controllerDeath(t, true)
+}
+func controllerDeath(t *testing.T, pool bool) {
 	if os.Getenv("PONT_DEATH_HELPER") == "1" {
 		runtime.ResetDsimSeed(42)
 		announce := func(pid int) {
@@ -29,7 +35,15 @@ func TestControllerDeath(t *testing.T) {
 				syscall.Exit(97)
 			}
 		}
+		if pool {
+			cooperative(t, 2)
+		}
 		c, err := FreezeWith(Limits{Timeout: 30 * time.Second}, func() {
+			if pool {
+				announce(syscall.Getpid())
+				for {
+				}
+			}
 			reordered()
 			Boundary()
 			if worker.box.server != 0 {
@@ -43,6 +57,11 @@ func TestControllerDeath(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
+		if pool {
+			announce(c.pid)
+			prepareBatch(t, c, 65536, 65536)
+			t.Fatalf("batch returned before controller death: %v", c.runBatch(2))
+		}
 		r, err := c.RunPlan(nil)
 		if err != nil {
 			t.Fatal(err)
@@ -63,7 +82,7 @@ func TestControllerDeath(t *testing.T) {
 	}
 	defer read.Close()
 	defer write.Close()
-	cmd := testenv.Command(t, os.Args[0], "-test.run=^TestControllerDeath$")
+	cmd := testenv.Command(t, os.Args[0], "-test.run=^"+t.Name()+"$")
 	cmd.Env = append(os.Environ(), "PONT_DEATH_HELPER=1", "GO_DSIM_SEED=42")
 	cmd.ExtraFiles = []*os.File{write}
 	cmd.Stderr = os.Stderr

@@ -24,9 +24,28 @@ func TestHeldOutPolicies(t *testing.T) {
 	if os.Getenv("PONT_HELD_OUT") != "1" {
 		t.Skip("set PONT_HELD_OUT=1 to run release evaluation")
 	}
+	comparePolicies(t, 1009, 1, 24)
+}
+
+// Compare time and search depth at equal budgets, then spend the
+// throughput gain on additional trials. Use separate seeds from the
+// experiments that motivated the round-size limit.
+func TestHeldOutCooperative(t *testing.T) {
+	if os.Getenv("PONT_HELD_OUT") != "1" {
+		t.Skip("set PONT_HELD_OUT=1 to run release evaluation")
+	}
+	for _, tc := range []struct{ workers, trials int }{{1, 24}, {24, 24}, {24, 48}} {
+		t.Run(fmt.Sprintf("workers%d/trials%d", tc.workers, tc.trials), func(t *testing.T) {
+			comparePolicies(t, 5201, tc.workers, tc.trials)
+		})
+	}
+}
+
+func comparePolicies(t *testing.T, first uint64, workers, trials int) {
+	t.Setenv("PONT_WORKERS", fmt.Sprint(workers))
 	t.Setenv("PONT_OPERATION", "campaign")
 	t.Setenv("PONT_FANOUT", "0")
-	t.Setenv("PONT_TRIALS", "24")
+	t.Setenv("PONT_TRIALS", fmt.Sprint(trials))
 	t.Setenv("PONT_CAMPAIGN_WALL", "2s")
 	t.Setenv("PONT_CHECKPOINT_KIB", "0")
 	type totals struct {
@@ -38,7 +57,7 @@ func TestHeldOutPolicies(t *testing.T) {
 			for _, mode := range []string{"uniform", "coverage", "hints", "ucb", "mixed", "fifo", "linucb", "auto"} {
 				t.Setenv("PONT_POLICY", mode)
 				var total totals
-				for seed := uint64(1009); seed <= 1024; seed++ {
+				for seed := first; seed < first+16; seed++ {
 					sites := rand.New(rand.NewPCG(seed, 9)).Perm(7)
 					target := slices.Clone(sites[:width])
 					slices.Sort(target)
@@ -83,7 +102,8 @@ func TestHeldOutPolicies(t *testing.T) {
 							t.Fatal(err)
 						}
 						// An incomplete arm would bias the paired comparison.
-						if s.Seed != seed || s.Policy != mode || s.Fanout != 0 || s.Trials != 24 ||
+						if s.Seed != seed || s.Policy != mode || s.Fanout != 0 || s.Trials != trials ||
+							s.Workers != workers || s.PeakInFlight < min(2, workers) || s.PeakInFlight > workers ||
 							s.WallLimitReached || s.Unreachable != 0 || s.DistinctFailures > 1 {
 							t.Fatal(s)
 						}

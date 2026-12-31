@@ -18,7 +18,8 @@ import (
 )
 
 // Limits apply to a checkpoint and its descendants. Processes includes
-// the checkpoint but excludes the controller. AddressSpace is an absolute
+// the checkpoint but excludes the controller. A cooperative campaign
+// needs one process per worker plus the frozen root. AddressSpace is an absolute
 // Linux RLIMIT_AS in bytes, including inherited virtual mappings.
 type Limits struct {
 	Timeout      time.Duration
@@ -39,15 +40,18 @@ func pidfd(pid int) (int, syscall.Errno) {
 	return int(fd), e
 }
 
-func (l *Limits) check(growth uint64) error {
+func (l *Limits) check(growth uint64, workers int) error {
 	if l.Timeout == 0 {
 		l.Timeout = 10 * time.Second
 	}
 	if l.Processes == 0 {
-		l.Processes = 3
+		l.Processes = max(3, workers+1)
 	}
-	if l.Timeout < time.Millisecond || l.Timeout > 24*time.Hour || l.Processes < 2 || l.Processes > 3 {
+	if l.Timeout < time.Millisecond || l.Timeout > 24*time.Hour || l.Processes < 2 || l.Processes > MaxWorkers+1 {
 		return errors.New("explore: invalid checkpoint limits")
+	}
+	if l.Processes < workers+1 {
+		return fmt.Errorf("explore: %d workers and their checkpoint exceed process limit %d", workers, l.Processes)
 	}
 	fd, e := pidfd(syscall.Getpid())
 	if e != 0 {
@@ -177,7 +181,9 @@ var errLost = errors.New("explore: promoted checkpoint lost")
 // Linux exposes all existing writable shared maps, even those registered
 // through a package other than syscall. Only our control mailboxes may
 // be shared. The controller serializes Freeze and Close.
-var mailboxes = map[int]uintptr{}
+type mapping struct{ start, size uintptr }
+
+var mailboxes = map[int]mapping{}
 
 func checkResources() error {
 	threads, err := os.ReadDir("/proc/self/task")
@@ -191,8 +197,6 @@ func checkResources() error {
 	if err != nil {
 		return err
 	}
-	pageMask := uintptr(os.Getpagesize() - 1)
-	mappingSize := (unsafe.Sizeof(mailbox{}) + pageMask) &^ pageMask
 	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 || !strings.HasSuffix(fields[1], "s") || !strings.Contains(fields[1], "w") {
@@ -202,8 +206,8 @@ func checkResources() error {
 		addr, _ := strconv.ParseUint(lo, 16, 64)
 		end, _ := strconv.ParseUint(hi, 16, 64)
 		known := false
-		for _, start := range mailboxes {
-			if uint64(start) == addr && end-addr == uint64(mappingSize) {
+		for _, m := range mailboxes {
+			if uint64(m.start) == addr && end-addr == uint64(m.size) {
 				known = true
 				break
 			}
@@ -221,7 +225,7 @@ func checkResources() error {
 		if err != nil {
 			return err
 		}
-		if n < 3 || mailboxes[n] != 0 {
+		if n < 3 || mailboxes[n].start != 0 {
 			continue
 		}
 		name, err := os.Readlink("/proc/self/fd/" + entry.Name())

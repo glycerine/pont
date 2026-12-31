@@ -23,7 +23,7 @@ import (
 )
 
 type campaignOptions struct {
-	jobs           int
+	jobs, workers  int
 	resume, inputs string
 	dbPath         string
 	journal        *batchJournal
@@ -50,8 +50,20 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 	if options.jobs < 1 || options.jobs > 256 {
 		return errors.New("-jobs must be between 1 and 256")
 	}
-	if op != "campaign" && (options.jobs > 1 || options.resume != "") {
-		return errors.New("-jobs and -resume apply to campaigns only")
+	if options.workers == 0 {
+		options.workers = 1
+	}
+	if options.workers < 1 || options.workers > explore.MaxWorkers {
+		return fmt.Errorf("-workers must be between 1 and %d", explore.MaxWorkers)
+	}
+	if options.workers > 1 && options.checkpointKiB != 0 {
+		return errors.New("-workers greater than one requires -checkpoint-kib 0")
+	}
+	if options.jobs*options.workers > 256 {
+		return errors.New("-jobs times -workers must not exceed 256")
+	}
+	if op != "campaign" && (options.jobs > 1 || options.workers > 1 || options.resume != "") {
+		return errors.New("-jobs, -workers and -resume apply to campaigns only")
 	}
 	if binary == "" {
 		return errors.New("supply -bin with a Pont test executable")
@@ -126,7 +138,7 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 		options.build = fmt.Sprintf("%x", sum)
 	}
 	if op == "campaign" || op == "record" {
-		names, err := listTests(binary, pattern, seed, timeout, options.policy)
+		names, err := listTests(binary, pattern, seed, timeout, options.policy, options.workers)
 		if err != nil {
 			return err
 		}
@@ -213,7 +225,7 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 				return errors.New("archive predates test discovery, supply -run with its test name")
 			}
 		} else if pattern != "" {
-			names, err := listTests(binary, pattern, a.Seed, timeout, "")
+			names, err := listTests(binary, pattern, a.Seed, timeout, "", 1)
 			if err != nil {
 				return err
 			}
@@ -261,7 +273,7 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 		wall = options.wall.String()
 	}
 	cmd.Env = append(os.Environ(),
-		"PONT_TRACE_CHUNKS=1",
+		"PONT_TRACE_CHUNKS=1", "PONT_WORKERS="+strconv.Itoa(options.workers),
 		"PONT_MAX_SQUEEZE="+strconv.Itoa(options.maxSqueeze), "PONT_ROTATION="+options.rotation,
 		"PONT_LEARNING_BUILD="+options.build,
 		"PONT_TEST="+test, "PONT_RUN="+pattern, "PONT_EXPLICIT="+explicit, "PONT_LIST_TESTS=0",
@@ -335,12 +347,15 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 			return err
 		}
 		var identity struct {
-			Trials int
-			Seed   uint64
-			Policy string
+			Trials, Workers, PeakInFlight, Rounds int
+			Seed                                  uint64
+			Policy                                string
 		}
 		if json.Unmarshal(stats, &identity) != nil || identity.Trials < 1 {
 			return errors.New("invalid campaign report")
+		}
+		if options.workers > 1 && (identity.Workers != options.workers || identity.PeakInFlight < 1 || identity.PeakInFlight > options.workers || identity.Rounds < 1 || identity.Rounds > identity.Trials) {
+			return errors.New("workload did not confirm cooperative exploration")
 		}
 		// Legacy reports omit the policy and can use a workload-specific
 		// seed. Only journal results that match the batch identity.
@@ -385,7 +400,7 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 
 var validTest = regexp.MustCompile(`^Test[\p{L}\p{Nd}_]*$`)
 
-func listTests(binary, pattern string, seed uint64, timeout time.Duration, policy string) ([]string, error) {
+func listTests(binary, pattern string, seed uint64, timeout time.Duration, policy string, workers int) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "-test.list=^Test", "-test.run="+pattern)
@@ -405,6 +420,9 @@ func listTests(binary, pattern string, seed uint64, timeout time.Duration, polic
 	}
 	if (policy == "auto" || policy == "linucb") && !strings.HasPrefix(trailer, "PONT_AUTO_POLICY_V1\n") {
 		return nil, fmt.Errorf("test binary lacks -policy %s: rebuild it with the current Pont go test -c or use -policy mixed", policy)
+	}
+	if workers > 1 && !strings.Contains(trailer, "\nPONT_WORKERS_V1\n") {
+		return nil, errors.New("test binary lacks -workers: rebuild it with the current Pont go test -c")
 	}
 	names := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
 	for _, name := range names {

@@ -26,6 +26,7 @@ type campaignTrial struct {
 }
 
 type costStats struct {
+	Workers, PeakInFlight, Rounds                                int
 	SqueezedTrials, SchedulerSwaps, MaxSwaps, MaxSqueezeDuration int
 	MaxSqueeze                                                   int
 	Rotation                                                     string `json:",omitempty"`
@@ -157,8 +158,8 @@ func (p *retention) endGroup(c *Checkpoint) error {
 	return c.release()
 }
 
-func (p *retention) prepare(c *Checkpoint, pending []campaignTrial) error {
-	if c.cache != nil && p.active.matches(pending[0]) {
+func (p *retention) prepare(c *Checkpoint, first campaignTrial, pending []campaignTrial) error {
+	if c.cache != nil && p.active.matches(first) {
 		return nil
 	}
 	if err := p.endGroup(c); err != nil {
@@ -172,8 +173,11 @@ func (p *retention) prepare(c *Checkpoint, pending []campaignTrial) error {
 	var best pricedBoundary
 	var gain int64
 	for _, candidate := range p.candidates {
-		count := 0
-		for _, q := range pending[:min(32, len(pending))] {
+		if !candidate.matches(first) {
+			continue
+		}
+		count := 1
+		for _, q := range pending[:min(31, len(pending))] {
 			if !candidate.matches(q) {
 				break
 			}

@@ -4,6 +4,8 @@ Start with the [user guide](DST_USER_GUIDE.md) to run the cache
 example, instrument a simulation, inspect policy selection and reproduce a
 finding. The [implementation plan](#implementation-plan) tracks the
 six original milestones and [follow-up experiments](#follow-up-experiments).
+See [cooperative exploration](#cooperative-exploration-of-one-test) for
+the process design and single-test scaling measurements.
 The experiment results and original design discussion provide background.
 
 ## Cost-based promotion and policy qualification
@@ -35,7 +37,7 @@ The command prints a campaign summary and lists incomplete tests. It saves
 the full report with finding IDs in `dst.out.json` in the current directory.
 Use `-report FILE` to change the path. Scripts that read finding IDs from
 stdout should pass `-ids`, which sends the summary to stderr. The `-wall` flag
-limits elapsed search time between trials. The `-timeout` flag covers the
+limits elapsed search time between trials or cooperative rounds. The `-timeout` flag covers the
 whole workload process. Metrics include trials, promotions, actual reuses, evictions,
 peak retained private dirty KiB, worker minor faults, peak worker RSS,
 distinct failure signatures, first-failure trial and elapsed time, and
@@ -304,7 +306,7 @@ replays of each distinct failure per campaign.
 ```sh
 export GOROOT="$(pwd -P)" CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
-PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOut(Policies|Quanta|Guidance|Training|Rotation)$' testing/explore
+PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOut(Policies|Cooperative|Quanta|Guidance|Training|Rotation)$' testing/explore
 go test -run '^$' -bench '^BenchmarkCostCampaign$' -benchtime=5x -count=3 testing/explore
 PONT_CHECKPOINT_SOAK=30m go test -count=1 -v -timeout=32m -run '^TestCheckpointSoak$' testing/explore
 python3 misc/dst/evaluate.py --tube "$RPC25519" --output /tmp/pont-evaluation
@@ -1067,7 +1069,8 @@ a real component, with no full cluster, network or persistent storage.
 * Freeze forces a GC before the snapshot, which can run other goroutines.
   Take it at an explicit protocol boundary. The original process controls
   the search. Its own simulation can continue independently.
-* A checkpoint child waits on a socket and forks one worker per request.
+* A checkpoint child waits on a socket and forks a worker for each plan.
+  A cooperative request carries a whole round of plans.
   It uses raw blocking syscalls to avoid scheduling the saved goroutines.
   The runtime masks signals around fork, restores the stack guard and mask
   on both sides, updates the child thread ID and rebuilds the worker poller.
@@ -1162,6 +1165,13 @@ exports and 26 repeated-failover probes. The concurrent one-hour
 controller run made 1,423,153 promotions and deliberately killed 109,474
 checkpoints. The executable hashes checked out. This run preceded
 the additional scavenger change described below.
+
+After the GC pacing and interface cache fixes, the one-hour run passed
+173 cycles in 3,603 seconds, including 8,304 RPC trials, 173 verified
+Greenpack exports and 22 failover probes. The checkpoint soak made
+1,494,833 promotions and deliberately killed 114,988 checkpoints.
+All five held-out suites and all six executable hashes passed. This
+run preceded the YogaDB v0.27.5 update and cooperative exploration.
 
 The eight-policy [external evaluation](misc/dst/evaluate.py) completed
 both paired runs on seeds 3001–3004 with the revised GC and matching
@@ -1481,10 +1491,149 @@ In a private copy we used `time.Now().UnixNano()` there and kept the
 tests in bubbles. Across the two clock tests and three key-value
 tests, 86 fresh recordings produced one byte-identical archive per
 test. All 86 replays passed with different temporary paths and up to
-16 KiB of environment padding. These are controlled experiments.
+16 KiB of environment padding. We repeated the 86 recordings and
+86 replays with the published YogaDB v0.27.5 linked into both Tube
+and the runner. Each test again produced one unique archive and all
+replays passed. These are controlled experiments.
 The 379-test runs used Tube `6ce748c4` and its original YogaDB v0.27.2
 dependency. Upgrading a checkout alone will not change a test executable
 that still links the old module.
+
+### Cooperative exploration of one test
+
+Use [`-workers N`](DST_USER_GUIDE.md#use-several-cores-for-one-test)
+to share a campaign across cores. The [runner](misc/dst/runner.go)
+checks the workload protocol before starting. The
+[allocator](src/testing/explore/controller_linux.go) owns all decisions.
+The [supervisor](src/testing/explore/pool_linux.go) owns all trial forks.
+
+The coordinator never supplies a trial heap after it starts learning.
+Only process supervision runs in the parked root.
+
+```text
+dst                             owns YogaDB and the batch journal
+  └─ test process               setup, then campaign coordinator
+       └─ frozen root           one snapshot, raw Linux supervision
+            ├─ trial            private copy, one writable report slot
+            ├─ trial
+            └─ ...
+```
+
+Freeze prepares transport, collects garbage and forks the root **once**.
+The automatic harness resolves whether the test supplies its own
+checkpoint before loading training or allocating a policy. An explicit
+test discards the probe and freezes after its own setup. All cores
+share that setup. An ordinary test still runs its body on every trial.
+The coordinator is the trials' grandparent. The root never runs a
+trial callback, enters the scheduler, scores a plan, reads
+training, decodes reports or opens the database. A pool of independently
+initialized test executables would repeat setup and could freeze different
+heaps. Forking again from a busy coordinator would also copy the history
+of earlier trials into later ones.
+
+One socket transfers ownership of a demand-paged array of page-aligned
+pointer-free mailboxes. The coordinator sends the number of plans and
+waits for one acknowledgment. The root uses Linux `MADV_DONTFORK`
+to exclude the array from inheritance,
+temporarily enabling only the assigned slot for each fork. A child closes
+supervision descriptors before entering the simulation. The root uses
+pidfds, real deadlines and `wait4`, refilling each vacancy from the common
+batch. There are no private backlogs to steal from. Failure of supervision
+invalidates the batch. A worker crash or deadline is a trial result.
+The existing parent-death chain extends to every child.
+
+A single seeded allocator uses the existing canonical expansion per
+quantum. It reserves each branch by removing it from the queue exactly
+once. All baselines precede descendants. A round can reserve up to
+twice the worker count so fast cores can take more work. Pending
+selections count as visits and earn no speculative rewards.
+The controller commits in reservation order, including unreachable
+alternatives. It updates coverage, guidance, the selecting strategy,
+parent credit and the shared model before selecting the next round.
+Completion order cannot choose a plan or assign novelty. Width can
+change the search and belongs in the resume identity. Each finding still
+contains a complete root-relative plan and replays with a single worker.
+
+The default is still one worker. Prefix promotion requires that mode.
+A retained suffix owns the root socket and shares a report buffer with
+its children. Mixing that protocol with a batch would violate ownership.
+The runner rejects that combination. Wall time is checked between
+rounds. The outer test deadline and trial budget cover the whole test.
+
+#### What the worker limit changes
+
+The [isolation tests](src/testing/explore/pool_linux_test.go) change the
+controller heap between rounds, verify the parent PID and the one
+inherited slot in `/proc/self/maps`, and block the first of two workers
+until the third plan runs. They also check timeout, crash, reuse,
+duplicate plans, process caps, loss of the supervisor and reversed
+completion order. The [death test](src/testing/explore/orphan_linux_test.go)
+kills a controller with two live children of its root. The [runner
+test](misc/dst/learning_test.go) combines ordinary and explicit tests,
+warm learning, `-jobs`, `-workers`, YogaDB and serial replay. The
+cooperative tests, a two-job, two-worker batch, resume and serial
+replay also passed in a full-system Linux/arm64 guest with 4 KiB pages.
+
+On Linux/amd64, Tube at `f338d717` with YogaDB v0.27.5 ran
+`TestPar_live_recovering_leader_crosses_partition_and_reconfiguration`
+with `-tags=synctest -covermode=atomic -coverpkg=.`, seed 42,
+`-policy fifo -fresh -trials 48 -max-squeeze 4 -timeout 6m`.
+These single measurements on a shared host use the controller's
+`WallNS`. All three runs had 23 swaps, 38,950 compute yields, 5,656
+coverage points, zero unreachable alternatives and zero findings.
+
+| Worker limit | Peak in flight | Rounds | Search seconds | Speedup |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | 48 | 126.55 | 1.00× |
+| 4 | 4 | 7 | 34.72 | 3.64× |
+| 24 | 24 | 2 | 8.85 | 14.31× |
+
+The [adaptive example](DST_USER_GUIDE.md#use-several-cores-for-one-test)
+with `-fresh` ran twice in 20.57 and 20.75 seconds. Both reached 24 in
+flight and matched on every non-cost field, including 100 trials, seven
+rounds, 84 swaps, 70 combined trials, 205,050 compute yields and zero
+findings. One worker alone peaked near 572 MiB. These measurements
+establish throughput and repeatability on this fixture.
+
+#### Why feedback rounds are bounded
+
+The first implementation could spend all remaining trials on siblings.
+With a 24-trial budget and a 24-worker limit it missed every planted
+three-stage failure in the [policy experiment](src/testing/explore/heldout_linux_test.go).
+All the plans had been selected before a two-stage plan could produce
+a three-stage child. Now, after the baselines, policies other than FIFO
+limit a round to a quarter of the original non-baseline budget, rounded
+down with a minimum of two slots. The remaining trial budget, available
+plans and twice the worker count still bound every round. This leaves
+room for several updates even on a wide machine. FIFO keeps its full
+width because reward does not affect its order.
+
+To check this change on different inputs, we used seeds 5201–5216,
+three hint conditions and eight policies. Each cell below counts solved
+campaigns out of 384. The original round sizing was measured separately.
+The [release experiment](src/testing/explore/heldout_linux_test.go)
+repeats the other three configurations and replays a finding for every
+successful campaign.
+
+| Worker limit | Trial budget | Round sizing | Two stages | Three stages |
+|---:|---:|---|---:|---:|
+| 1 | 24 | Serial | 272 | 153 |
+| 24 | 24 | Original | 312 | 0 |
+| 24 | 24 | Bounded | 295 | 85 |
+| 24 | 48 | Bounded | 377 | 250 |
+
+At the same 24-trial budget the bounded search still missed deeper
+bugs that serial execution found. Across all 768 campaigns, the serial
+run took 24.61 seconds and the bounded run took 12.17 seconds. Doubling
+the budget to 48 trials took 22.25 seconds and found more bugs of both
+depths than the serial run. These are single timings for the synthetic
+fixture. To reproduce the current comparison, run from the Pont checkout
+with the built toolchain.
+
+```bash
+PONT_HELD_OUT=1 CGO_ENABLED=0 ./bin/go test -count=1 -v \
+  -run '^TestHeldOutCooperative$' -timeout 10m testing/explore
+```
 
 <details>
 <summary>Original acceptance criteria for the six milestones</summary>

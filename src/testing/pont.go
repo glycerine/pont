@@ -36,6 +36,7 @@ func (m *M) pontList() bool {
 	fmt.Println("PONT_TESTS_END")
 	// Outside the test list so older runners still parse the same names.
 	fmt.Println("PONT_AUTO_POLICY_V1")
+	fmt.Println("PONT_WORKERS_V1")
 	m.exitCode = 0
 	return true
 }
