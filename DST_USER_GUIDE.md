@@ -1003,6 +1003,35 @@ including large read-only mappings. Both respect the host limit. This
 caps virtual address space without reserving that much physical memory.
 Include existing mappings when setting a limit yourself.
 
+### Garbage collection during exploration
+
+`Freeze` forces garbage collection before the checkpoint fork, including
+when replaying. Two fresh processes can still have different live objects
+in the test harness. Inside a forked worker, Pont therefore schedules
+automatic collections by the amount of allocation work since the
+checkpoint. The normal Go heap growth percentage continues to apply
+outside exploration.
+
+Within each dispatch of an application goroutine, Pont rounds the sum
+of requested bytes up to 4 KiB units. With `GOGC=100` the interval starts
+at 32 MiB of charges. For large buffers it grows to eight times the
+largest individual request, rounded in those units, up to 256 MiB.
+For example, one 8 MiB request raises the interval to 64 MiB. This
+avoids repeatedly scanning a large simulation during setup. The worker
+counts allocations even in a loop with no handoffs. A promoted checkpoint
+preserves the partially used interval. Changing the schedule can change
+which goroutines allocate and when a collection is due.
+
+Use `GOGC=50` for half the interval or `GOGC=200` for twice the interval.
+The minimum is one unit. Changing the percentage with
+`debug.SetGCPercent` starts a new budget. `GOGC=off` disables periodic collection.
+Explicit `runtime.GC()` calls and a configured `GOMEMLIMIT` can still
+cause collections. Leave headroom under the memory limit for repeatable
+comparisons. A collection forced by memory pressure still depends on
+actual memory use. Keep these settings unchanged for replay.
+The worker still reports the Go heap goal in `runtime.MemStats.NextGC`.
+Use `NumGC` to check when a collection actually happened.
+
 ### When to mark a boundary
 
 Place `Boundary()` after substantial repeated work, such as restoring a

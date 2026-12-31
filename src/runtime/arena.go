@@ -85,6 +85,7 @@ package runtime
 import (
 	"internal/abi"
 	"internal/goarch"
+	"internal/goexperiment"
 	"internal/runtime/atomic"
 	"internal/runtime/math"
 	"internal/runtime/sys"
@@ -737,6 +738,9 @@ func bswapIfBigEndian(x uintptr) uintptr {
 func newUserArenaChunk() (unsafe.Pointer, *mspan) {
 	if gcphase == _GCmarktermination {
 		throw("newUserArenaChunk called with gcphase == _GCmarktermination")
+	}
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(userArenaChunkBytes)
 	}
 
 	// Deduct assist credit. Because user arena chunks are modeled as one

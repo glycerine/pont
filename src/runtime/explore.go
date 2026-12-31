@@ -21,6 +21,61 @@ var exploration struct {
 	target          uint64
 	remaining       uint32 // inherited by suffix workers across a parked boundary
 	yields          uint64
+	gc              exploreGCClock
+}
+
+// Workers inherit a zero clock from the root or the exact clock of a
+// promoted prefix. Pausing a worker must preserve both counters.
+type exploreGCClock struct {
+	spare uintptr // unused part of this dispatch's last charge
+	units uint64
+	base  uint64 // interval in units at GOGC=100
+	due   bool
+}
+
+// Charge allocation requests before consulting the allocator. Span
+// refills, tiny-object packing and the amount of live data inherited
+// from the harness can differ between recording and replay. Round each
+// allocating dispatch up to 4 KiB units so small bookkeeping differences
+// within a unit don't shift every subsequent collection. A computation
+// without a handoff continues charging as it allocates.
+//
+// At GOGC=100 allow 32 MiB of charges, or eight times the largest
+// individual request up to 256 MiB. This avoids rescanning a large
+// simulation on nearly every buffer allocation. A request crossing
+// several intervals needs just one collection. Keep the remainder.
+// A GC deferred by a runtime lock stays due until gcStart commits to
+// a cycle. The memory limit is checked independently.
+func exploreAlloc(size uintptr) {
+	if gcphase != _GCoff || getg() == getg().m.g0 || size == 0 {
+		return
+	}
+	p := &exploration.gc
+	if size <= p.spare {
+		p.spare -= size
+		if !p.due {
+			return
+		}
+	} else {
+		percent := gcController.gcPercent.Load()
+		if percent < 0 {
+			return
+		}
+		const unit = 4096
+		n := size - p.spare
+		p.spare = -n & (unit - 1)
+		p.units += uint64((n-1)/unit + 1)
+		const minUnits, maxUnits = (32 << 20) / unit, (256 << 20) / unit
+		p.base = max(p.base, minUnits, min(maxUnits, uint64((size-1)/unit+1)*8))
+		interval := max(uint64(1), p.base*uint64(percent)/100)
+		if p.units >= interval {
+			p.units %= interval
+			p.due = true
+		}
+	}
+	if p.due {
+		gcStart(gcTrigger{kind: gcTriggerHeap})
+	}
 }
 
 //go:linkname exploreSchedule testing/explore.schedule

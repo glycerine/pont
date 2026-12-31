@@ -134,6 +134,7 @@ import (
 	"internal/goexperiment"
 	"internal/runtime/atomic"
 	"internal/runtime/gc"
+	"internal/runtime/math"
 	"unsafe"
 )
 
@@ -726,6 +727,15 @@ func (t gcTrigger) test() bool {
 	}
 	switch t.kind {
 	case gcTriggerHeap:
+		if goexperiment.Onethread && exploration.choices != nil {
+			if exploration.gc.due && gcController.gcPercent.Load() >= 0 {
+				return true
+			}
+			// Keep the soft memory limit, including with GOGC=off.
+			// The usual percentage goal depends on the inherited heap.
+			return gcController.memoryLimit.Load() != math.MaxInt64 &&
+				gcController.heapLive.Load() >= gcController.memoryLimitHeapGoal()
+		}
 		trigger, _ := gcController.trigger()
 		return gcController.heapLive.Load() >= trigger
 	case gcTriggerTime:
@@ -814,6 +824,9 @@ func gcStart(trigger gcTrigger) {
 	// For stats, check if this GC was forced by the user.
 	// Update it under gcsema to avoid gctrace getting wrong values.
 	work.userForced = trigger.kind == gcTriggerCycle
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploration.gc.due = false
+	}
 
 	trace := traceAcquire()
 	if trace.ok() {

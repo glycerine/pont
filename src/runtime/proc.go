@@ -3571,6 +3571,9 @@ func execute(gp *g, inheritTime bool) {
 		} else {
 			pontHandoffs = 0
 			pontBudget = pontQuantum
+			if exploration.choices != nil && !isSystemGoroutine(gp, false) {
+				exploration.gc.spare = 0
+			}
 		}
 	}
 	gp.syncSafePoint = false // Clear the flag, which may have been set by morestack.
@@ -3690,9 +3693,12 @@ top:
 	}
 
 	// With no sysmon, a runnable CPU loop can prevent us from ever
-	// reaching the idle poll below. Service ready descriptors at the
-	// same cadence as global queue fairness, outside simulation.
-	if goexperiment.Onethread && !simulationScheduling() && pp.schedtick%61 == 0 && netpollinited() && netpollAnyWaiters() {
+	// reaching the idle poll below. A tagged binary also runs ordinary
+	// code outside bubbles. Its queue policy must not starve real
+	// descriptors there. Keep host events out of seeded simulations
+	// and fork workers.
+	if goexperiment.Onethread && !simulationMode && exploration.choices == nil &&
+		pp.schedtick%61 == 0 && netpollinited() && netpollAnyWaiters() {
 		list, delta := netpoll(0)
 		injectglist(&list)
 		netpollAdjustWaiters(delta)

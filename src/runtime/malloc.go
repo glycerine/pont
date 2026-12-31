@@ -1047,6 +1047,12 @@ func mallocgc(size uintptr, typ *_type, needzero bool) unsafe.Pointer {
 		}
 	}
 
+	// Specialized entry points charge their own requests, including
+	// direct compiler calls that bypass mallocgc.
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
+
 	// It's possible for any malloc to trigger sweeping, which may in
 	// turn queue finalizers. Record this dynamic lock edge.
 	// N.B. Compiled away if lockrank experiment is not enabled.

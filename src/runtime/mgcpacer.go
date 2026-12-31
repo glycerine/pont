@@ -1358,6 +1358,11 @@ func setGCPercent(in int32) (out int32) {
 	systemstack(func() {
 		lock(&mheap_.lock)
 		out = gcController.setGCPercent(in)
+		if goexperiment.Onethread && exploration.choices != nil && out != gcController.gcPercent.Load() {
+			// A change of interval starts a new allocation budget. Don't
+			// carry a deferred collection through a period with GC off.
+			exploration.gc = exploreGCClock{}
+		}
 		gcControllerCommit()
 		unlock(&mheap_.lock)
 	})

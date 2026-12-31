@@ -72,6 +72,9 @@ func mallocStub(size uintptr, typ *_type, needzero bool) unsafe.Pointer {
 	var mp *m
 	if !isSlowPath_ {
 		// Fast path.
+		if goexperiment.Onethread && exploration.choices != nil {
+			exploreAlloc(size)
+		}
 
 		// The fast path assumes that GC marking is not running. We
 		// must acquirem to ensure the GC does not start after we

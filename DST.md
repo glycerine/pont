@@ -1153,22 +1153,26 @@ the explorer experimental.
 ### Scope of the evidence
 
 The supported amd64 `all.bash` run passed with the documented
-[single-thread exclusions](#broader-runtime-qualification). ARM64 evidence
-includes [full-system QEMU runs](#linux-on-arm64). The earlier builds
-`b063af3196` and `ae06f2663a` completed hour-long soaks with 333 and 289
-cycles. Two later eight-policy runs stopped after 172 and 134 cycles.
-Both completed the four held-out tests before the interruption. Neither
-completed the final soak checks. These are limits on the results we can
-claim for those builds. No separate runtime audit is scheduled.
+[single-thread exclusions](#broader-runtime-qualification). The new
+batch, replay and reduction checks also passed in a [full-system ARM64
+guest](#linux-on-arm64) with 4 KiB pages. The build containing the five
+follow-ups completed 205 integration cycles in 3,615 seconds, including
+9,840 RPC trials across all eight policies, 205 verified Greenpack
+exports and 26 repeated-failover probes. The concurrent one-hour
+controller run made 1,423,153 promotions and deliberately killed 109,474
+checkpoints. The executable hashes checked out. This run preceded
+the additional scavenger change described below.
 
 The eight-policy [external evaluation](misc/dst/evaluate.py) completed
 both paired runs on seeds 3001–3004 with matching executable manifests.
 Each ran 96 campaigns of 24 trials on RPC, Tube isolation and Tube
 recovery. Fanout six produced 1,745 combined trials, versus zero with
-the default queue. Neither run found a failure. The separate default
-run on seeds 2003–2018 stopped after 350 of 384 campaigns and used a
-different runner binary. Keep it separate from the paired comparison
-and the [earlier five-policy results](#external-workload-results).
+the default queue. Neither run found a failure. A complete replacement
+for the interrupted 16-seed run on seeds 2003–2018 finished all 384
+campaigns and 9,216 trials, with 6,200 scheduler swaps, no failures
+and no unreachable choices. The two paired searches and the longer
+run regenerated identical ledgers and summaries with `--resume`.
+Keep these results separate from the [earlier five-policy results](#external-workload-results).
 
 ### Follow-up experiments
 
@@ -1231,6 +1235,72 @@ runner timeout or unsuccessful replay is inconclusive. A bounded search
 can miss a known defect. Preserve the executable, `BRIEF_DST_SEED` and
 `BRIEF_DST_SECS` for replay.
 
+Extending Brief to its usual **ten simulated seconds** changed the result.
+On the first Pont build, seed 1103 passed its baseline on the pre-fix
+Brief revision. All five search arms
+found an illegal history within four trials. The auto finding reduced to
+one squeeze at decision 44,077. The FIFO and uniform findings reduced to
+individual timer overrides. At seeds 1104–1106 even the original schedule
+failed. All 24 fixed-build campaigns passed. The checker establishes a
+linearizability violation without attributing it to one of the three
+defects fixed together in `2f76eacd`.
+
+Two old-build campaigns on seed 1106 were inconclusive in the first
+comparison. Their baselines failed, but replay saw a different runnable
+queue. The [regression](src/testing/explore/fork_linux_test.go) isolates
+the extra scavenger wake by forcing a GC between the second and third
+of four senders. The [sweep path](src/runtime/mgcsweep.go) now performs
+the scavenger work on the stopped worker's sole P. Scheduling and replay
+still check the complete ordered candidate list. This change keeps the
+scavenger out of a contest even when a collection moves. Ordinary
+processes keep the background wake.
+
+### Reproducing GC schedules
+
+Both recording and replay call `runtime.GC()` immediately before the
+[checkpoint fork](src/testing/explore/fork_linux.go). That removes
+unreachable objects. It leaves live harness data and allocator state
+in the snapshot. For example, changing the policy name can move a
+retained environment string to another allocation size class.
+
+In an instrumented ten-second Brief run at seed 1106, uniform and mixed
+started with 1,131,360 marked bytes, while auto and replay started with
+1,131,352. Both groups had the same initial 4 MiB goal. The eighth
+automatic collection ran at scheduler position 88,772 in one group and
+88,775 in the other. Padding the replay environment by 16 KiB moved it
+to 88,781. The scavenger fix alone restored replay on all 48 Brief
+campaigns but left these collection points different.
+
+Forked workers now use an [allocation clock](src/runtime/explore.go).
+Both generic and [compiler-specialized allocations](src/runtime/malloc_stubs.go)
+charge request sizes. Each dispatch rounds its total up to 4 KiB units.
+The [GC trigger](src/runtime/mgc.go) uses that budget independently of
+the live heap and its percentage goal. The interval starts at 32 MiB,
+scales with large requests up to 256 MiB, then scales by `GOGC`.
+A prefix carries the clock into suffix workers. Explicit collections
+remain possible and a configured memory limit can still force a collection.
+The [worker tests](src/testing/explore/gc_linux_test.go) cover different
+live heaps, promoted prefixes, allocation paths, GC controls and memory
+pressure. Outside exploration, Go retains its regular heap-based goal.
+
+Checking a heap threshold less often still depended on that threshold.
+Counting unrounded allocation bytes moved three collection sites between
+repeat runs. A fixed 32 MiB interval also caused 17 collections per
+worker on the Tube isolation probe. The large-request adjustment reduced
+the cost of rescanning those buffers. See the
+[user guide](DST_USER_GUIDE.md#garbage-collection-during-exploration)
+for the interval rules.
+
+On the revised instrumented build, uniform, mixed, auto, replay and
+replay with 16 KiB of extra environment data agreed on all ten collections.
+The recorded scheduler positions were 62, 1,533, 15,902, 22,915, 50,499,
+59,129, 66,248, 82,170, 92,460 and 100,028. The allocating goroutine,
+choice count and compute yield count also matched at every collection.
+The three searches produced the same baseline finding ID. These are
+measurements for one executable and input. GC positions are diagnostic
+measurements outside the PONT2 stream. Different application allocations,
+dispatches or actual memory pressure can change the collection sequence.
+
 ### Measuring squeezes
 
 The [campaign generator](src/testing/explore/controller_linux.go) counts
@@ -1251,6 +1321,17 @@ plan limit, replay and reduction. A three-sender example needs two swaps.
 The reduced plan represents them as one action at a limit of two or
 higher. [Retention tests](src/testing/explore/cost_linux_test.go) compare
 root runs and reused prefixes.
+
+A paired run of all 379 `rpc_hybrid/tube` tests used the same covered
+binary, FIFO, four jobs, `-fresh -fanout 4 -trials 24 -timeout 3m` and
+squeeze limits of one and four. Both ran 1,936 trials, including 745
+with swaps, and made 1,113 swaps. Both had 25 skips, no runner errors
+and no findings. At the higher limit, 68 tests used a longer action
+and the longest spanned three decisions. Combining adjacent actions
+reduced the count of trials with multiple interventions from 1,280 to
+1,159. The two-second historical comparison also produced the same 27
+positive campaigns with each limit. There is no demonstrated reason
+to increase the default.
 
 ### Short searches across quanta
 

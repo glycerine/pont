@@ -19,6 +19,10 @@ func mallocgcSmallScanNoHeaderSC1(size uintptr, typ *_type, needzero bool) unsaf
 
 	var mp *m
 
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
+
 	mp = acquirem()
 
 	forceSlowPath := debug.malloc || gcBlackenEnabled != 0 || (goexperiment.RuntimeSecret && getg().secret > 0)
@@ -171,6 +175,10 @@ func mallocgcSmallScanNoHeaderSC2(size uintptr, typ *_type, needzero bool) unsaf
 	}
 
 	var mp *m
+
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
 
 	mp = acquirem()
 
@@ -325,6 +333,10 @@ func mallocgcSmallScanNoHeaderSC3(size uintptr, typ *_type, needzero bool) unsaf
 
 	var mp *m
 
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
+
 	mp = acquirem()
 
 	forceSlowPath := debug.malloc || gcBlackenEnabled != 0 || (goexperiment.RuntimeSecret && getg().secret > 0)
@@ -477,6 +489,10 @@ func mallocgcSmallScanNoHeaderSC4(size uintptr, typ *_type, needzero bool) unsaf
 	}
 
 	var mp *m
+
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
 
 	mp = acquirem()
 
@@ -631,6 +647,10 @@ func mallocgcSmallScanNoHeaderSC5(size uintptr, typ *_type, needzero bool) unsaf
 
 	var mp *m
 
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
+
 	mp = acquirem()
 
 	forceSlowPath := debug.malloc || gcBlackenEnabled != 0 || (goexperiment.RuntimeSecret && getg().secret > 0)
@@ -783,6 +803,10 @@ func mallocgcSmallScanNoHeaderSC6(size uintptr, typ *_type, needzero bool) unsaf
 	}
 
 	var mp *m
+
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
 
 	mp = acquirem()
 
@@ -937,6 +961,10 @@ func mallocgcSmallScanNoHeaderSC7(size uintptr, typ *_type, needzero bool) unsaf
 
 	var mp *m
 
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
+
 	mp = acquirem()
 
 	forceSlowPath := debug.malloc || gcBlackenEnabled != 0 || (goexperiment.RuntimeSecret && getg().secret > 0)
@@ -1090,6 +1118,10 @@ func mallocgcTinySC2(size uintptr, typ *_type, needzero bool) unsafe.Pointer {
 
 	var mp *m
 
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
+
 	mp = acquirem()
 
 	forceSlowPath := debug.malloc || gcBlackenEnabled != 0 || (goexperiment.RuntimeSecret && getg().secret > 0)
@@ -1197,6 +1229,10 @@ func mallocgcSmallNoScanSC2(size uintptr, typ *_type, needzero bool) unsafe.Poin
 
 	var mp *m
 
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
+
 	mp = acquirem()
 
 	forceSlowPath := debug.malloc || gcBlackenEnabled != 0 || (goexperiment.RuntimeSecret && getg().secret > 0)
@@ -1295,6 +1331,10 @@ func mallocgcSmallNoScanSC3(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	}
 
 	var mp *m
+
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
 
 	mp = acquirem()
 
@@ -1395,6 +1435,10 @@ func mallocgcSmallNoScanSC4(size uintptr, typ *_type, needzero bool) unsafe.Poin
 
 	var mp *m
 
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
+
 	mp = acquirem()
 
 	forceSlowPath := debug.malloc || gcBlackenEnabled != 0 || (goexperiment.RuntimeSecret && getg().secret > 0)
@@ -1493,6 +1537,10 @@ func mallocgcSmallNoScanSC5(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	}
 
 	var mp *m
+
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
 
 	mp = acquirem()
 
@@ -1593,6 +1641,10 @@ func mallocgcSmallNoScanSC6(size uintptr, typ *_type, needzero bool) unsafe.Poin
 
 	var mp *m
 
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
+
 	mp = acquirem()
 
 	forceSlowPath := debug.malloc || gcBlackenEnabled != 0 || (goexperiment.RuntimeSecret && getg().secret > 0)
@@ -1691,6 +1743,10 @@ func mallocgcSmallNoScanSC7(size uintptr, typ *_type, needzero bool) unsafe.Poin
 	}
 
 	var mp *m
+
+	if goexperiment.Onethread && exploration.choices != nil {
+		exploreAlloc(size)
+	}
 
 	mp = acquirem()
 
