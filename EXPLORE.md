@@ -517,12 +517,14 @@ To test an arm64 build from an amd64 checkout, run these commands from
 the repository root after building Pont.
 
 ```sh
-export GOROOT="$(pwd -P)" GOOS=linux GOARCH=arm64 CGO_ENABLED=0
 out=$(mktemp -d)
 echo "$out"
-"$GOROOT/bin/go" test -c -o "$out/explore.test" testing/explore
 (
-  cd misc/pontexplore
+  set -e
+  export GOROOT="$(pwd -P)" GOOS=linux GOARCH=arm64 CGO_ENABLED=0
+  cd "$GOROOT/src"
+  "$GOROOT/bin/go" test -c -o "$out/explore.test" testing/explore
+  cd "$GOROOT/misc/pontexplore"
   "$GOROOT/bin/go" build -o "$out/pontexplore" .
   "$GOROOT/bin/go" test -c -o "$out/demo.test" ./demo
 )
