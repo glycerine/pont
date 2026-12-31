@@ -1,7 +1,7 @@
 // Copyright 2026 The Pont Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license.
 
-// Command pontexplore manages a local Pont bug corpus.
+// Command dst explores Pont test schedules and manages the local bug corpus.
 package main
 
 import (
@@ -12,7 +12,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/glycerine/pont/pontexplore/bugs"
+	"github.com/glycerine/pont/dst/bugs"
 )
 
 func main() {
@@ -40,7 +40,7 @@ func run() (err error) {
 	flag.Parse()
 	args := flag.Args()
 	if len(args) == 0 {
-		return errors.New("usage: pontexplore [flags] campaign | record FILE | replay ID_OR_FILE | reduce ID_OR_FILE | list | save FILE | inspect ID | export ID FILE | archive ID FILE")
+		return errors.New("usage: dst [flags] campaign | record FILE | replay ID_OR_FILE | reduce ID_OR_FILE | list | save FILE | inspect ID | export ID FILE | archive ID FILE")
 	}
 	s, err := bugs.Open(*db)
 	if err != nil {

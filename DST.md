@@ -1,6 +1,6 @@
-# Fork exploration on pont_only1thread
+# Deterministic simulation testing with `dst`
 
-Start with the [user guide](EXPLORE_USER_GUIDE.md) to run the cache
+Start with the [user guide](DST_USER_GUIDE.md) to run the cache
 example, instrument a simulation, choose a search policy and reproduce a
 finding. This document records design decisions and release experiments.
 
@@ -121,10 +121,10 @@ export PATH="$GOROOT/bin:$PATH"
 PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOut(Policies|Quanta)$' testing/explore
 go test -run '^$' -bench '^BenchmarkCostCampaign$' -benchtime=5x -count=3 testing/explore
 PONT_CHECKPOINT_SOAK=30m go test -count=1 -v -timeout=32m -run '^TestCheckpointSoak$' testing/explore
-python3 misc/pontexplore/evaluate.py --tube "$RPC25519" --output /tmp/pont-evaluation
-python3 misc/pontexplore/evaluate.py --bounded --tube "$RPC25519" --output /tmp/pont-bounded
-python3 misc/pontexplore/evaluate.py --paired-baseline --tube "$RPC25519" --output /tmp/pont-paired
-RPC25519="$RPC25519" misc/pontexplore/release-soak.sh 3600
+python3 misc/dst/evaluate.py --tube "$RPC25519" --output /tmp/pont-evaluation
+python3 misc/dst/evaluate.py --bounded --tube "$RPC25519" --output /tmp/pont-bounded
+python3 misc/dst/evaluate.py --paired-baseline --tube "$RPC25519" --output /tmp/pont-paired
+RPC25519="$RPC25519" misc/dst/release-soak.sh 3600
 ```
 
 The soak runs the Linux matrix and builds its workloads once. It runs
@@ -288,7 +288,7 @@ the partial budget and the count of yields. Replay and reduction restore
 the archived quantum, and replay checks the completed worker's yield
 count in addition to choices and observations.
 
-The [CPU-bound example](EXPLORE_USER_GUIDE.md#explore-a-cpu-bound-operation)
+The [CPU-bound example](DST_USER_GUIDE.md#explore-a-cpu-bound-operation)
 pairs the deliberately faulty `TestBrokenBatch` with `TestBatch`, which
 stages the count privately and publishes it in one atomic store. With
 seed 42, mixed policy and 12 trials available, the coverage build produced
@@ -306,7 +306,7 @@ It cannot establish a preferred policy or universal quantum.
 
 ### Learning the quantum
 
-The [adaptive campaign](EXPLORE_USER_GUIDE.md#learn-the-quantum-and-the-schedule)
+The [adaptive campaign](DST_USER_GUIDE.md#learn-the-quantum-and-the-schedule)
 selects a dispatch budget for each trial. Use `-quanta auto` for
 65,536, 16,384, 4,096, 1,024, 256 and 64 polls, or give an ordered
 list of 2–16 distinct positive uint32 values. The fixed `-quantum`
@@ -425,7 +425,7 @@ A runnable loop prevents synctest virtual time from advancing.
 
 The runner vendors its dependencies for offline builds. When updating
 them, keep `golang.org/x/sys` aligned with `src/go.mod`, then run
-`go mod tidy` and `go mod vendor` in `misc/pontexplore`. Run
+`go mod tidy` and `go mod vendor` in `misc/dst`. Run
 `go test -short cmd/internal/moddeps` from `src` to check the tree.
 
 Build the runner and test executable with this branch of Pont on Linux/amd64
@@ -437,7 +437,7 @@ separate trial budget. The automatic worker runs Go's test lifecycle
 through cleanup, records top-level skips and converts test failure into
 an invariant violation. The archive binds the selected test and any
 subtest filter to its setup. Replay restores both. See the
-[ordinary test guide](EXPLORE_USER_GUIDE.md#explore-an-existing-test-suite).
+[ordinary test guide](DST_USER_GUIDE.md#explore-an-existing-test-suite).
 
 An explicit `Freeze` encountered in the automatic baseline hands control
 back to the original process, which runs the test's own checkpoint
@@ -458,10 +458,10 @@ From the Pont root, the following runs the planted three-decision failure.
 ```sh
 export GOROOT="$(pwd -P)" CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
-cd misc/pontexplore
-go build -o /tmp/pontexplore .
+cd misc/dst
+go build -o /tmp/dst .
 go test -c -o /tmp/ordering.test ./demo
-p=/tmp/pontexplore
+p=/tmp/dst
 "$p" -db ./bugs.db -bin /tmp/ordering.test -run TestOrdering -trials 128 campaign
 "$p" -db ./bugs.db list
 # Set id to an ID in the JSON output.
@@ -524,8 +524,8 @@ echo "$out"
   export GOROOT="$(pwd -P)" GOOS=linux GOARCH=arm64 CGO_ENABLED=0
   cd "$GOROOT/src"
   "$GOROOT/bin/go" test -c -o "$out/explore.test" testing/explore
-  cd "$GOROOT/misc/pontexplore"
-  "$GOROOT/bin/go" build -o "$out/pontexplore" .
+  cd "$GOROOT/misc/dst"
+  "$GOROOT/bin/go" build -o "$out/dst" .
   "$GOROOT/bin/go" test -c -o "$out/demo.test" ./demo
 )
 ```
@@ -535,7 +535,7 @@ Copy those three files to an arm64 Linux machine or a full-system
 
 ```sh
 ./explore.test -test.v -test.timeout=10m
-./pontexplore -db bugs -bin ./demo.test -run '^TestBrokenBatch$' \
+./dst -db bugs -bin ./demo.test -run '^TestBrokenBatch$' \
   -quanta auto -policy mixed -trials 12 campaign
 ```
 

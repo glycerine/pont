@@ -1,6 +1,6 @@
-# Finding concurrency bugs with Pont
+# Finding concurrency bugs with Pont and `dst`
 
-Pont uses an Antithesis-style testing loop with schedule exploration,
+Pont’s `dst` command uses an Antithesis-style testing loop with schedule exploration,
 property checks and reinforcement learning. It can run the same
 simulation thousands of times from a live checkpoint.
 It changes the order of runnable goroutines, ready select cases and tied
@@ -35,10 +35,10 @@ For example, from the Pont repository root, using the Tube package's
 ```bash
 export GOROOT="$(pwd -P)" CGO_ENABLED=0 GO111MODULE=on
 export PATH="$GOROOT/bin:$PATH"
-(cd "$GOROOT/misc/pontexplore" && go install .)
+(cd "$GOROOT/misc/dst" && go install .)
 cd ~/rpc_hybrid/tube
 go test -c -tags=synctest -covermode=atomic -coverpkg=. -o tube.test .
-pontexplore -bin tube.test -db bugs -trials 10 -report suite.json campaign
+dst -bin tube.test -db bugs -trials 10 -report suite.json campaign
 ```
 
 Omit `-run` to explore every top-level test compiled into the binary.
@@ -51,8 +51,8 @@ Use the same regular expressions as `go test -run`. Matching is unanchored
 unless you add anchors. Quote the expression to protect it from the shell.
 
 ```bash
-pontexplore -bin tube.test -db bugs -run '^TestExpBackoff$' campaign
-pontexplore -bin tube.test -db bugs -run 'Election|[Pp]artition' campaign
+dst -bin tube.test -db bugs -run '^TestExpBackoff$' campaign
+dst -bin tube.test -db bugs -run 'Election|[Pp]artition' campaign
 ```
 
 For subtests, `-run '^TestParent$/^case_A$'` runs the parent to discover
@@ -81,8 +81,8 @@ nonzero at the end. A single test retains the original statistics object.
 Keep the exact binary. New archives remember the test and subtest filter.
 
 ```bash
-pontexplore -bin tube.test -db bugs replay "$id"
-pontexplore -bin tube.test -db bugs -trials 20 reduce "$id"
+dst -bin tube.test -db bugs replay "$id"
+dst -bin tube.test -db bugs -trials 20 reduce "$id"
 ```
 
 For one selected test, `record FILE` writes one baseline. For multiple
@@ -102,11 +102,11 @@ export PATH="$GOROOT/bin:$PATH" CGO_ENABLED=0
 go version
 work=$(mktemp -d)
 echo "Run directory $work"
-cd "$GOROOT/misc/pontexplore"
-go build -o "$work/pontexplore" .
+cd "$GOROOT/misc/dst"
+go build -o "$work/dst" .
 go test -c -covermode=atomic -coverpkg=./demo -o "$work/cache.test" ./demo
 
-p="$work/pontexplore"
+p="$work/dst"
 db="$work/bugs"
 cache=(-db "$db" -bin "$work/cache.test" -run TestCacheRefresh)
 
@@ -144,8 +144,8 @@ The defect is a missing version check before publishing.
 Reversing either pair in isolation leaves the cache empty or up to date.
 The search must combine both reversals. The first reversal is a useful
 hint because it creates a stale refresh that could still be discarded.
-[Read the cache implementation](misc/pontexplore/demo/cache.go) and
-[its test harness](misc/pontexplore/demo/workload_test.go).
+[Read the cache implementation](misc/dst/demo/cache.go) and
+[its test harness](misc/dst/demo/workload_test.go).
 
 ## 2. Replay, reduce and retrieve the evidence
 
@@ -185,7 +185,7 @@ compressed archive. The `archive` command extracts those embedded bytes for
 file-based replay. `inspect` omits that large payload. To index a failing
 archive in a separate corpus, run `"$p" -db "$work/second-db" save "$work/bug.pont"`.
 Use the original Greenpack file to retain all metadata including parentage.
-[Greenpack schema](misc/pontexplore/bugs/record.go)
+[Greenpack schema](misc/dst/bugs/record.go)
 
 For a quick look inside a trusted PONT2 archive, print just the scheduling
 changes, choice overrides and events.
@@ -668,7 +668,7 @@ If every policy looks identical, first check whether there were enough
 distinct parents to choose among. Reduce fanout, increase trials, or move
 the snapshot closer to the interesting contest. If hints win only when
 the answer is nearly encoded in the goal, try a weaker precursor and
-deliberately misleading hints. The [release experiments](EXPLORE.md)
+deliberately misleading hints. The [release experiments](DST.md)
 include examples where good hints helped and misleading hints hurt.
 
 ## 7. Set the time, memory and process budgets
@@ -727,7 +727,7 @@ zero using identical seeds and policies. Check `Promotions`, `Resumes`,
 the combined memory usage of the entire campaign. Use `WallNS` for search
 time and a host timer around the command for cold start and storage costs.
 
-In the [release measurements](EXPLORE.md#whole-campaign-measurements),
+In the [release measurements](DST.md#whole-campaign-measurements),
 reusing a prefix that wrote 32 MiB and forced a GC cut median campaign
 time from 738 ms to 226 ms. Across 111 paired RPC campaigns, retention
 saved some page faults but left total search time roughly unchanged.

@@ -23,7 +23,7 @@ go test -count=1 -timeout=2m testing/synctest
 go vet testing/explore
 go test -c -o "$out/explore" testing/explore
 go test -c -o "$out/rpc" ../misc/dsim/{rpc,explore}_test.go
-cd "$GOROOT/misc/pontexplore"
+cd "$GOROOT/misc/dst"
 go test -count=1 -timeout=2m ./...
 go vet ./...
 go build -o "$out/runner" .

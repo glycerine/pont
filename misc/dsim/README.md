@@ -1,6 +1,6 @@
 # Single-thread simulation replay
 
-Pont always uses one OS thread on this branch. See [fork exploration](../../EXPLORE.md) for checkpoint tests.
+Pont always uses one OS thread on this branch. See [fork exploration](../../DST.md) for checkpoint tests.
 
 Start in the fork root. Build from `src` to use the standard library's
 Go version and compatibility defaults.

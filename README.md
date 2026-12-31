@@ -2,10 +2,10 @@
 
 On `pont_only1thread`, Pont always uses one OS thread. Rebuild with
 `(cd src && ./make.bash)` before using this branch. Remove the obsolete
-`-onethread` flag from commands and `GOFLAGS`. The [bug-finding guide](EXPLORE_USER_GUIDE.md)
-walks through schedule exploration, learning policies and replay on
+`-onethread` flag from commands and `GOFLAGS`. The [bug-finding guide](DST_USER_GUIDE.md)
+shows how to use `dst` for schedule exploration, learning policies and replay on
 Linux/amd64 and Linux/arm64.
-See [fork exploration](EXPLORE.md) for the design and measurements.
+See [fork exploration](DST.md) for the design and measurements.
 
 Linux builds default to pure Go. Set `CGO_ENABLED=1` explicitly for a
 native library that calls back only on the original thread. A blocking C
@@ -309,7 +309,7 @@ that were needed.](https://www.polarsignals.com/blog/posts/2024/05/28/mostly-dst
 This branch supports Linux on amd64, arm64 and riscv64, and Darwin on
 amd64 and arm64. The runtime fixes GOMAXPROCS at one and omits sysmon.
 Compiler polls let CPU-bound Go code yield on the sole thread. The
-[explorer quantum](EXPLORE_USER_GUIDE.md#explore-a-cpu-bound-operation)
+[explorer quantum](DST_USER_GUIDE.md#explore-a-cpu-bound-operation)
 controls how often workers expose those scheduling choices.
 A blocking syscall or outbound C call can stall the entire process.
 Use simulated networking for DST. Native libraries can create their own

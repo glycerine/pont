@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glycerine/pont/pontexplore/bugs"
+	"github.com/glycerine/pont/dst/bugs"
 	"testing/explore"
 )
 

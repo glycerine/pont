@@ -1,4 +1,4 @@
-module github.com/glycerine/pont/pontexplore
+module github.com/glycerine/pont/dst
 
 go 1.28
 

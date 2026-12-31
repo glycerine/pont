@@ -52,7 +52,7 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     root = Path(__file__).resolve().parents[2]
-    module = root / "misc/pontexplore"
+    module = root / "misc/dst"
     env = dict(os.environ, GOROOT=str(root), CGO_ENABLED="0")
     go = root / "bin/go"
 

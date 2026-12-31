@@ -13,7 +13,7 @@ import (
 	"testing/explore"
 	"time"
 
-	"github.com/glycerine/pont/pontexplore/bugs"
+	"github.com/glycerine/pont/dst/bugs"
 )
 
 func TestAutomaticSuite(t *testing.T) {

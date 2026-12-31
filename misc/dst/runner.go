@@ -18,7 +18,7 @@ import (
 	"testing/explore"
 	"time"
 
-	"github.com/glycerine/pont/pontexplore/bugs"
+	"github.com/glycerine/pont/dst/bugs"
 )
 
 type campaignOptions struct {
@@ -337,7 +337,7 @@ func (options campaignOptions) runSuite(s *bugs.Store, op, binary, input string,
 // Publish the complete artifact atomically. A failed write must leave the
 // previous report or archive intact.
 func writeOutput(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".pontexplore-*")
+	f, err := os.CreateTemp(filepath.Dir(path), ".dst-*")
 	if err != nil {
 		return err
 	}
