@@ -78,17 +78,21 @@ The [allocator](src/testing/explore/policy_linux.go) credits only the
 strategy that selected a trial. All strategies learn from its observations.
 Parents and quantum queues retain separate totals for coverage, hints and
 combined feedback. Each new arm starts with its own result. The controller
-updates the immediate parent on each child trial. The JSON report records
+updates the immediate parent and can revise earlier actions using
+[discounted credit](#6-reinforcement-learning). The JSON report records
 the requested policy, baseline count and automatic allocation by strategy.
 
 The [contextual bandit](src/testing/explore/linucb_linux.go) uses disjoint
-LinUCB models for squeezes, select overrides and timer overrides. It
+LinUCB models for squeezes, select overrides, timer overrides and named
+faults. The first 16 distinct fault names receive individual models in
+trace order. Further names share a model to bound memory. The controller
 chooses a live quantum with UCB, then scores up to 32 candidates with
 the predicted reward plus one standard uncertainty bonus. Each model
 starts with identity covariance and zero weights. A rank-one update
-learns from each attempted intervention. The 16 coordinates encode a
+learns from each attempted intervention. The 21 coordinates encode a
 constant, depth, quantum, contest position, candidate count, parent
-compute yields, novelty, goal attainment and eight named observations.
+compute yields, novelty, goal attainment, four named observations each
+for `Cover`, `Sometimes` and `State`, and a new `Maximize` record.
 Names are assigned in trace order. Only the parent trace and proposed
 action supply features. Wall time and checkpoint reuse never enter the
 model. Physical checkpoint admission stays with the cost model.
@@ -103,22 +107,22 @@ per case and a separate set of 48 cases.
 
 | Policy | Schedule cases solved / 96 | Mean trial of first failure | Coverage points | Quantum cases solved / 48 |
 |---|---:|---:|---:|---:|
-| Auto | 83 | 12.6 | 664 | 5 |
+| Auto | 83 | 12.5 | 664 | 5 |
 | FIFO | 33 | 13.9 | 672 | — |
 | Uniform | 42 | 13.3 | 654 | 6 |
 | Coverage | 45 | 11.4 | 669 | — |
-| Hints | 54 | 13.3 | 652 | — |
-| UCB | 56 | 11.6 | 587 | 12 |
-| Mixed | 50 | 11.2 | 640 | 14 |
-| LinUCB | 54 | 14.1 | 658 | 13 |
+| Hints | 55 | 13.3 | 657 | — |
+| UCB | 56 | 11.5 | 596 | 12 |
+| Mixed | 49 | 11.2 | 631 | 14 |
+| LinUCB | 56 | 14.4 | 656 | 13 |
 
-Auto solved the most schedule cases. A second run on seeds 6001 through
-6032 with unchanged settings gave auto 152 solves out of 192, LinUCB 134
+Auto solved the most schedule cases. An earlier comparison before
+discounted credit on seeds 6001 through 6032 gave auto 152 solves out of 192, LinUCB 134
 and uniform 63. On the unhinted cases, the summed coverage counts were
 446, 444 and 440 respectively. FIFO reached 448. The automatic policy
 does not guarantee the highest coverage on every workload.
 
-Mixed solved the most quantum cases. Repeating the quantum comparison
+Mixed solved the most quantum cases. An earlier quantum comparison
 on seeds 5001 through 5064 across absent, informative and misleading
 hints gave mixed 54 solves
 out of 192, UCB 47, auto 39, LinUCB 33 and uniform 24. These are small
@@ -134,6 +138,33 @@ campaigns sampled all seven strategies. Across those campaigns, 12
 baselines and 276 selected interventions accounted for the full budget.
 These probes verify allocation on larger workloads. With no failures,
 they cannot rank the strategies by bug detection.
+
+### Developer guidance experiments
+
+`TestHeldOutGuidance` selects three out of eight named drop sites per
+seed. A failure requires all three injections. Each automatic campaign
+starts cold and gets 24 trials. A solve requires a successful replay.
+The release test uses seeds 7001 through 7032. A separate comparison
+used seeds 7201 through 7264, varying rarity and delayed credit independently
+with Go test overlays. For flat rewards, each transition or reached
+goal was worth 0.5. For direct credit, the discount was zero.
+
+| Developer signals | Flat, direct / 64 | Flat, delayed / 64 | Rarity, direct / 64 | Rarity, delayed / 64 |
+|---|---:|---:|---:|---:|
+| None | 15 | 15 | 15 | 15 |
+| Common and useful `Sometimes` goals | 18 | 18 | 25 | 25 |
+| `State` | 55 | 55 | 61 | 61 |
+| `Maximize` | 42 | 42 | 42 | 42 |
+| All three | 54 | 54 | 62 | 62 |
+
+Rarity helped on this synthetic workload. Delayed credit produced no
+additional solves here. In an earlier experiment on seeds 7101 through
+7164, propagating numerical records reduced `Maximize` solves from 46
+to 43. The controller now rewards numerical records immediately only.
+Reducing the weight of a lone `Sometimes` goal also decreased automatic
+schedule solves from 83 to 79 on the seven-stage comparison. Keeping
+full weight until a competing goal or measurement appears restored 83.
+These comparisons do not establish a benefit on real protocol bugs.
 
 ### Earlier five-policy comparison
 
@@ -193,7 +224,7 @@ replays of each distinct failure per campaign.
 ```sh
 export GOROOT="$(pwd -P)" CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
-PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOut(Policies|Quanta)$' testing/explore
+PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOut(Policies|Quanta|Guidance)$' testing/explore
 go test -run '^$' -bench '^BenchmarkCostCampaign$' -benchtime=5x -count=3 testing/explore
 PONT_CHECKPOINT_SOAK=30m go test -count=1 -v -timeout=32m -run '^TestCheckpointSoak$' testing/explore
 python3 misc/dst/evaluate.py --tube "$RPC25519" --output /tmp/pont-evaluation
@@ -683,7 +714,8 @@ if len(base.Choices) > 1 && base.Choices[1].Kind == explore.Timer {
 }
 ```
 
-Index counts both kinds together from zero. Pick indexes the alternatives
+Index counts selects, timer ties and fault gates together from zero.
+Pick indexes the alternatives
 with the seeded winner first. Missing indices, kind mismatches or invalid
 picks return errors. Select recording visits ready cases in seeded poll
 order under the channel locks, skipping nil channels and stale waiters.
@@ -697,7 +729,8 @@ Replay compares contest kind, site, actor, schedule position, ordered
 candidates and pick as well as the existing trace and observations.
 The worker has a separate 1,048,576-word choice buffer. A promoted prefix
 keeps its choice records. SearchTree currently mutates squeezes only.
-Minimize preserves supplied overrides while reducing squeezes.
+Minimize tries removing overrides and reducing squeezes while preserving
+the failure signature.
 
 `explore.Archive{Seed: seed, Setup: fixtureID, Result: r}.MarshalBinary()`
 writes versioned, compressed JSON. Load it with `UnmarshalBinary`,
@@ -1274,7 +1307,7 @@ I would collect several independent forms of novelty.
 
 This is where developer-provided hints become enormously valuable.
 
-For example, a prospective Pont exploration API might allow Tube to express:
+For example, a Tube simulation can use the [guidance API](DST_USER_GUIDE.md#guide-the-search-through-protocol-states).
 
 ```go
 explore.State("leader", leaderID)
@@ -1298,8 +1331,41 @@ We should distinguish state fingerprints from complete snapshots. Two states wit
 **Implementation update.** The [automatic policy](#automatic-policy-selection)
 now includes a contextual bandit for choosing interventions. Logical
 parents compete for trials. Physical checkpoint retention uses measured
-cost. The original proposal below also discusses longer-term learning
-and corpus-wide checkpoint selection, which remain research ideas.
+cost. Learning starts fresh for each top-level test. Persistent learning
+and corpus-wide checkpoint selection remain research ideas.
+
+The [controller](src/testing/explore/policy_linux.go) gives a failure,
+new coverage, interesting state transition or reached goal discounted
+credit along its own path, up to eight earlier interventions. Each
+earlier action keeps the best of its own result and the discounted
+outcomes below it, with a factor of 0.8 per step. A corrected LinUCB
+target changes the weights by the current inverse covariance times
+the original feature vector times the change in reward. The observation
+count and covariance stay fixed. Repeated discoveries cannot create
+additional visits. Policy and quantum totals include direct rewards only.
+
+[Guidance](src/testing/explore/guidance_linux.go) tracks distinct named
+states and per-name transitions within each trace. For transition and
+competing goal rewards on trial t, a signal hit in h previous trials
+earns `0.5 × (t − h) / t`. Each trial counts at most once per signal.
+The [comparison](#developer-guidance-experiments) explains the exceptions
+for numerical progress and lone goals.
+
+The [Buggify example](DST_USER_GUIDE.md#inject-a-simulated-fault-with-buggify)
+adds a developer-specified action to the search. FoundationDB's
+[BUGGIFY](https://github.com/apple/foundationdb/blob/main/flow/include/flow/Buggify.h)
+uses probabilities for site activation and firing. Pont records each
+`explore.Buggify(name)` invocation as a binary choice. The default is
+false and consumes no simulation random draws. Campaigns reserve the
+first available choice slot for the first eligible fault, so a long
+prefix of unrelated selects cannot crowd it out. Faults compete for the
+same trial budget as other interventions.
+
+The runtime records a stable name hash, actor, schedule position and
+pick in the existing replay stream under tag 4. A worker that completes
+normally reports the names of injected faults as `buggify` events.
+LinUCB learns which faults lead to new coverage, reached goals or
+failures. Firing the gate itself earns no credit.
 
 I would start with a relatively simple learning algorithm before introducing neural networks.
 
@@ -1342,8 +1408,6 @@ Rewards could favor:
 - Progress toward developer hints.
 - Invariant violations.
 - Interesting discoveries per unit of execution cost.
-
-Later, we could add longer-term credit assignment so that checkpoints leading indirectly to valuable discoveries receive credit too.
 
 The learning algorithm should live **outside the simulated process**. It can be complex, parallel and adaptive without contaminating the deterministic execution of an individual simulation.
 

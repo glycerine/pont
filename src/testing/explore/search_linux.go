@@ -13,7 +13,10 @@ import (
 )
 
 // Event is an explicit observation in execution order.
-type Event struct{ Kind, Name string }
+type Event struct {
+	Kind, Name string
+	Value      string `json:",omitempty"` // canonical scalar for State and Maximize
+}
 
 // Keep instrumentation inert outside workers, including in the controller.
 var recording bool
@@ -22,21 +25,21 @@ var events []Event
 // Cover records an application-defined coverage point.
 func Cover(name string) {
 	if recording {
-		events = append(events, Event{"cover", name})
+		events = append(events, Event{Kind: "cover", Name: name})
 	}
 }
 
 // Sometimes rewards reaching a goal. Missing a goal is not a failure.
 func Sometimes(name string, ok bool) {
 	if recording && ok {
-		events = append(events, Event{"sometimes", name})
+		events = append(events, Event{Kind: "sometimes", Name: name})
 	}
 }
 
 // Always records a counterexample without interrupting the simulation.
 func Always(name string, ok bool) {
 	if recording && !ok {
-		events = append(events, Event{"failure", name})
+		events = append(events, Event{Kind: "failure", Name: name})
 	}
 }
 
@@ -128,10 +131,11 @@ type feedback struct {
 	seen   map[Event]bool
 	edges  map[[2]uint64]bool
 	blocks map[uint64]bool
+	maxima map[string]string
 }
 
 func newFeedback() feedback {
-	return feedback{make(map[Event]bool), make(map[[2]uint64]bool), make(map[uint64]bool)}
+	return feedback{make(map[Event]bool), make(map[[2]uint64]bool), make(map[uint64]bool), make(map[string]string)}
 }
 func (f feedback) score(r Result) float64 {
 	reward := 0.0
@@ -146,6 +150,13 @@ func (f feedback) score(r Result) float64 {
 	}
 	goal := false
 	for _, e := range r.Events {
+		if e.Kind == "maximize" {
+			if higher(e.Value, f.maxima[e.Name]) {
+				f.maxima[e.Name] = e.Value
+				goal = true
+			}
+			continue
+		}
 		if !f.seen[e] {
 			f.seen[e] = true
 			reward += 0.25

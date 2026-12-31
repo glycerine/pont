@@ -72,6 +72,7 @@ func (options campaignOptions) reportCampaign(results []testResult, ids []string
 func campaignSummary(results []testResult) (string, error) {
 	var completed, skipped, timeouts, findings int
 	var trials, yields, combined, failures uint64
+	var calls, injected, fires uint64
 	allocations := make(map[string]uint64)
 	var incomplete strings.Builder
 	for _, r := range results {
@@ -87,6 +88,7 @@ func campaignSummary(results []testResult) (string, error) {
 		}
 		var s struct {
 			Trials, Skipped, ComputeYields, CombinedTrials, DistinctFailures uint64
+			BuggifyCalls, BuggifyTrials, BuggifyFires                        uint64
 			Policies                                                         []struct {
 				Name   string
 				Trials uint64
@@ -102,6 +104,9 @@ func campaignSummary(results []testResult) (string, error) {
 		trials += s.Trials
 		yields += s.ComputeYields
 		combined += s.CombinedTrials
+		calls += s.BuggifyCalls
+		injected += s.BuggifyTrials
+		fires += s.BuggifyFires
 		failures += s.DistinctFailures
 		for _, p := range s.Policies {
 			if p.Trials > 0 {
@@ -125,6 +130,11 @@ func campaignSummary(results []testResult) (string, error) {
 	row("Completed trials", trials)
 	row("Compute yields", yields)
 	row("Trials with combined interventions", combined)
+	if calls > 0 {
+		row("Buggify calls", calls)
+		row("Trials with injected faults", injected)
+		row("Faults injected", fires)
+	}
 	row("Distinct failures", failures)
 	row("Findings saved", uint64(findings))
 	row("Runner timeouts", uint64(timeouts))

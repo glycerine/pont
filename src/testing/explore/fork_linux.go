@@ -28,6 +28,9 @@ func fork(worker bool) (int, uintptr)
 //go:linkname schedule testing/explore.schedule
 func schedule(log []uint64, used *int, plan [][2]int, position int, choices *branch.Buffer)
 
+//go:linkname buggify testing/explore.buggify
+func buggify(site uint64) bool
+
 // Action delays the head of the local run queue for Duration contested
 // decisions, starting at zero-based Start. The zero value observes FIFO.
 type Action struct{ Start, Duration int }
@@ -353,7 +356,7 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 		return r, errors.New("explore: too many overrides")
 	}
 	for i, o := range overrides {
-		if o.Index < 0 || o.Pick < 0 || (o.Kind != Select && o.Kind != Timer) || i > 0 && overrides[i-1].Index >= o.Index {
+		if o.Index < 0 || o.Pick < 0 || !validChoiceKind(o.Kind) || i > 0 && overrides[i-1].Index >= o.Index {
 			return r, errors.New("explore: invalid choice override")
 		}
 	}
@@ -416,7 +419,7 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 	case b.used < 0:
 		return r, errors.New("explore: scheduler trace buffer exhausted")
 	case x.Used < 0:
-		return r, errors.New("explore: select/timer choice buffer exhausted")
+		return r, errors.New("explore: choice buffer exhausted")
 	case b.size < 0:
 		return r, errors.New("explore: worker report buffer exhausted")
 	}

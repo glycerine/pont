@@ -52,15 +52,24 @@ func TestAutoAllocation(t *testing.T) {
 }
 
 func TestLinUCBContextTransfer(t *testing.T) {
+	for _, kind := range []string{"sometimes", "state"} {
+		t.Run(kind, func(t *testing.T) { checkContextTransfer(t, kind) })
+	}
+}
+
+func checkContextTransfer(t *testing.T, kind string) {
 	a, err := newAllocator("linucb", 42)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := &quantumSearch{stats: quantumStats{Quantum: 1024}}
-	// All parents have the same scalar reward. The identity of the goal
-	// is the only way to tell which intervention will work.
+	// Only the observation identity should identify the useful action.
 	parent := func(goal string) int {
-		a.observe(Result{Events: []Event{{"sometimes", goal}}}, campaignTrial{parent: -1}, s)
+		e := Event{Kind: kind, Name: goal}
+		if kind == "state" {
+			e.Name, e.Value = "phase", goal
+		}
+		a.observe(Result{Events: []Event{e}}, campaignTrial{parent: -1}, s)
 		return len(a.arms) - 1
 	}
 	actions := func(p int) []campaignTrial {
@@ -76,7 +85,7 @@ func TestLinUCBContextTransfer(t *testing.T) {
 			for i, q := range actions(parent(goal)) {
 				var r Result
 				if i == want {
-					r.Events = []Event{{"failure", "found"}}
+					r.Events = []Event{{Kind: "failure", Name: "found"}}
 				}
 				a.observe(r, q, s)
 			}
@@ -104,5 +113,27 @@ func TestLinUCBUpdate(t *testing.T) {
 			t.Fatalf("n=%d score %g, want %g", n, got, want)
 		}
 		m.update(x, 1)
+	}
+}
+
+func TestLinUCBBuggify(t *testing.T) {
+	a, err := newAllocator("linucb", 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &quantumSearch{}
+	choices := []Choice{{Kind: Fault, Site: 11}, {Kind: Fault, Site: 22}}
+	a.observe(Result{Choices: choices}, campaignTrial{parent: -1}, s)
+	var queue []campaignTrial
+	for _, d := range choices {
+		queue = append(queue, campaignTrial{parent: 0, faultSite: d.Site, width: 2,
+			overrides: []Override{{Kind: Fault, Pick: 1}}})
+	}
+	for range 8 {
+		a.observe(Result{Events: []Event{{Kind: "buggify", Name: "slow disk"}}}, queue[0], s)
+		a.observe(Result{Events: []Event{{Kind: "buggify", Name: "lost reply"}, {Kind: "sometimes", Name: "retry"}}}, queue[1], s)
+	}
+	if s.stats.Reward != 4 || a.choose(queue, 1, 0) != 1 {
+		t.Fatal("only the fault leading to a goal should earn reward", s.stats)
 	}
 }

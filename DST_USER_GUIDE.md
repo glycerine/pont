@@ -4,7 +4,8 @@ Pont’s `dst` command uses an Antithesis-style testing loop with schedule explo
 property checks and reinforcement learning. It can run the same
 simulation thousands of times from a live checkpoint.
 It changes the order of runnable goroutines, ready select cases and tied
-virtual timers. You tell it which states are interesting and which outcomes
+virtual timers. It can also inject simulated faults at `Buggify` calls.
+You tell it which states are interesting and which outcomes
 are wrong. It saves failing executions so you can reproduce them in a new
 process.
 
@@ -323,6 +324,9 @@ names that identify the property or state across seeds.
 | `Always(name, ok)` | A failure each time `ok` is false | After the operation that establishes the property, or at a defined observation point |
 | `Sometimes(name, ok)` | A goal each time `ok` is true | Immediately after a rare precursor becomes observable |
 | `Cover(name)` | A named observation every time | At transitions whose first occurrence deserves exploration |
+| `State(name, value)` | A named state and changes in its value | When a replica changes role or enters another recovery phase |
+| `Maximize(name, value)` | An integer measurement to push higher | When replication lag or the number of pending requests changes |
+| `Buggify(name)` | A choice to return true and inject a fault | Where a realistic failure can occur, such as after commit and before sending a reply |
 | `Boundary()` | A possible reusable snapshot | After a costly common prefix and before several alternative continuations |
 
 ### Start with the property
@@ -388,6 +392,91 @@ For compiler coverage, build the workload with `-covermode=atomic` and
 `-coverpkg` targeting the packages under test. Narrow that list if the
 report grows too large. Named coverage works without compiler counters.
 
+### Guide the search through protocol states
+
+Call `State` at the initial observation and again when the property
+changes. For example, a simulated replica can report its role even when
+each change executes exactly the same code.
+
+```go
+explore.State("replica 2 role", role)
+explore.State("partitioned", isolated)
+explore.Maximize("pending requests", len(pending))
+explore.Sometimes("election during recovery", electing && recovering)
+explore.Always("committed entries agree", commitsAgree)
+```
+
+The first two calls describe the state. Within a trial, a change from
+follower to candidate and a change from candidate to follower are distinct
+transitions. The explorer compares consecutive values of the **same name**.
+Use separate names for different replicas. A transition never spans two
+trials. Matching observations never cause a snapshot to be discarded.
+
+Use strings, booleans or integers for `State`. Choose a small vocabulary.
+For example, bucket lag into "caught up", "behind" and "needs snapshot".
+Use `Maximize` for the exact lag if a larger gap is more interesting.
+It accepts signed and unsigned integers, including named integer types.
+The first measurement establishes the record. Only a strictly larger
+value earns another progress reward. If a smaller value is interesting,
+use a signed quantity such as the negative of the distance to a target.
+
+In the JSON report, `States` counts distinct name and value pairs,
+`Transitions` counts directed changes and `Maxima` holds the highest
+values as decimal strings so large integers survive JSON processing.
+Empty fields are omitted. These counts are separate from `CoverPoints`.
+The controller tracks up to 4,096 entries each for states, transitions,
+goal names and measurement names per test. If `GuidanceSaturated` appears,
+reduce the number of distinct names or values. Each call still occupies
+space in the worker report, so avoid recording unchanged values in hot loops.
+
+### Inject a simulated fault with Buggify
+
+Suppose a server increments a counter and the client loses the reply.
+The client retries. Can the server apply the same request twice?
+The [lost-reply demo](misc/dst/demo/workload_test.go) deliberately omits
+deduplication.
+
+```go
+count := 0
+increment := func() { count++ }
+increment()
+explore.State("phase", "committed")
+if explore.Buggify("drop reply after commit") {
+    explore.State("phase", "retry")
+    increment() // client retries the same request
+}
+explore.Maximize("applications", count)
+explore.Always("increment applied once", count == 1)
+```
+
+`Buggify` returns false in ordinary Go tests, outside workers and on the
+baseline. In a campaign, `dst` can make it return true for one particular
+call. Your code supplies the fault. Place the call where the simulated
+environment can lose a message, delay a response or return a transient
+error. Keep the invariant unconditional so it still checks the fault path.
+Use simulated I/O throughout.
+
+With the binary built in section 1, run
+
+```bash
+"$p" -db "$db" -bin "$work/cache.test" -run '^TestLostReply$' \
+  -trials 8 -report "$work/retry.json" campaign
+```
+
+Expect two trials. The baseline passes. The second trial loses the reply
+and violates the invariant. The JSON report shows `BuggifyCalls` of 2,
+`BuggifyTrials` of 1 and `BuggifyFires` of 1. These count calls reached,
+trials with an injection and total injections, respectively. A single
+trial can inject several faults. Look for two states, one transition
+and `"applications": "2"` in `Maxima`. Replay restores the exact decisions.
+Reduction tries removing each injection while preserving the failure.
+
+Use one stable name per fault. Each invocation is a separate decision,
+even in a retry loop. Gate the call on meaningful conditions to avoid
+filling the choice buffer in a hot loop. Firing alone earns no reward.
+Use `Sometimes` to reward a consequence such as a retry overlapping a
+leader change. Use `Always` to check the property that must still hold.
+
 ## 5. Control scheduling compression
 
 Imagine runnable goroutines A, B and C in that order. At an eligible
@@ -402,13 +491,14 @@ the front qualifies. A squeeze duration counts contested decisions.
 Elapsed time, source lines and goroutine creation counts use different
 units. The exact set of later decisions depends on earlier choices.
 
-The engine also explores two other kinds of decisions.
+The engine also explores these choices.
 
 - A **select override** chooses another immediately ready case.
 - A **timer override** changes the winner among timers with the same
   virtual deadline.
+- A **fault override** makes a particular `Buggify` call return true.
 
-To try all three kinds together, use the second example in the same
+To combine scheduling, select and timer changes, use the ordering example in the same
 binary. It needs a particular goroutine order, a select outcome and a
 timer outcome.
 
@@ -547,7 +637,8 @@ generate enough alternatives to fill the entire queue. Check
 
 A positive fanout caps children per trial. Slots are split between
 scheduler and choice alternatives, with unused slots available to the
-other group. Each group samples across the remaining range. Low values
+other group. When a fault is available, the first choice slot goes to
+the first eligible `Buggify` call. Remaining slots sample across the range. Low values
 can miss a specific site. A fanout of one follows a single path and gives
 the policy very little to choose among. Zero uses the full remaining
 queue capacity. With either setting, generation alternates one choice
@@ -579,15 +670,16 @@ if err := c.Replay(r); err != nil { t.Fatal(err) }
 |---|---|
 | `c.Run(explore.Action{Start: 2, Duration: 3})` | Delay the head starting at the third eligible decision for three contests |
 | `c.RunPlan(plan)` | Combine up to 32 ordered, nonoverlapping squeezes. Use `nil` for the baseline |
-| `c.RunChoices(plan, overrides)` | Combine a plan with up to 32 ordered select or timer overrides |
-| `c.SearchChoices(plan, budget)` | Observe the plan and try individual select and timer alternatives |
+| `c.RunChoices(plan, overrides)` | Combine a plan with up to 32 ordered select, timer or fault overrides |
+| `c.SearchChoices(plan, budget)` | Observe the plan and try individual select, timer and fault alternatives |
 | `c.Search(budget)` | Use UCB to allocate progressively longer single squeezes |
 | `c.SearchTree(budget, depth)` | Explore schedule prefixes up to a specified number of squeezes, from 1 to 32 |
 | `c.Minimize(r, budget)` | Greedily reduce a failing result and check root replay |
 | `c.Control(seed, setup)` | Use the command's combined search, replay and reduction protocol |
 
 For a choice override, first inspect `r.Choices` for the **same plan**.
-`Index` counts selects and timer ties together, starting at zero.
+`Index` counts contested selects, timer ties and `Buggify` calls together,
+starting at zero. For `explore.Fault`, pick 0 skips the fault and pick 1 injects it.
 `Pick` indexes that contest's ordered `Candidates`. Zero keeps the
 seeded winner. For the first alternate at contest `i`, use
 `explore.Override{Index: i, Kind: r.Choices[i].Kind, Pick: 1}`.
@@ -651,30 +743,44 @@ shows the allocation test by test.
 | `auto` | Default. Try the seven strategies below and allocate further trials from their results |
 | `fifo` | Use generation order and rotate among active quantum queues |
 | `uniform` | Choose a live queue and a candidate with seeded random sampling |
-| `coverage` | Favor parents whose trials reached new coverage or failed |
-| `hints` | Favor parents whose trials reached `Sometimes` goals or failed |
+| `coverage` | Favor new coverage, new states, rare transitions and failures |
+| `hints` | Favor reached `Sometimes` goals, `Maximize` records and failures |
 | `ucb` | Combine average reward with a bonus for less sampled parents |
 | `mixed` | Alternate greedy and UCB choices using both coverage and hints |
 | `linucb` | Use UCB to choose a quantum and a contextual model to choose an intervention |
 
-**How a trial earns credit.** A new compiler block or new `Cover` name
-earns 0.5 once per trial. Any true `Sometimes` earns 0.5 once per trial,
-even if the goal was reached earlier. A failure earns 1 in total.
-Unreachable attempts earn zero. Automatic selection compares strategies
-using this common reward. When ranking parents, coverage ignores the hint
-bonus and hints ignores the novelty bonus. A parent's average includes its
-own result and each evaluated child. FIFO and uniform ignore reward when
-choosing work.
+**How a trial earns credit.** Each trial takes the strongest signal in
+each of two groups and adds them together.
+
+- Coverage earns up to 0.5 for a new compiler block, `Cover` name,
+  `State` value or a rare state transition.
+- Hints earn up to 0.5 for reaching a `Sometimes` goal or setting a new
+  `Maximize` record.
+
+A failure earns 1 in total. Unreachable attempts earn zero. A lone
+`Sometimes` goal retains full weight. Once another goal or measurement
+has been observed, frequent goals earn less. State transitions always use
+rarity weighting. A signal reached in 6 earlier trials earns
+`0.5 × (1 − 6/10) = 0.2` on trial 10. Repeated hits in one trial count once.
+
+**How earlier decisions learn.** If three interventions lead to a failure,
+the last earns 1. The second can receive 0.8 and the first 0.64. The
+controller looks back up to eight actions and keeps the best discounted
+result for each. A new numerical record earns immediate credit only.
+The policy and quantum totals in the report count direct rewards once.
+FIFO and uniform ignore rewards when choosing work.
 
 **How context helps.** Suppose one test reaches `Sometimes("election", true)`
 and later trials observe `Cover("replica catching up")`. If squeezing a
 goroutine after an election often earns credit, LinUCB can favor a squeeze
 at another parent with that signal. It learns separate predictions for
-squeezes, select overrides and timer overrides. It uses the parent's
+squeezes, select overrides, timer overrides and the first 16 distinct
+fault names. Additional fault names share one model. It uses the parent's
 observations and compute yields, the quantum, plan depth, contest position
 and number of candidates. The first four distinct reached `Sometimes`
-names and first four `Cover` names get individual features in observation
-order. Additional names still contribute to the ordinary reward rules.
+names, first four `Cover` names and first four `State` pairs get individual
+features in observation order. Another feature marks a new `Maximize`
+record. Additional names still contribute to the ordinary reward rules.
 Choose stable names that describe program states. The model learns from
 all attempted interventions, including ones chosen by other strategies.
 
@@ -689,7 +795,8 @@ a particular next schedule.
 
 `Search` and `SearchTree` have their own scoring rules. Each new pair
 of consecutive scheduled actors earns 0.05, each new event earns 0.25,
-and each new compiler block earns 0.1. Any reached goal adds 0.5. A
+and each new compiler block earns 0.1. Reaching a goal or improving a
+`Maximize` record adds 0.5 once per trial. A
 failure earns 1, the cap for each trial.
 
 `Search` allocates work to the starting positions of individual squeezes.
@@ -859,7 +966,7 @@ budget.
 | Symptom | Check |
 |---|---|
 | No findings | Confirm the assertion executed. Check progress with a bounded `Cover` point. Try another seed, smaller fanout or an earlier snapshot |
-| Only one trial | Check for an eligible runnable pair, an immediately contested select or a tied virtual deadline after `Freeze` |
+| Only one trial | Check for an eligible runnable pair, an immediately contested select, a tied virtual deadline or a `Buggify` call after `Freeze` |
 | Few reuses | Check the memory and process budgets, prefix cost and whether the candidate changes anything before the boundary |
 | More IDs than signatures | Different paths can violate the same property. Reduce and compare signatures and events |
 | Replay rejected before execution | Restore the exact test executable, seed, setup, Pont version, `GODEBUG`, `GOGC`, `GOMEMLIMIT`, `GOMAXPROCS` and other deterministic inputs |
@@ -927,7 +1034,7 @@ with the original test executable to verify it.
 | Tests selected, completed and skipped | Of 379 top-level tests, 373 returned statistics. Those 373 include the 25 tests that reported a skip in at least one trial. The remaining six were incomplete. |
 | Completed trials | The 373 completed tests reported 4,232 attempts, including baselines. The budget of 64 was a ceiling per test. In this run 308 tests stopped after one trial. A baseline with no eligible alternatives gives the search nothing to branch on. |
 | Compute yields | Workers yielded at compiler-inserted scheduling checks 1,184,369 times. A yield can resume the same goroutine. It counts as a squeeze opportunity only when eligible goroutines compete to run. |
-| Trials with combined interventions | In 247 trials the search combined at least two changes. These can be goroutine squeezes, select overrides or timer overrides. This row counts trials, so it cannot tell you how many scheduler swaps occurred. |
+| Trials with combined interventions | In 247 trials the search combined at least two changes. These can be goroutine squeezes, select overrides, timer overrides or injected faults. This row counts trials, so it cannot tell you how many scheduler swaps occurred. |
 
 ### What should I retry?
 

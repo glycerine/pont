@@ -37,7 +37,7 @@ func ControlTest(name string, run func() (ok, skipped bool)) (handled bool, err 
 		os.Unsetenv("PONT_TEST")
 		ok, skipped := run()
 		if skipped {
-			events = append(events, Event{"skip", name})
+			events = append(events, Event{Kind: "skip", Name: name})
 		}
 		Always(name, ok)
 	})

@@ -17,11 +17,12 @@ const (
 	DefaultQuantum = 65536 // compiler polls per scheduler dispatch
 	Select         = 1
 	Timer          = 2
+	Fault          = 4 // 3 is reserved for Schedule in the replay stream
 	Header         = 6 // kind, schedule position, site or deadline, actor, winner index, count
 )
 
 type Override struct {
-	Index int // chronological contest, counting both kinds
+	Index int // chronological contest, counting selects, timers and faults
 	Kind  int
 	Pick  int // index into candidates, zero preserves the seeded choice
 }
@@ -69,7 +70,7 @@ func (b *Buffer) Commit(kind, pos int, site, actor uint64, n int) int {
 }
 
 // Schedule is followed by the candidate count, winner and ordered actors.
-// Select and Timer use their existing six-word header (including the tag).
+// Select, Timer and Fault use the six-word choice header (including the tag).
 const Schedule = 3
 
 // Replay is prepared by the controller. The hooks check the same stream

@@ -234,6 +234,17 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		}
 		stats.MaxDepth = max(depth, stats.MaxDepth)
 		policy.observe(r, q, current)
+		fires := 0
+		for _, d := range r.Choices {
+			if d.Kind == Fault {
+				stats.BuggifyCalls++
+				fires += d.Pick
+			}
+		}
+		if fires > 0 {
+			stats.BuggifyTrials++
+			stats.BuggifyFires += fires
+		}
 		current.stats.ComputeYields += r.ComputeYields
 		stats.ComputeYields += r.ComputeYields
 		stats.MinorFaults += r.MinorFaults
@@ -268,10 +279,14 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 	}
 	stats.DistinctFailures = len(failures)
 	stats.CoverPoints = len(policy.blocks) + len(policy.events)
+	stats.States = len(policy.guide.states)
+	stats.Transitions = len(policy.guide.edges)
+	stats.Maxima = policy.guide.maxima
+	stats.GuidanceSaturated = policy.guide.saturated
 	return stats, nil
 }
 
-// extend interleaves select/timer alternatives with scheduler squeezes.
+// extend interleaves select, timer and fault alternatives with scheduler squeezes.
 // Once an override has been made only later overrides are added, so each
 // combination has a unique path. When fanout is set, divide the available
 // slots between kinds and sample across each remaining range.
@@ -288,11 +303,15 @@ func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capac
 		index = q.overrides[n-1].Index + 1
 	}
 	schedules, alternatives := 0, 0
+	firstFault, faultOrdinal := -1, -1
 	if len(q.overrides) == 0 && len(q.plan) < 32 {
 		schedules = max(0, decisions(r.Trace)-start)
 	}
 	if len(q.overrides) < 32 {
-		for _, d := range r.Choices[index:] {
+		for i, d := range r.Choices[index:] {
+			if d.Kind == Fault && firstFault < 0 {
+				firstFault, faultOrdinal = index+i, alternatives
+			}
 			alternatives += len(d.Candidates) - 1
 		}
 	}
@@ -302,22 +321,39 @@ func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capac
 		na = min(alternatives, max((fanout+1)/2, fanout-schedules))
 		ns = min(schedules, fanout-na)
 	}
-	// Visit alternatives by flat ordinal, retaining each contest's Pick.
+	// Reserve the first alternative for an explicit fault, even if a long
+	// prefix of selects would otherwise fill the queue. Sample the rest
+	// by flat ordinal, skipping the reserved candidate exactly once.
+	addChoice := func(i, pick int) {
+		d := r.Choices[i]
+		o := Override{Index: i, Kind: d.Kind, Pick: pick}
+		child := campaignTrial{parent: parent, plan: q.plan, overrides: append(slices.Clone(q.overrides), o),
+			width: len(d.Candidates), position: float64(i+1) / float64(len(r.Choices))}
+		if d.Kind == Fault {
+			child.faultSite = d.Site
+		}
+		queue = append(queue, child)
+	}
 	offset := 0
 	// Squeeze starts increase monotonically. Read each contest at most
 	// once, without retaining the parent trace in the search queue.
 	trace, pos := r.Trace, 0
 	for k := 0; k < max(ns, na) && len(queue) < capacity; k++ {
-		if k < na {
+		if k == 0 && firstFault >= 0 && na > 0 {
+			addChoice(firstFault, 1)
+		} else if k < na {
 			ordinal := k * alternatives / na
+			if firstFault >= 0 {
+				ordinal = (k - 1) * (alternatives - 1) / (na - 1)
+				if ordinal >= faultOrdinal {
+					ordinal++
+				}
+			}
 			for offset+len(r.Choices[index].Candidates)-1 <= ordinal {
 				offset += len(r.Choices[index].Candidates) - 1
 				index++
 			}
-			d := r.Choices[index]
-			o := Override{Index: index, Kind: d.Kind, Pick: 1 + ordinal - offset}
-			queue = append(queue, campaignTrial{parent: parent, plan: q.plan, overrides: append(slices.Clone(q.overrides), o),
-				width: len(d.Candidates), position: float64(index+1) / float64(len(r.Choices))})
+			addChoice(index, 1+ordinal-offset)
 		}
 		if k < ns && len(queue) < capacity {
 			a := Action{Start: start + k*schedules/ns, Duration: 1}

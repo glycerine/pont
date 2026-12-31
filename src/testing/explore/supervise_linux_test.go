@@ -240,7 +240,7 @@ func TestOverflowRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			want := map[string]string{"trace": "scheduler trace", "choices": "select/timer choice", "events": "worker report"}
+			want := map[string]string{"trace": "scheduler trace", "choices": "choice", "events": "worker report"}
 			if _, err = c.Run(Action{0, 1}); err == nil || err.Error() != "explore: "+want[kind]+" buffer exhausted" {
 				t.Fatalf("overflow result: %v", err)
 			}

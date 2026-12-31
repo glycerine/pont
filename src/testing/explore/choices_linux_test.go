@@ -7,12 +7,127 @@
 package explore
 
 import (
+	"errors"
 	"runtime"
 	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestBuggify(t *testing.T) {
+	if Buggify("lost reply") {
+		t.Fatal("injected outside a worker")
+	}
+	runtime.ResetDsimSeed(42)
+	c, err := Freeze(func() {
+		Buggify("lost reply")
+		Boundary()
+		readyPair()
+		Always("applied once", !Buggify("lost reply"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	rs, err := c.SearchChoices(nil, 8)
+	if err != nil || len(rs) != 4 {
+		t.Fatal(rs, err)
+	}
+	base := rs[0]
+	if len(base.Choices) != 3 || base.Choices[0].Kind != Fault || base.Choices[1].Kind != Select ||
+		base.Choices[2].Kind != Fault || base.Choices[0].Site != base.Choices[2].Site {
+		t.Fatal(base.Choices)
+	}
+	for i, r := range rs {
+		if r.Failed() != (i == 3) || slices.Contains(r.Events, Event{Kind: "buggify", Name: "lost reply"}) != (i == 1 || i == 3) {
+			t.Fatalf("trial %d: %+v", i, r)
+		}
+		if err := c.Replay(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.promote(base, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Replay(rs[3]); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.release(); err != nil {
+		t.Fatal(err)
+	}
+	both, err := c.RunChoices(nil, []Override{rs[1].Overrides[0], rs[3].Overrides[0]})
+	if err != nil || !both.Failed() {
+		t.Fatal(both, err)
+	}
+	reduced, err := c.Minimize(both, 8)
+	if err != nil || !slices.Equal(reduced.Overrides, rs[3].Overrides) {
+		t.Fatal(reduced, err)
+	}
+	base.Choices[0].Site++
+	var div *Divergence
+	if err := c.Replay(base); !errors.As(err, &div) || div.Index != 0 {
+		t.Fatalf("changed fault site: %v", err)
+	}
+}
+
+func TestBuggifyCampaign(t *testing.T) {
+	t.Setenv("PONT_POLICY", "auto")
+	runtime.ResetDsimSeed(42)
+	c, err := Freeze(func() {
+		lost := Buggify("lost reply")
+		reversed := reordered()
+		Always("at most once", !(lost && reversed))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var failure Result
+	stats, err := c.campaign(42, 32, func(_ string, r Result) error {
+		if r.Failed() {
+			failure = r
+		}
+		return nil
+	})
+	if err != nil || stats.DistinctFailures != 1 || stats.BuggifyCalls != stats.Trials ||
+		stats.BuggifyFires < 2 || stats.BuggifyTrials != stats.BuggifyFires || len(failure.Plan()) == 0 ||
+		len(failure.Overrides) != 1 || failure.Overrides[0].Kind != Fault {
+		t.Fatal(stats, failure, err)
+	}
+	if err := c.Replay(failure); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBuggifyFanout(t *testing.T) {
+	r := Result{Choices: []Choice{
+		{Kind: Select, Candidates: []uint64{1, 2, 0}},
+		{Kind: Timer, Candidates: []uint64{1, 2}},
+		{Kind: Fault, Site: 11, Candidates: []uint64{0, 1}},
+		{Kind: Fault, Site: 22, Candidates: []uint64{0, 1}},
+	}}
+	for _, fanout := range []int{0, 1, 2, 4, 5} {
+		for capacity := 1; capacity <= 6; capacity++ {
+			queue := (campaignTrial{}).extend(nil, 0, r, capacity, fanout)
+			want := min(capacity, 5)
+			if fanout > 0 {
+				want = min(want, fanout)
+			}
+			if len(queue) != want || queue[0].faultSite != 11 {
+				t.Fatalf("capacity %d, fanout %d: %+v", capacity, fanout, queue)
+			}
+			seen := map[Override]bool{}
+			for _, child := range queue {
+				o := child.overrides[0]
+				if seen[o] || o.Pick < 1 || o.Pick >= len(r.Choices[o.Index].Candidates) {
+					t.Fatal(queue)
+				}
+				seen[o] = true
+			}
+		}
+	}
+}
 
 func readyPair() {
 	a, b := make(chan bool, 1), make(chan bool, 1)

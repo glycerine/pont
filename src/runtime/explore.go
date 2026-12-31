@@ -69,6 +69,27 @@ func exploreActor(gp *g) uint64 {
 	return gp.goid
 }
 
+// A named fault is a binary choice at this exact point in the decision
+// stream. Keep the default path free of simulation PRNG draws.
+//
+//go:linkname exploreBuggify testing/explore.buggify
+func exploreBuggify(site uint64) bool {
+	b := exploration.choices
+	if b == nil {
+		return false
+	}
+	ids := b.Reserve(2)
+	if ids == nil {
+		return false
+	}
+	ids[0], ids[1] = 0, 1
+	pick := b.Commit(branch.Fault, exploration.position, site, exploreActor(getg()), 2)
+	if b.Replay.Diverged {
+		exit(124)
+	}
+	return pick == 1
+}
+
 // Record [count, chosen actor, ordered candidates...] before dequeue.
 // A squeeze delays the head of the selected contest, preserving FIFO order
 // among everyone else. Never hide a runnable G or advance virtual time.

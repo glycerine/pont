@@ -13,7 +13,7 @@ import (
 )
 
 // Divergence identifies the first mismatching decision or report element.
-// Schedule records start with 3, selects with 1 and timers with 2.
+// Schedule records start with 3, selects with 1, timers with 2 and faults with 4.
 type Divergence struct {
 	Field            string
 	Index            int
@@ -40,7 +40,10 @@ func encodeStream(r Result, dst []uint64) ([]uint64, error) {
 			d := q[0]
 			n := len(d.Candidates)
 			cw += branch.Header + n
-			if cw > branch.ChoiceWords || n < 2 || d.Pick < 0 || d.Pick >= n || d.Kind != Select && d.Kind != Timer {
+			if cw > branch.ChoiceWords || n < 2 || d.Pick < 0 || d.Pick >= n || !validChoiceKind(d.Kind) {
+				return bad()
+			}
+			if d.Kind == Fault && (n != 2 || d.Candidates[0] != 0 || d.Candidates[1] != 1) {
 				return bad()
 			}
 			dst = append(dst, uint64(d.Kind), uint64(pos), d.Site, d.Actor, uint64(d.Pick), uint64(n))

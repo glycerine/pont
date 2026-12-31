@@ -14,6 +14,21 @@ import (
 	"time"
 )
 
+// TestLostReply models an increment whose reply can be lost after commit.
+// The retry should be idempotent, but the server forgot to deduplicate it.
+func TestLostReply(t *testing.T) {
+	count := 0
+	increment := func() { count++ }
+	increment()
+	explore.State("phase", "committed")
+	if explore.Buggify("drop reply after commit") {
+		explore.State("phase", "retry")
+		increment()
+	}
+	explore.Maximize("applications", count)
+	explore.Always("increment applied once", count == 1)
+}
+
 // TestOrdering plants a failure behind a runnable pair, an immediate
 // select and a pair of equal-deadline timer callbacks.
 func TestOrdering(t *testing.T) {

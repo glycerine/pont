@@ -19,10 +19,17 @@ type arm struct {
 	visits int
 	rewards
 	context trialContext
+	parent  int
+	best    rewards // best discounted return for the action that reached this arm
+	sample  *observation
 }
 
 func (n *arm) add(r rewards) {
 	n.visits++
+	n.adjust(r)
+}
+
+func (n *arm) adjust(r rewards) {
 	n.combined += r.combined
 	n.coverage += r.coverage
 	n.hints += r.hints
@@ -44,6 +51,7 @@ type allocator struct {
 	arms           []arm
 	blocks         map[uint64]bool
 	events         map[string]bool
+	guide          guidance
 }
 
 func newAllocator(mode string, seed uint64) (*allocator, error) {
@@ -51,6 +59,7 @@ func newAllocator(mode string, seed uint64) (*allocator, error) {
 		mode = "auto"
 	}
 	a := &allocator{mode: mode, strategy: mode, rng: rand.New(rand.NewPCG(seed, 0x506f6e74)), blocks: make(map[uint64]bool), events: make(map[string]bool)}
+	a.guide = newGuidance()
 	switch mode {
 	case "auto":
 		// Share roots, pending trials and feedback. Only the strategy
@@ -94,29 +103,24 @@ func (a *allocator) selectStrategy(step int) {
 }
 
 func (a *allocator) observe(r Result, q campaignTrial, search *quantumSearch) {
-	novel, hint := false, false
+	v, progress := a.guide.observe(r.Events, len(a.arms)+1)
+	goal := v.hints
+	if progress {
+		v.hints = 0.5
+	}
 	for _, b := range r.Blocks {
 		if !a.blocks[b] {
 			a.blocks[b] = true
-			novel = true
+			v.coverage = 0.5
 		}
 	}
 	for _, e := range r.Events {
 		if e.Kind == "cover" && !a.events[e.Name] {
 			a.events[e.Name] = true
-			novel = true
-		}
-		if e.Kind == "sometimes" {
-			hint = true
+			v.coverage = 0.5
 		}
 	}
-	var v rewards
-	if novel {
-		v.coverage = 0.5
-	}
-	if hint {
-		v.hints = 0.5
-	}
+	novel, hint := v.coverage == 0.5, v.hints > 0
 	v.combined = v.coverage + v.hints
 	failed := r.Failed()
 	if failed {
@@ -131,10 +135,11 @@ func (a *allocator) observe(r Result, q campaignTrial, search *quantumSearch) {
 			p.Failures++
 		}
 	}
-	var child arm
+	child := arm{parent: q.parent, best: v}
 	child.add(v)
 	if a.model != nil {
 		child.context = a.model.context(r, novel, hint)
+		child.context.progress = progress
 	}
 	if q.parent >= 0 {
 		parent := &a.arms[q.parent]
@@ -142,9 +147,51 @@ func (a *allocator) observe(r Result, q campaignTrial, search *quantumSearch) {
 		if a.model != nil {
 			m, x := a.model.features(parent.context, q, search.stats.Quantum)
 			m.update(x, v.combined)
+			child.sample = &observation{m, x}
+		}
+		// A high-water mark becomes stale as soon as a better value is
+		// seen. Only carry the other signals back through earlier actions.
+		if progress && !failed {
+			v.hints = goal
+			v.combined = v.coverage + goal
+		}
+		if v.combined > 0 {
+			a.propagate(q.parent, v)
 		}
 	}
 	a.arms = append(a.arms, child)
+}
+
+// Improve the existing estimate for each earlier action on this path.
+// Each action has one target, the best discounted outcome seen below it.
+// Repeated discoveries never create extra visits or extra policy rewards.
+const creditDiscount = 0.8
+
+func (a *allocator) propagate(index int, v rewards) {
+	discount := creditDiscount
+	for range 8 {
+		n := &a.arms[index]
+		if n.parent < 0 {
+			return // each quantum has its own root
+		}
+		delta := rewards{
+			combined: max(0, v.combined*discount-n.best.combined),
+			coverage: max(0, v.coverage*discount-n.best.coverage),
+			hints:    max(0, v.hints*discount-n.best.hints),
+		}
+		if delta != (rewards{}) {
+			n.best.combined += delta.combined
+			n.best.coverage += delta.coverage
+			n.best.hints += delta.hints
+			n.adjust(delta)
+			a.arms[n.parent].adjust(delta)
+			if n.sample != nil && delta.combined > 0 {
+				n.sample.revise(delta.combined)
+			}
+		}
+		index = n.parent
+		discount *= creditDiscount
+	}
 }
 
 func (v rewards) forMode(mode string) float64 {

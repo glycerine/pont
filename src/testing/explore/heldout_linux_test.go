@@ -191,3 +191,74 @@ func TestHeldOutQuanta(t *testing.T) {
 		}
 	}
 }
+
+// TestHeldOutGuidance compares the same three fault sites under different
+// developer signals. A common hint competes with the useful progress signal.
+// Each campaign starts cold. The seed chooses the target, never the reward.
+func TestHeldOutGuidance(t *testing.T) {
+	if os.Getenv("PONT_HELD_OUT") != "1" {
+		t.Skip("set PONT_HELD_OUT=1 to run release evaluation")
+	}
+	t.Setenv("PONT_QUANTA", "")
+	t.Setenv("PONT_POLICY", "auto")
+	t.Setenv("PONT_FANOUT", "0")
+	t.Setenv("PONT_CAMPAIGN_WALL", "")
+	t.Setenv("PONT_CHECKPOINT_KIB", "0")
+	for _, signal := range []string{"none", "sometimes", "state", "maximize", "all"} {
+		solved, firstSum := 0, 0
+		for seed := uint64(7001); seed <= 7032; seed++ {
+			target := rand.New(rand.NewPCG(seed, 19)).Perm(8)[:3]
+			slices.Sort(target)
+			runtime.ResetDsimSeed(seed)
+			c, err := Freeze(func() {
+				stage := 0
+				if signal == "state" || signal == "all" {
+					State("phase", stage)
+				}
+				for i := range 8 {
+					if Buggify(fmt.Sprint("drop ", i)) && stage < len(target) && target[stage] == i {
+						stage++
+						if signal == "state" || signal == "all" {
+							State("phase", stage)
+						}
+					}
+				}
+				if signal == "sometimes" || signal == "all" {
+					Sometimes("request", true)
+					Sometimes("retry", stage > 0)
+				}
+				if signal == "maximize" || signal == "all" {
+					Maximize("progress", stage)
+				}
+				Always("three drops", stage < len(target))
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var first Result
+			stats, err := c.campaign(seed, 24, func(_ string, r Result) error {
+				if !first.Failed() {
+					first = r
+				}
+				return nil
+			})
+			if err != nil || stats.Trials != 24 || stats.Unreachable != 0 || stats.BuggifyCalls != 8*24 || stats.DistinctFailures > 1 {
+				t.Fatal(stats, err)
+			}
+			if first.Failed() {
+				if first.Signature() != `"three drops"` || len(first.Overrides) < 3 {
+					t.Fatal(first)
+				}
+				if err := c.Replay(first); err != nil {
+					t.Fatal(err)
+				}
+				solved++
+				firstSum += stats.FirstFailureTrial
+			}
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Logf("signal=%s solved=%d/32 firstTrialSum=%d", signal, solved, firstSum)
+	}
+}

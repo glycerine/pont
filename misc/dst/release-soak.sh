@@ -32,7 +32,7 @@ if [[ -n ${RPC25519:-} ]]; then
  (cd "$RPC25519" && go test -c -tags=synctest -o "$out/tube" "$GOROOT/misc/dsim/tubeprobe/cluster_test.go")
 fi
 cd "$out"
-PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Quanta)$' -test.v -test.timeout=10m
+PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Quanta|Guidance)$' -test.v -test.timeout=10m
 sha256sum explore runner rpc demo > builds.sha256
 if [[ -f tube ]]; then sha256sum tube >> builds.sha256; fi
 # A single long-lived root reveals leaks across promotions that would be
