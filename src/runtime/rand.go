@@ -640,6 +640,8 @@ func ResetDsimSeed(n uint64) {
 		// let scheduling before the reset determine the next check.
 		// The sole P has no sysmon tracking its tick in this mode.
 		getg().m.p.ptr().schedtick = 0
+		pontBudget = pontQuantum
+		pontHandoffs = 0
 	}
 
 	var seed [32]byte

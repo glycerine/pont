@@ -302,6 +302,9 @@ that were needed.](https://www.polarsignals.com/blog/posts/2024/05/28/mostly-dst
 
 This branch supports Linux on amd64, arm64 and riscv64, and Darwin on
 amd64 and arm64. The runtime fixes GOMAXPROCS at one and omits sysmon.
+Compiler polls let CPU-bound Go code yield on the sole thread. The
+[explorer quantum](EXPLORE_USER_GUIDE.md#explore-a-cpu-bound-operation)
+controls how often workers expose those scheduling choices.
 A blocking syscall or outbound C call can stall the entire process.
 Use simulated networking for DST. Native libraries can create their own
 threads, so fork exploration requires pure Go.

@@ -104,12 +104,13 @@ func TestCampaignFlags(t *testing.T) {
 	run := func(opts campaignOptions) error {
 		return opts.runWorkload(s, "campaign", binary, "TestOrdering", "", 42, 24, 30*time.Second)
 	}
-	for _, opts := range []campaignOptions{{policy: "typo"}, {fanout: -1}, {fanout: 100001}, {checkpointKiB: -1}, {wall: -1}, {wall: time.Minute}} {
+	for _, opts := range []campaignOptions{{quantum: -1}, {quantum: 1 << 32}, {policy: "typo"}, {fanout: -1}, {fanout: 100001}, {checkpointKiB: -1}, {wall: -1}, {wall: time.Minute}} {
 		if run(opts) == nil {
 			t.Fatalf("accepted invalid opts %+v", opts)
 		}
 	}
 	t.Setenv("PONT_FANOUT", "invalid")
+	t.Setenv("PONT_QUANTUM", "invalid")
 	single := filepath.Join(d, "one-child.json")
 	if err := run(campaignOptions{policy: "mixed", fanout: 1, report: single}); err != nil {
 		t.Fatal(err)
@@ -155,6 +156,50 @@ func TestCampaignFlags(t *testing.T) {
 			if stats.Seed != 42 || stats.Policy != mode || stats.Trials != want || stats.WallLimitReached != (wall > 0) {
 				t.Fatal(stats)
 			}
+		}
+	}
+}
+
+func TestComputeCampaign(t *testing.T) {
+	d := t.TempDir()
+	binary := filepath.Join(d, "batch.test")
+	if out, err := exec.Command("go", "test", "-c", "-covermode=atomic", "-coverpkg=./demo", "-o", binary, "./demo").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	s, err := bugs.Open(filepath.Join(d, "bugs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	run := func(opts campaignOptions, op, id string) error {
+		return opts.runWorkload(s, op, binary, "TestBrokenBatch", id, 42, 12, 30*time.Second)
+	}
+	opts := campaignOptions{quantum: 1024, policy: "mixed", report: filepath.Join(d, "stats.json")}
+	// Exercise the same FIFO and squeezed schedules before and after
+	// the fix. Check progress so an absent reader cannot hide the bug.
+	for _, tc := range []struct {
+		test     string
+		failures int
+	}{{"TestBatch", 0}, {"TestBrokenBatch", 1}} {
+		if err := opts.runWorkload(s, "campaign", binary, tc.test, "", 42, 12, 30*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(opts.report)
+		var stats struct{ Quantum, Trials, ComputeYields, DistinctFailures int }
+		if err != nil || json.Unmarshal(data, &stats) != nil || stats.Quantum != 1024 || stats.Trials != 2 || stats.ComputeYields != 4 || stats.DistinctFailures != tc.failures {
+			t.Fatalf("%s stats %s: %v", tc.test, data, err)
+		}
+	}
+	ids, err := s.IDs()
+	if err != nil || len(ids) == 0 {
+		t.Fatal(ids, err)
+	}
+	for _, op := range []string{"replay", "reduce"} {
+		if err := run(campaignOptions{quantum: 512}, op, ids[0]); err == nil {
+			t.Fatal("accepted quantum override on", op)
+		}
+		if err := run(campaignOptions{}, op, ids[0]); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

@@ -1151,6 +1151,13 @@ func (lv *Liveness) showlive(v *ssa.Value, live bitvec.BitVec) {
 		// calls. Keep doing so.
 		return
 	}
+	if v != nil {
+		// Synthetic scheduler checks have real stack maps but no source
+		// call to diagnose. Full assembly annotations still include them.
+		if call, ok := v.Aux.(*ssa.AuxCall); ok && (call.Fn == ir.Syms.Goschedguarded || call.Fn == ir.Syms.PontPoll) {
+			return
+		}
+	}
 	if live.IsEmpty() {
 		return
 	}

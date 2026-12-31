@@ -6,6 +6,7 @@ package ssacompile
 
 import (
 	"fmt"
+	"internal/buildcfg"
 
 	"cmd/compile/internal/ssa"
 	"cmd/compile/internal/ssa/block"
@@ -48,7 +49,8 @@ func (r *rewrite) String() string {
 func insertLoopReschedChecks(f *ssa.Func) {
 	// TODO: when split information is recorded in export data, insert checks only on backedges that can be reached on a split-call-free path.
 
-	// Loop reschedule checks compare the stack pointer with
+	// Pont charges a per-dispatch countdown. Standard Go loop
+	// reschedule checks compare the stack pointer with
 	// the per-g stack bound.  If the pointer appears invalid,
 	// that means a reschedule check is needed.
 	//
@@ -65,17 +67,33 @@ func insertLoopReschedChecks(f *ssa.Func) {
 	//    and modify destination phi function appropriately with new
 	//    definitions for mem.
 
-	if f.NoSplit { // nosplit functions don't reschedule.
+	if f.NoSplit || buildcfg.Experiment.Onethread && !f.PontPoll {
 		return
 	}
 
 	backedges := backedges(f)
-	if len(backedges) == 0 { // no backedges means no rescheduling checks.
+	if len(backedges) == 0 {
 		return
 	}
-
 	lastMems := findLastMems(f)
 	defer f.Cache.FreeValueSlice(lastMems)
+
+	if f.PontPoll {
+		// A final receive in a single-successor latch executes once
+		// per backedge. Fuse the poll to preserve the loop's branch.
+		remaining := backedges[:0]
+		for _, e := range backedges {
+			b := e.B.Preds[e.I].B
+			if b.Kind == block.BlockPlain && fuseReceivePoll(f, b, lastMems[b.ID]) {
+				continue
+			}
+			remaining = append(remaining, e)
+		}
+		backedges = remaining
+		if len(backedges) == 0 {
+			return
+		}
+	}
 
 	idom := f.Idom()
 	po := f.Postorder()
@@ -217,21 +235,34 @@ func insertLoopReschedChecks(f *ssa.Func) {
 		test.Pos = bb.Pos
 		sched.Pos = bb.Pos
 
-		// if sp < g.limit { goto sched }
-		// goto header
+		if f.PontPoll {
+			// Charge only the taken backedge. Pass the updated memory to
+			// both successors, including the uncommon, safe scheduler call.
+			pos := bb.Pos.WithNotStmt()
+			t := &f.Config.Types
+			_, sb := f.SpSb()
+			addr := f.Entry.NewValue1A(pos, ssaop.OpAddr, t.UInt32Ptr, f.Fe.Syslook("pontBudget"), sb)
+			left := test.NewValue2(pos, ssaop.OpLoad, t.UInt32, addr, mem0)
+			left = test.NewValue2(pos, ssaop.OpSub32, t.UInt32, left, f.ConstInt32(t.UInt32, 1))
+			mem0 = test.NewValue3A(pos, ssaop.OpStore, types.TypeMem, t.UInt32, addr, left, mem0)
+			test.SetControl(test.NewValue2(pos, ssaop.OpEq32, t.Bool, left, f.ConstInt32(t.UInt32, 0)))
+		} else {
+			// if sp < g.limit { goto sched }
+			// goto header
 
-		cfgtypes := &f.Config.Types
-		pt := cfgtypes.Uintptr
-		g := test.NewValue1(bb.Pos, ssaop.OpGetG, pt, mem0)
-		sp := test.NewValue0(bb.Pos, ssaop.OpSP, pt)
-		cmpOp := ssaop.OpLess64U
-		if pt.Size() == 4 {
-			cmpOp = ssaop.OpLess32U
+			cfgtypes := &f.Config.Types
+			pt := cfgtypes.Uintptr
+			g := test.NewValue1(bb.Pos, ssaop.OpGetG, pt, mem0)
+			sp := test.NewValue0(bb.Pos, ssaop.OpSP, pt)
+			cmpOp := ssaop.OpLess64U
+			if pt.Size() == 4 {
+				cmpOp = ssaop.OpLess32U
+			}
+			limaddr := test.NewValue1I(bb.Pos, ssaop.OpOffPtr, pt, 2*pt.Size(), g)
+			lim := test.NewValue2(bb.Pos, ssaop.OpLoad, pt, limaddr, mem0)
+			cmp := test.NewValue2(bb.Pos, cmpOp, cfgtypes.Bool, sp, lim)
+			test.SetControl(cmp)
 		}
-		limaddr := test.NewValue1I(bb.Pos, ssaop.OpOffPtr, pt, 2*pt.Size(), g)
-		lim := test.NewValue2(bb.Pos, ssaop.OpLoad, pt, limaddr, mem0)
-		cmp := test.NewValue2(bb.Pos, cmpOp, cfgtypes.Bool, sp, lim)
-		test.SetControl(cmp)
 
 		// if true, goto sched
 		test.AddEdgeTo(sched)
@@ -273,6 +304,22 @@ func insertLoopReschedChecks(f *ssa.Func) {
 		sdom = ssa.NewSparseTree(f, f.Idom())
 		fmt.Printf("after %s = %s\n", f.Name, sdom.Treestructure(f.Entry))
 	}
+}
+
+func fuseReceivePoll(f *ssa.Func, b *ssa.Block, mem *ssa.Value) bool {
+	if mem == nil || mem.Op != ssaop.OpSelectN {
+		return false
+	}
+	v := mem.Args[0]
+	if v.Block != b || v.Op != ssaop.OpStaticCall {
+		return false
+	}
+	call := v.Aux.(*ssa.AuxCall)
+	if call.Fn == nil || call.Fn.Name != "runtime.chanrecv1" {
+		return false
+	}
+	v.Aux = ssa.StaticAuxCall(f.Fe.Syslook("chanrecv1poll"), call.AbiInfo)
+	return true
 }
 
 // newPhiFor inserts a new Phi function into b,

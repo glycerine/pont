@@ -926,18 +926,7 @@ func CanMergeLoadClobber(target, load, x *Value) bool {
 	// approximate x dying with:
 	//  1) target is x's only use.
 	//  2) target is not in a deeper loop than x.
-	switch {
-	case x.Uses == 2 && x.Op == ssaop.OpPhi && len(x.Args) == 2 && (x.Args[0] == target || x.Args[1] == target) && target.Uses == 1:
-		// This is a simple detector to determine that x is probably
-		// not live after target. (It does not need to be perfect,
-		// regalloc will issue a reg-reg move to save it if we are wrong.)
-		// We have:
-		//   x = Phi(?, target)
-		//   target = Op(load, x)
-		// Because target has only one use as a Phi argument, we can schedule it
-		// very late. Hopefully, later than the other use of x. (The other use died
-		// between x and target, or exists on another branch entirely).
-	case x.Uses > 1:
+	if x.Uses > 1 && !loopAccumulator(x, target) {
 		return false
 	}
 	loopnest := x.Block.Func.Loopnest()
@@ -945,6 +934,26 @@ func CanMergeLoadClobber(target, load, x *Value) bool {
 		return false
 	}
 	return CanMergeLoad(target, load)
+}
+
+// A loop accumulator x = Phi(initial, target), target = Op(load, x)
+// can usually be clobbered by target. Its other use is likely earlier
+// or on an exit path. If it is still live, regalloc saves it with a move.
+//
+// Splitting a backedge for a scheduler poll gives the phi two copies of
+// target, one on the fast path and one on the slow path. Count both, and
+// require that the phi still accounts for every use of target.
+func loopAccumulator(x, target *Value) bool {
+	if x.Uses != 2 || x.Op != ssaop.OpPhi || len(x.Args) != int(target.Uses)+1 {
+		return false
+	}
+	initial := 0
+	for _, arg := range x.Args {
+		if arg != target {
+			initial++
+		}
+	}
+	return initial == 1
 }
 
 func CanMergeSym(x, y Sym) bool {

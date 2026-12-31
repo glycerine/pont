@@ -920,6 +920,15 @@ func chanrecv1(c *hchan, elem unsafe.Pointer) {
 	chanrecv(c, elem, true, false, false)
 }
 
+// chanrecv1poll combines an unconditional receive with its backedge
+// poll. Keep the same calling convention as chanrecv1.
+//
+//go:nosplit
+func chanrecv1poll(c *hchan, elem unsafe.Pointer) {
+	chanrecv(c, elem, true, false, false)
+	pontPoll()
+}
+
 //go:nosplit
 func chanrecv2(c *hchan, elem unsafe.Pointer) (received bool) {
 	_, received = chanrecv(c, elem, true, false, false)

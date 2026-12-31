@@ -13,6 +13,7 @@ import (
 var Syms symsStruct
 
 type symsStruct struct {
+	Chanrecv1poll             *obj.LSym
 	AssertE2I                 *obj.LSym
 	AssertE2I2                *obj.LSym
 	Asanread                  *obj.LSym
@@ -28,6 +29,7 @@ type symsStruct struct {
 	Duffzero                  *obj.LSym
 	GCWriteBarrier            [8]*obj.LSym
 	Goschedguarded            *obj.LSym
+	PontPoll                  *obj.LSym
 	Growslice                 *obj.LSym
 	GrowsliceBuf              *obj.LSym
 	GrowsliceBufNoAlias       *obj.LSym

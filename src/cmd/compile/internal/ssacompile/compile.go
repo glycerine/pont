@@ -81,7 +81,9 @@ func (_ Compiler) Compile(f *ssa.Func, htmlWriter ssa.HTMLWriter) {
 	// functions
 	var p ssa.Pass
 	for _, p = range passes {
-		if !f.Config.Optimize && !p.Required || p.Disabled {
+		// Pont also needs progress in unoptimized builds.
+		required := p.Required || f.PontPoll && p.Name == "insert resched checks"
+		if p.Disabled || !f.Config.Optimize && !required {
 			continue
 		}
 		f.Pass = &p
@@ -448,12 +450,12 @@ var passes = [...]ssa.Pass{
 	{Name: "dse", Fn: dse},
 	{Name: "memcombine", Fn: memcombine},
 	{Name: "writebarrier", Fn: writebarrier, Required: true}, // expand write barrier ops
-	{Name: "insert resched checks", Fn: insertLoopReschedChecks,
-		Disabled: !buildcfg.Experiment.PreemptibleLoops}, // insert resched checks in loops.
 	{Name: "cpufeatures", Fn: cpufeatures, Required: buildcfg.Experiment.SIMDStable, Disabled: !buildcfg.Experiment.SIMDStable},
 	{Name: "fold cpu features", Fn: foldCPUFeatures},
 	{Name: "rewrite tern", Fn: rewriteTern, Required: false, Disabled: !buildcfg.Experiment.SIMDStable},
 	{Name: "simd enlarge", Fn: simdEnlarge, Required: false, Disabled: !buildcfg.Experiment.SIMDStable},
+	{Name: "insert resched checks", Fn: insertLoopReschedChecks,
+		Disabled: !buildcfg.Experiment.PreemptibleLoops && !buildcfg.Experiment.Onethread}, // insert resched checks in loops.
 	{Name: "lower", Fn: lower, Required: true},
 	{Name: "addressing modes", Fn: addressingModes, Required: false},
 	{Name: "late lower", Fn: lateLower, Required: true},

@@ -253,32 +253,89 @@ of 111 pairs. Worker minor faults fell from 2,419,385 to 2,351,186.
 The paired run promoted 124 checkpoints, illustrating the sensitivity
 of admission to timing. Keep the root-only default.
 
+### Compiler-assisted scheduling
+
+After optimization and before lowering to machine instructions, the
+compiler charges a countdown on taken loop backedges, including loops
+formed with `goto`. The slow path calls `runtime.goschedguarded`. When
+a receive is the last effect on an unconditional backedge the compiler
+can fold the poll into the receive. Recursive call groups and functions
+making indirect calls after inlining also poll on entry. Unoptimized
+builds keep the checks. Slice range loops retain a typed base across
+the backedge so the collector can relocate a suspended goroutine's stack.
+
+Runtime-critical packages, nosplit functions, system-stack code, ABI
+wrappers, shared type equality and hash helpers, and special uintptr
+argument paths are exempt. The runtime checks the current goroutine,
+processor and preemption state before switching. No timer signal or
+extra thread drives these decisions.
+
+Ordinary code starts a slice with 65,536 polls. A direct handoff shares
+the remainder. Limiting consecutive priority handoffs to eight also covers
+chains of tiny goroutines. Removing priority entirely broke the upstream
+`Timeout` and `Cockroach7504` leak scenarios. Outside simulation, return
+from a syscall caps the remaining budget at 64 and the scheduler checks
+ready descriptors every 61 ticks even with runnable work. Linux CPU
+profiling works outside simulation. Fork still rejects an active profiler.
+
+Simulation resets the budget with the seed. Workers take their own
+`Limits.Quantum` or the runner's `-quantum` override. Expiration requeues
+the current goroutine behind runnable work. The existing squeeze, policy
+allocator and replay stream handle any resulting contest. Supervisors
+suppress compiler yields while parked. A promoted prefix preserves both
+the partial budget and the count of yields. Replay and reduction restore
+the archived quantum, and replay checks the completed worker's yield
+count in addition to choices and observations.
+
+The [CPU-bound example](EXPLORE_USER_GUIDE.md#explore-a-cpu-bound-operation)
+pairs the deliberately faulty `TestBrokenBatch` with `TestBatch`, which
+stages the count privately and publishes it in one atomic store. With
+seed 42, mixed policy and 12 trials available, the coverage build produced
+the same trial and yield counts for both. Only the faulty control failed.
+
+| Quantum | Trials run | Compute yields | First failure in control |
+|---:|---:|---:|---|
+| 65,536 | 1 | 0 | None |
+| 1,024 | 2 | 4 | Trial 2 |
+| 512 | 2 | 10 | None |
+| 1 | 12 | 31,212 | None |
+
+The counts are build-specific. This example tests control and replay.
+It cannot establish a preferred policy or universal quantum.
+
 ### Broader runtime qualification
 
-The unfiltered upstream runtime suite remains a release limitation. Full
-and short runs timed out in `TestStopTheWorldDeadlock` and
-`TestPreemption` respectively. Further runs encountered dependencies on
-preemption, thread creation and isolation, CPU profiling, and parallel
-readers. The goroutine leak profiling run also stalled on
-`Kubernetes13135`. Keep the experimental label.
+The unchanged cancellation race in `context` and the upstream preemption,
+GC fairness, post-syscall and stop-the-world tests now pass. The compute
+squeeze and buffered receive tests each passed 100 repetitions and 10
+more with optimizations and inlining disabled and SSA checks enabled.
 
-For a wider compatibility check beyond the release script, this filtered
-short run passed 532 top-level tests and examples and skipped 67. The
-command explicitly excludes another 16 tests. It needs loopback sockets
-and permission for GDB and strace to trace their test children.
+`cmd/dist` prints package-specific exclusions for the single-thread
+configuration. It leaves upstream tests intact. Direct `go test` still
+runs the requested tests and can hang in deliberately blocking cases.
+Use `(cd src && ../bin/go tool dist test --no-rebuild -run '^(context|internal/trace|os|runtime|sync|syscall)$')`
+after rebuilding. These exceptions are listed in `pontTestExclusions`.
 
-```sh
-export GOROOT="$(pwd -P)" CGO_ENABLED=0
-export PATH="$GOROOT/bin:$PATH"
-(
-  cd "$GOROOT/src" || exit 1
-  skip='GoroutineLeakProfile|TimePprof|VDSO|CrashDumpsAllThreads'
-  skip="$skip|Preemption|PreemptionGC|AsyncPreempt|GCFairness2?"
-  skip="$skip|LockOSThreadExit|LockOSThreadAvoidsStatePropagation|LockOSThreadTemplateThreadRace"
-  skip="$skip|PreemptionAfterSyscall|MexitSTW|ProfBufWakeup|ParallelRWMutexReaders"
-  go test -short -count=1 -timeout=4m -skip "^Test($skip)$" runtime
-)
-```
+| Package | Incompatible assumption |
+|---|---|
+| runtime | Several simultaneous threads, thread replacement, parallel pinned readers, or a profiler reader blocked in a syscall instead of parked |
+| os | A second thread opens a FIFO or unblocks a blocking pipe read |
+| syscall | A second thread closes a pipe during a raw read |
+| internal/trace | A trace records a processor count change or runs during a raw blocking read |
+| sync | A stripe grows when GOMAXPROCS doubles |
+| cmd/api | The API comparison typechecks unsupported targets including linux/386 |
+| cmd/compile/internal/wasm | The structured control flow test builds for js/wasm |
+| cmd/go | A nested test waits for parallel subtests while holding the only test slot |
+| cmd/internal/testdir | The race-detector assembly check forces a cgo race build |
+
+The Go command uses nonblocking file lock attempts with a capped delay
+so a local lock holder can run. In particular, concurrent module fetches
+for the same VCS directory can otherwise deadlock the command in `flock`.
+The raw syscall still blocks the thread.
+
+These limits also apply to user code. Blocking foreign calls, assembly
+loops and permanently pinned critical sections can stall the process.
+A runnable loop prevents synctest virtual time from advancing.
 
 ## Linux runner and bug corpus
 

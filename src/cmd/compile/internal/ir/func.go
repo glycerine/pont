@@ -263,6 +263,7 @@ const (
 	funcClosureResultsLost                   // closure is called indirectly and we lost track of its results; used by escape analysis
 	funcPackageInit                          // compiler emitted .init func for package
 	funcCompiledByImport                     // generic instantiation compiled by an import
+	funcRecursive                            // belongs to a recursive call graph component
 )
 
 type SymAndPos struct {
@@ -270,6 +271,7 @@ type SymAndPos struct {
 	Pos src.XPos  // line of call
 }
 
+func (f *Func) Recursive() bool                { return f.flags&funcRecursive != 0 }
 func (f *Func) Dupok() bool                    { return f.flags&funcDupok != 0 }
 func (f *Func) Wrapper() bool                  { return f.flags&funcWrapper != 0 }
 func (f *Func) ABIWrapper() bool               { return f.flags&funcABIWrapper != 0 }
@@ -297,6 +299,7 @@ func (f *Func) Outermost() *Func {
 	return f
 }
 
+func (f *Func) SetRecursive(b bool)                { f.flags.set(funcRecursive, b) }
 func (f *Func) SetDupok(b bool)                    { f.flags.set(funcDupok, b) }
 func (f *Func) SetWrapper(b bool)                  { f.flags.set(funcWrapper, b) }
 func (f *Func) SetABIWrapper(b bool)               { f.flags.set(funcABIWrapper, b) }

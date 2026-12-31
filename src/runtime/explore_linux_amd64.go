@@ -36,6 +36,7 @@ func exploreFork(worker bool) (int, uintptr) {
 	}
 	syscall_runtime_AfterFork()
 	if pid == 0 {
+		pontParked = true
 		// A worker must not continue if its checkpoint supervisor
 		// disappears. Check the race between fork and prctl.
 		const sysPrctl, prSetPdeathsig = 157, 1

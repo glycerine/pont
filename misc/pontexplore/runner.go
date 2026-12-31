@@ -20,6 +20,7 @@ import (
 )
 
 type campaignOptions struct {
+	quantum        int
 	fanout         int
 	policy, report string
 	checkpointKiB  int64
@@ -29,6 +30,12 @@ type campaignOptions struct {
 func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, input string, seed uint64, budget int, timeout time.Duration) error {
 	if binary == "" || test == "" || budget < 1 || budget > 100000 || timeout <= 0 {
 		return errors.New("supply -bin, -test, positive -timeout and -trials (1 to 100000)")
+	}
+	if options.quantum < 0 || uint64(options.quantum) > 1<<32-1 {
+		return errors.New("-quantum must be between 0 and 4294967295")
+	}
+	if options.quantum != 0 && op != "record" && op != "campaign" {
+		return errors.New("-quantum applies to record and campaign only, replay and reduce use the archived value")
 	}
 	if options.fanout < 0 || options.fanout > 100000 {
 		return errors.New("-fanout must be between 0 and 100000")
@@ -102,7 +109,7 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 		"PONT_CONTROL_DIR="+dir, "PONT_TRIALS="+strconv.Itoa(budget),
 		"PONT_OPERATION="+op, "GO_DSIM_SEED="+strconv.FormatUint(seed, 10),
 		"PONT_FANOUT="+strconv.Itoa(options.fanout), "PONT_POLICY="+options.policy, "PONT_CHECKPOINT_KIB="+strconv.FormatInt(options.checkpointKiB, 10),
-		"PONT_CAMPAIGN_WALL="+wall)
+		"PONT_QUANTUM="+strconv.Itoa(options.quantum), "PONT_CAMPAIGN_WALL="+wall)
 	cmd.Stderr = os.Stderr
 	cmd.Stdout = os.Stderr
 	runErr := cmd.Run()

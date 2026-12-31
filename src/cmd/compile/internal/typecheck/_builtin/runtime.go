@@ -27,6 +27,7 @@ func panicwrap()
 func gopanic(interface{})
 func gorecover() interface{}
 func goschedguarded()
+func pontPoll()
 
 // Note: these declarations are just for wasm port.
 // Other ports call assembly stubs instead.
@@ -169,6 +170,7 @@ func mapclear(mapType *byte, hmap map[any]any)
 func makechan64(chanType *byte, size int64) (hchan chan any)
 func makechan(chanType *byte, size int) (hchan chan any)
 func chanrecv1(hchan <-chan any, elem *any)
+func chanrecv1poll(hchan <-chan any, elem *any)
 func chanrecv1sticky(hchan <-chan any, elem *any)
 func chanrecv1pipe(hchan <-chan any, elem *any)
 func chanrecv2(hchan <-chan any, elem *any) bool

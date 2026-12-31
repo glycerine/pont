@@ -19,10 +19,30 @@ var exploration struct {
 	plan            [][2]int
 	position, index int
 	target          uint64
+	remaining       uint32 // inherited by suffix workers across a parked boundary
+	yields          uint64
 }
 
 //go:linkname exploreSchedule testing/explore.schedule
 func exploreSchedule(log []uint64, used *int, plan [][2]int, position int, choices *branch.Buffer) {
+	if choices == nil {
+		exploration.remaining = pontBudget
+		if b := exploration.choices; b != nil {
+			exploration.yields = b.ComputeYields
+		}
+		pontParked = true
+	} else {
+		pontParked = false
+		pontQuantum = choices.Quantum
+		if pontQuantum == 0 {
+			pontQuantum = branch.DefaultQuantum
+		}
+		pontBudget = pontQuantum
+		choices.ComputeYields = exploration.yields
+		if exploration.remaining != 0 {
+			pontBudget = exploration.remaining
+		}
+	}
 	exploration.choices = choices
 	exploration.bubble = nil
 	if choices != nil {

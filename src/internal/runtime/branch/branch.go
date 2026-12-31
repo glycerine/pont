@@ -7,9 +7,10 @@
 package branch
 
 const (
-	Select = 1
-	Timer  = 2
-	Header = 6 // kind, schedule position, site or deadline, actor, winner index, count
+	DefaultQuantum = 65536 // compiler polls per scheduler dispatch
+	Select         = 1
+	Timer          = 2
+	Header         = 6 // kind, schedule position, site or deadline, actor, winner index, count
 )
 
 type Override struct {
@@ -19,6 +20,8 @@ type Override struct {
 }
 
 type Buffer struct {
+	Quantum              uint32
+	ComputeYields        uint64
 	PanicSite            uint64
 	Replay               Replay
 	Words                [65536]uint64

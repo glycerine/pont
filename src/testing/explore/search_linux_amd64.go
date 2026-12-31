@@ -46,6 +46,13 @@ func (r Result) Failed() bool {
 // Replay reruns the intervention and checks every recorded alternative,
 // choice, observation and exit status, including trace length.
 func (c *Checkpoint) Replay(want Result) error {
+	if want.Quantum != 0 && want.Quantum != c.quantum {
+		if c.cache != nil {
+			return fmt.Errorf("explore: promoted checkpoint has a different quantum")
+		}
+		defer func(old uint32) { c.quantum = old }(c.quantum)
+		c.quantum = want.Quantum
+	}
 	c.expected = &want
 	defer func() { c.expected = nil }()
 	got, err := c.RunChoices(want.Plan(), want.Overrides)

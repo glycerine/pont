@@ -35,6 +35,8 @@ type Action struct{ Start, Duration int }
 // Trace consists of repeated [count, chosen, candidate IDs...].
 // Status is the raw Linux wait status. A crash may leave a partial trace.
 type Result struct {
+	Quantum              uint32 // worker dispatch budget, in compiler polls
+	ComputeYields        uint64 // completed compiler-triggered yields
 	Choices              []Choice
 	Overrides            []Override
 	Action               Action   // first squeeze, or zero for FIFO
@@ -76,6 +78,7 @@ type mailbox struct {
 
 // Checkpoint is a frozen process. Use serially and always call Close.
 type Checkpoint struct {
+	quantum  uint32
 	pid, fd  int
 	mem      []byte
 	box      *mailbox
@@ -109,6 +112,10 @@ func FreezeWith(l Limits, fn func()) (*Checkpoint, error) {
 	}
 	c := &Checkpoint{fd: fds[0], mem: mem, box: (*mailbox)(unsafe.Pointer(&mem[0]))}
 	c.box.limits = l
+	c.quantum = l.Quantum
+	if c.quantum == 0 {
+		c.quantum = branch.DefaultQuantum
+	}
 	runtime.GC()
 	pid, errno := fork(false)
 	if pid == 0 {
@@ -337,6 +344,7 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 		}
 	}
 	x := &b.choices
+	x.Quantum, x.ComputeYields = c.quantum, 0
 	x.PanicSite = 0
 	rp := &x.Replay
 	rp.Enabled = c.expected != nil
@@ -406,6 +414,10 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 		return r, errChoice
 	}
 	r.Overrides = slices.Clone(overrides)
+	r.Quantum = x.Quantum
+	if b.status == 0 {
+		r.ComputeYields = x.ComputeYields
+	}
 	r.Choices = decodeChoices(x)
 	r.Status = syscall.WaitStatus(b.status)
 	r.TimedOut = b.timeout

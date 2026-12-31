@@ -51,6 +51,7 @@ type Func struct {
 
 	Scheduled   bool  // Values in Blocks are in final order
 	Laidout     bool  // Blocks are ordered
+	PontPoll    bool  // safe to preempt at loop backedges
 	NoSplit     bool  // true if function is marked as nosplit.  Used by schedule check pass.
 	dumpFileSeq uint8 // the sequence numbers of dump file. (%s_%02d__%s.dump", funcname, dumpFileSeq, phaseName)
 	IsPgoHot    bool

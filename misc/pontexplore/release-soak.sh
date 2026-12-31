@@ -8,7 +8,7 @@ GOROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 export GOROOT CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
 # Only the dedicated invocations below should run the opt-in experiments.
-unset PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED
+unset PONT_QUANTUM PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED
 seconds=${1:-3600}
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || exit 2
 out=$(mktemp -d "${TMPDIR:-/tmp}/pont-soak.XXXXXXXX")
@@ -59,6 +59,11 @@ while (( SECONDS-start < seconds )); do
  ./runner -db corpus -bin ./demo -test TestOrdering -seed 42 -trials 128 campaign > ids.json
  id=$(python3 -c 'import json; print(json.load(open("ids.json"))[0])')
  ./runner -db corpus -bin ./demo -test TestOrdering replay "$id"
+ ./runner -db corpus -bin ./demo -test TestBrokenBatch -seed 42 -quantum 1024 -policy "$mode" -trials 12 campaign > batch-ids.json
+ batch_id=$(python3 -c 'import json; print(json.load(open("batch-ids.json"))[0])')
+ ./runner -db corpus -bin ./demo -test TestBrokenBatch replay "$batch_id"
+ ./runner -db corpus -bin ./demo -test TestBatch -seed 42 -quantum 1024 -policy "$mode" -trials 12 campaign > fixed-batch-ids.json
+ python3 -c 'import json, sys; sys.exit(json.load(open("fixed-batch-ids.json")) != [])'
  ./runner -db corpus export "$id" result.greenpack
  echo "$id  result.greenpack" | sha256sum --check
  ./runner -db corpus -bin ./rpc -test TestForkRPC -seed "$seed" -policy "$mode" -checkpoint-kib 65536 -trials 48 -fanout 6 -report rpc-stats.json campaign > rpc-ids.json

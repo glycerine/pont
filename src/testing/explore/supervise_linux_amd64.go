@@ -22,6 +22,9 @@ type Limits struct {
 	Timeout      time.Duration
 	Processes    int
 	AddressSpace uint64
+	// Quantum is the number of compiler polls per dispatch in a worker.
+	// Zero selects the runtime default. Smaller values expose more contests.
+	Quantum uint32
 }
 
 //go:linkname monotonic runtime.nanotime

@@ -134,6 +134,8 @@ func InitConfig(config *ssa.Config) {
 	ir.Syms.GCWriteBarrier[6] = typecheck.LookupRuntimeFunc("gcWriteBarrier7")
 	ir.Syms.GCWriteBarrier[7] = typecheck.LookupRuntimeFunc("gcWriteBarrier8")
 	ir.Syms.Goschedguarded = typecheck.LookupRuntimeFunc("goschedguarded")
+	ir.Syms.Chanrecv1poll = typecheck.LookupRuntimeFunc("chanrecv1poll")
+	ir.Syms.PontPoll = typecheck.LookupRuntimeFunc("pontPoll")
 	ir.Syms.Growslice = typecheck.LookupRuntimeFunc("growslice")
 	ir.Syms.GrowsliceBuf = typecheck.LookupRuntimeFunc("growsliceBuf")
 	ir.Syms.GrowsliceBufNoAlias = typecheck.LookupRuntimeFunc("growsliceBufNoAlias")
@@ -584,6 +586,15 @@ func buildssa(compiler ssa.Compiler, fn *ir.Func, worker int, isPgoHot bool) (*s
 	}
 	s.zeroResults()
 	s.paramsToHeap()
+	// A recursive call chain can monopolize the thread without taking
+	// any loop backedge. Indirect calls can close a cycle that the
+	// static call graph cannot see. Leave other entries untouched.
+	s.f.PontPoll = s.pontCanPoll()
+	if s.f.PontPoll && (fn.Recursive() || ir.Any(fn, func(n ir.Node) bool {
+		return n.Op() == ir.OCALLINTER || n.Op() == ir.OCALLFUNC && ir.StaticCalleeName(n.(*ir.CallExpr).Fun) == nil
+	})) {
+		s.rtcall(ir.Syms.PontPoll, true, nil)
+	}
 	s.stmtList(fn.Body)
 
 	// fallthrough to exit
@@ -1597,6 +1608,14 @@ func (s *state) instrument2(t *types.Type, addr, addr2 *ssa.Value, kind instrume
 func (s *state) load(t *types.Type, src *ssa.Value) *ssa.Value {
 	s.instrumentFields(t, src, instrumentRead)
 	return s.rawLoad(t, src)
+}
+
+// Shared type equality and hash functions can also be emitted in
+// runtime-critical packages. All copies must agree and be safe on g0.
+func (s *state) pontCanPoll() bool {
+	return buildcfg.Experiment.Onethread && !base.Flag.CompilingRuntime &&
+		!s.f.NoSplit && !s.curfn.ABIWrapper() && s.curfn.Sym().Pkg.Path != "type" &&
+		s.curfn.Pragma&(ir.Systemstack|ir.CgoUnsafeArgs|ir.UintptrKeepAlive|ir.UintptrEscapes) == 0
 }
 
 func (s *state) rawLoad(t *types.Type, src *ssa.Value) *ssa.Value {
@@ -8181,6 +8200,10 @@ func (e *ssafn) UseWriteBarrier() bool {
 
 func (e *ssafn) Syslook(name string) *obj.LSym {
 	switch name {
+	case "chanrecv1poll":
+		return ir.Syms.Chanrecv1poll
+	case "pontBudget":
+		return base.Ctxt.Lookup("runtime.pontBudget")
 	case "goschedguarded":
 		return ir.Syms.Goschedguarded
 	case "writeBarrier":

@@ -40,7 +40,18 @@ func (c *Checkpoint) Control(seed uint64, setup string) (handled bool, err error
 		}
 		return os.Rename(path+".tmp", path)
 	}
-	switch os.Getenv("PONT_OPERATION") {
+	op := os.Getenv("PONT_OPERATION")
+	if value := os.Getenv("PONT_QUANTUM"); value != "" && (op == "campaign" || op == "record") {
+		q, err := strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			return true, errors.New("explore: invalid quantum")
+		}
+		if q != 0 {
+			defer func(old uint32) { c.quantum = old }(c.quantum)
+			c.quantum = uint32(q)
+		}
+	}
+	switch op {
 	case "record":
 		r, err := c.RunPlan(nil)
 		if err == nil {
@@ -59,7 +70,7 @@ func (c *Checkpoint) Control(seed uint64, setup string) (handled bool, err error
 		if err = a.Validate(seed, setup); err != nil {
 			return true, err
 		}
-		if os.Getenv("PONT_OPERATION") == "replay" {
+		if op == "replay" {
 			return true, c.Replay(a.Result)
 		}
 		r, err := c.Minimize(a.Result, budget)
@@ -87,6 +98,7 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 	}
 	p := retention{}
 	p.stats.Seed = seed
+	p.stats.Quantum = c.quantum
 	startNS := monotonic()
 	failures := map[string]bool{}
 	if value := os.Getenv("PONT_FANOUT"); value != "" {
@@ -165,6 +177,7 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		}
 		p.stats.MaxDepth = max(depth, p.stats.MaxDepth)
 		policy.observe(r, q.parent)
+		p.stats.ComputeYields += r.ComputeYields
 		p.stats.MinorFaults += r.MinorFaults
 		p.stats.PeakWorkerKiB = max(p.stats.PeakWorkerKiB, r.PeakKiB)
 		if r.Failed() {

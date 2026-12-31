@@ -10,6 +10,7 @@ import (
 	"internal/goarch"
 	"internal/goexperiment"
 	"internal/runtime/atomic"
+	"internal/runtime/branch"
 	"internal/runtime/exithook"
 	"internal/runtime/maps"
 	"internal/runtime/sys"
@@ -173,7 +174,7 @@ func main() {
 	// Allow newproc to start new Ms.
 	mainStarted = true
 
-	if haveSysmon && !goexperiment.Onethread {
+	if haveSysmon {
 		systemstack(func() {
 			newm(sysmon, nil, -1)
 		})
@@ -420,11 +421,36 @@ func Gosched() {
 	mcall(gosched_m)
 }
 
+// One budget per dispatch on Pont's sole thread. Compiler-generated
+// checks charge loop iterations, backward gotos and possible recursion.
+// Direct coroutine transfers share the slice, like the P's schedtick.
+var pontBudget uint32 = branch.DefaultQuantum
+var pontQuantum uint32 = branch.DefaultQuantum
+var pontHandoffs uint32 // consecutive runnext transfers in this time slice
+var pontParked bool     // the fork supervisor must never dispatch simulated work
+
+// pontPoll is the compact form of the compiler's inline countdown.
+//
+//go:nosplit
+func pontPoll() {
+	pontBudget--
+	if pontBudget == 0 {
+		goschedguarded()
+	}
+}
+
 // goschedguarded yields the processor like gosched, but also checks
 // for forbidden states and opts out of the yield in those cases.
 //
 //go:nosplit
 func goschedguarded() {
+	if goexperiment.Onethread {
+		pontBudget = pontQuantum
+		gp := getg()
+		if pontParked || gp != gp.m.curg || gp.m.p == 0 || !canPreemptM(gp.m) {
+			return
+		}
+	}
 	mcall(goschedguarded_m)
 }
 
@@ -3540,6 +3566,12 @@ func execute(gp *g, inheritTime bool) {
 	gp.m = mp
 	if goexperiment.Onethread {
 		mp.lockedExt, mp.lockedInt = gp.savedLockedExt, gp.savedLockedInt
+		if inheritTime {
+			pontHandoffs++
+		} else {
+			pontHandoffs = 0
+			pontBudget = pontQuantum
+		}
 	}
 	gp.syncSafePoint = false // Clear the flag, which may have been set by morestack.
 	casgstatus(gp, _Grunnable, _Grunning)
@@ -3655,6 +3687,15 @@ top:
 			return gp, false, true
 		}
 		now = tnow
+	}
+
+	// With no sysmon, a runnable CPU loop can prevent us from ever
+	// reaching the idle poll below. Service ready descriptors at the
+	// same cadence as global queue fairness, outside simulation.
+	if goexperiment.Onethread && !simulationScheduling() && pp.schedtick%61 == 0 && netpollinited() && netpollAnyWaiters() {
+		list, delta := netpoll(0)
+		injectglist(&list)
+		netpollAdjustWaiters(delta)
 	}
 
 	// Check the global runnable queue once in a while to ensure fairness.
@@ -4622,6 +4663,9 @@ func goschedguarded_m(gp *g) {
 	if !canPreemptM(gp.m) {
 		gogo(&gp.sched) // never return
 	}
+	if b := exploration.choices; b != nil {
+		b.ComputeYields++
+	}
 	goschedImpl(gp, false)
 }
 
@@ -5280,6 +5324,13 @@ func exitsyscall() {
 			systemstack(func() {
 				tryRecordGoroutineProfileWB(gp)
 			})
+		}
+
+		// A syscall can occupy the entire thread without a single poll.
+		// Bound the remaining slice on return, but leave the yield to
+		// the next safe compiler check outside this nosplit path.
+		if goexperiment.Onethread && !simulationScheduling() && pontBudget > 64 {
+			pontBudget = 64
 		}
 
 		// Increment the syscalltick for P, since we're exiting a syscall.
@@ -6214,8 +6265,10 @@ func setcpuprofilerate(hz int32) {
 	if hz < 0 {
 		hz = 0
 	}
-	if goexperiment.Onethread && hz > 0 {
-		throw("CPU profiling is unsupported in onethread mode")
+	// Linux can sample the sole thread with SIGPROF. Simulation must
+	// stay free of asynchronous samples, and fork rejects a live profile.
+	if goexperiment.Onethread && hz > 0 && (GOOS != "linux" || simulationScheduling()) {
+		throw("CPU profiling is unsupported in this single-thread configuration")
 	}
 
 	// Disable preemption, otherwise we can be rescheduled to another thread
@@ -6839,7 +6892,7 @@ var forcegcperiod int64 = 2 * 60 * 1e9
 // haveSysmon indicates whether there is sysmon thread support.
 //
 // No threads on WebAssembly yet, so no sysmon.
-const haveSysmon = GOARCH != "wasm" && GOARCH != "wasm32"
+const haveSysmon = !goexperiment.Onethread && GOARCH != "wasm" && GOARCH != "wasm32"
 
 // Always runs without a P, so write barriers are not allowed.
 //
@@ -7847,15 +7900,11 @@ var randomizeScheduler = raceenabled
 // Executed only by the owner P.
 func runqput(pp *p, gp *g, next bool) {
 	if !haveSysmon && next {
-		// A runnext goroutine shares the same time slice as the
-		// current goroutine (inheritTime from runqget). To prevent a
-		// ping-pong pair of goroutines from starving all others, we
-		// depend on sysmon to preempt "long-running goroutines". That
-		// is, any set of goroutines sharing the same time slice.
-		//
-		// If there is no sysmon, we must avoid runnext entirely or
-		// risk starvation.
-		next = false
+		// A runnext chain shares one time slice. Pont shares its poll
+		// budget too, but a chain of short-lived goroutines can avoid
+		// checks entirely. Bound consecutive handoffs so local work and
+		// the periodic global queue check both make progress.
+		next = goexperiment.Onethread && pontHandoffs < 8
 	}
 	if simulationScheduling() {
 		next = false // (jea add): increases determinism

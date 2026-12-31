@@ -210,10 +210,11 @@ fixed for every branch in that campaign.
   operations in the parent. Use the checkpoint serially and always close it.
 - Bound each scenario. Model timeouts using the bubble clock. Reserve host
   timeouts for hung workers and campaign teardown.
-- Make progress through channel operations, timers and explicit yields.
-  A busy loop waiting for another goroutine can occupy the only thread
-  until the supervisor kills the worker. Avoid thread-local state and
-  code that relies on `LockOSThread` isolating an OS thread.
+- Use channels and timers for synchronization. CPU loops can now share
+  the thread with other runnable goroutines. A spinning goroutine still
+  keeps virtual time from advancing. A blocking syscall can stall the
+  entire worker. Avoid thread-local state and code that relies on
+  `LockOSThread` isolating an OS thread.
 
 The [RPC example](misc/dsim/explore_test.go) freezes live connections and
 drains replies in the parent. The [Tube examples](misc/dsim/tubeprobe/cluster_test.go)
@@ -330,6 +331,72 @@ It adds schedule changes before choice overrides in the search tree.
 During execution, the runtime applies them in the order the contests
 occur. Reduction can delete either kind and shorten multi-decision
 squeezes created through the SDK.
+
+### Explore a CPU-bound operation
+
+A compiler poll charges one unit when control flows back around a loop,
+including loops written with `goto`. Recursive functions and functions
+with indirect calls also poll on entry. The compiler can optimize away a
+loop, so count polls on the compiled program. The **quantum** is the
+budget between scheduler dispatches. When the budget runs out at a safe
+point, the running goroutine yields. If two application goroutines can
+run, the usual squeeze can change which goes next. Every policy, including
+`mixed` and `ucb`, can explore those contests. You choose the quantum for the campaign.
+The policy chooses which candidate schedules to try within that campaign.
+
+Try the deliberately faulty `TestBrokenBatch` from the quick-start binary.
+A producer spends 1,300 iterations preparing a batch, then publishes
+the items one by one. A reader samples the published count. Each access
+is atomic, yet a reader can still observe a partial batch. The invariant allows only zero or
+1,300. Neither loop calls the scheduler explicitly.
+
+```bash
+batch=(-db "$db" -bin "$work/cache.test" -test TestBrokenBatch -seed 42)
+for q in 0 1024 512; do
+  "$p" "${batch[@]}" -quantum "$q" -policy mixed -trials 12 \
+    -report "$work/batch-$q.json" campaign > "$work/batch-$q.ids"
+  cat "$work/batch-$q.json" "$work/batch-$q.ids"
+done
+batch_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0])' "$work/batch-1024.ids")
+"$p" "${batch[@]}" replay "$batch_id"
+"$p" "${batch[@]}" -trials 12 reduce "$batch_id"
+```
+
+On the tested Linux/amd64 build, the default 65,536 polls let the producer
+finish before the reader ran. At 1,024, FIFO let the reader run during
+preparation. Delaying it for one contest moved the read into publication
+and exposed the bug on trial two. At 512, both reads happened too early.
+A smaller quantum can miss a bug. Try several sizes with the same seed
+and compare the reports.
+
+The corrected `TestBatch` builds a private count, then publishes the whole
+batch with one atomic store. A second assertion checks that the final
+count really reaches 1,300. Run a fresh campaign with the same settings
+to check the fix. Replay belongs to the original workload and binary.
+
+```bash
+"$p" -db "$db" -bin "$work/cache.test" -test TestBatch -seed 42 \
+  -quantum 1024 -policy mixed -trials 12 -report "$work/fixed.json" campaign
+cat "$work/fixed.json"
+```
+
+On the same build both versions ran two trials with four compute yields.
+The corrected version returned an empty list of bug IDs and reported
+`DistinctFailures` of zero.
+
+`Quantum` gives the effective budget. `ComputeYields` sums compiler-triggered
+yields across successful worker exits, including inherited prefix work.
+A yield can immediately resume the same goroutine. Only contested choices
+consume squeeze duration. Counts depend on compiler optimizations and
+instrumentation. Keep the exact binary. Replay and reduction restore the
+archived quantum automatically and reject a nonzero override.
+
+For direct SDK use, set `explore.Limits{Quantum: 1024}` in `FreezeWith`.
+To delay the first eligible queue head for one contest, call
+`c.Run(explore.Action{Start: 0, Duration: 1})`. Compare with
+`c.RunPlan(nil)` before using `SearchTree` or the campaign runner.
+Long assembly routines, runtime internals and functions that cannot
+safely yield can run past a budget. Keep the worker timeout enabled.
 
 ### Choose breadth and depth
 
@@ -483,6 +550,7 @@ include examples where good hints helped and misleading hints hurt.
 |---|---|---|
 | `-seed` | 42 | Simulation seed and input to the controller's separate PRNG. Replay reads the archive seed |
 | `-trials` | 64 | Maximum campaign attempts including the baseline, or reduction attempts. Range 1–100,000 |
+| `-quantum` | 0 | Polls per worker dispatch for record and campaign, 1–4,294,967,295. Zero uses the workload setting, normally 65,536 |
 | `-fanout` | 0 | Children per parent, 0–100,000. Zero uses remaining queue space |
 | `-wall` | 0 | Soft campaign duration checked between trials. Trial one always runs. Positive values must be below `-timeout` |
 | `-timeout` | 1m | Hard deadline for the whole workload process, including setup and cleanup |

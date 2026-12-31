@@ -135,6 +135,11 @@ func Funcs(all []*ir.Func) {
 	reassignOracles := make(map[*ir.Func]*ir.ReassignOracle)
 
 	ir.VisitFuncsBottomUp(all, func(list []*ir.Func, recursive bool) {
+		// Preserve the post-inlining call graph result for scheduling
+		// checks so the backend need not repeat the traversal.
+		for _, fn := range list {
+			fn.SetRecursive(recursive)
+		}
 		Batch(list, reassignOracles)
 	})
 }

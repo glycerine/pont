@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -521,8 +522,18 @@ func (opts *goTest) buildArgs(t *tester) (build, run, pkgs, testFlags []string, 
 	if opts.parallel > 0 {
 		build = append(build, "-p="+strconv.Itoa(opts.parallel))
 	}
-	if opts.skip != "" {
-		run = append(run, "-skip="+opts.skip)
+	skip := opts.skip
+	if !t.compileOnly && !opts.compileOnly() {
+		if excluded := pontTestExclusions(opts.pkg); excluded != "" {
+			errprintf("Pont single-thread exclusions for %s: %s\n", opts.pkg, excluded)
+			if skip != "" {
+				skip += "|"
+			}
+			skip += excluded
+		}
+	}
+	if skip != "" {
+		run = append(run, "-skip="+skip)
 	}
 	if t.json {
 		build = append(build, "-json")
@@ -632,6 +643,49 @@ var (
 // N*N thread oversubscription while keeping full build parallelism via -p.
 const maxTestGOMAXPROCS = 32
 
+// Keep upstream test files intact. Apply exact package-local exceptions
+// only in dist, including its secondary build variants. Direct go test
+// invocations still run every requested test.
+func pontTestExclusions(pkg string) string {
+	switch pkg {
+	case "runtime":
+		// Multiple real threads, replacement after locked exit, concurrent
+		// nonpreemptible readers, or a profiler reader in a blocking
+		// syscall (Pont parks that reader cooperatively).
+		return "^Test(CrashDumpsAllThreads|LockOSThreadExit|LockOSThreadAvoidsStatePropagation|ProfBufWakeup|ParallelRWMutexReaders)$"
+	case "os":
+		// A goroutine must run while another blocks the thread in a
+		// synchronous FIFO open or a deliberately blocking pipe read.
+		return "^Test(FifoEOF|NewFileBlock|CloseWithBlockingReadBy(NewFile|Fd))$"
+	case "cmd/api":
+		// The all-platform API comparison typechecks the runtime on
+		// unsupported targets, including 32-bit architectures.
+		return "^TestCheck$"
+	case "cmd/compile/internal/wasm":
+		// Explicitly cross-compiles for js/wasm.
+		return "^TestStructuredControlFlow$"
+	case "cmd/go":
+		// A nested go test must admit a second parallel subtest while
+		// the first holds the only slot (default -parallel=GOMAXPROCS).
+		return "^TestScript$/^test_finished_subtest_goroutines$"
+	case "cmd/internal/testdir":
+		// The assembly check forces CGO_ENABLED=1 and builds with
+		// the race detector, which needs a multi-thread runtime.
+		return `^Test$/^codegen$/^race\.go$`
+	case "syscall":
+		// Deliberately bypasses the poller and blocks in syscall.Read.
+		return "^TestAllThreadsSyscallBlockedSyscall$"
+	case "internal/trace":
+		// Requires an actual GOMAXPROCS change or a trace generation
+		// recorded while another thread is blocked in syscall.Read.
+		return "^TestTrace(Stacks|WaitOnPipe)$"
+	case "sync":
+		// Requires GOMAXPROCS to grow from one to two processors.
+		return "^TestStripeGrow$"
+	}
+	return ""
+}
+
 func (t *tester) registerStdTest(pkg string) {
 	const stdTestHeading = "Testing packages." // known to addTest for a safety check
 	gcflags := gogcflags
@@ -662,7 +716,28 @@ func (t *tester) registerStdTest(pkg string) {
 				gt.env = []string{"GOMAXPROCS=" + strconv.Itoa(maxTestGOMAXPROCS)}
 			}
 		}
-		return gt.run(t)
+		// A shared -skip could mask unrelated tests in another package.
+		// Split out only packages with exclusions, keeping the rest batched.
+		var failures []error
+		start := 0
+		for i, pkg := range stdMatches {
+			if pontTestExclusions(pkg) == "" {
+				continue
+			}
+			if i > start {
+				gt.pkgs = stdMatches[start:i]
+				failures = append(failures, gt.run(t))
+			}
+			gt.pkg, gt.pkgs = pkg, nil
+			failures = append(failures, gt.run(t))
+			gt.pkg = ""
+			start = i + 1
+		}
+		if start < len(stdMatches) {
+			gt.pkgs = stdMatches[start:]
+			failures = append(failures, gt.run(t))
+		}
+		return errors.Join(failures...)
 	})
 }
 
@@ -1070,7 +1145,7 @@ func (t *tester) registerTests() {
 		}
 	}
 
-	if t.raceDetectorSupported() && !t.msan && !t.asan {
+	if t.hasParallelism() && t.raceDetectorSupported() && !t.msan && !t.asan {
 		// N.B. -race is incompatible with -msan and -asan.
 		t.registerRaceTests()
 	}
@@ -1680,11 +1755,7 @@ func (t *tester) runPending(nextTest *distTest) {
 // internal/testenv.HasParallelism, which can't be used here
 // because cmd/dist can not import internal packages during bootstrap.
 func (t *tester) hasParallelism() bool {
-	switch goos {
-	case "js", "wasip1":
-		return false
-	}
-	return true
+	return false // Pont has exactly one P and one OS thread.
 }
 
 func (t *tester) raceDetectorSupported() bool {

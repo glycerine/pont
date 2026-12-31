@@ -106,6 +106,9 @@ func mismatch[T comparable](name string, want, got []T) error {
 }
 
 func compareReport(want, got Result) error {
+	if want.ComputeYields != got.ComputeYields {
+		return &Divergence{"compute yields", 0, want.ComputeYields, got.ComputeYields}
+	}
 	if want.TimedOut != got.TimedOut {
 		return &Divergence{"timeout", 0, want.TimedOut, got.TimedOut}
 	}

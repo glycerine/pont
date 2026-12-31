@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"testing/explore"
 	"testing/synctest"
@@ -102,5 +103,60 @@ func TestCacheRefresh(t *testing.T) {
 			}
 		}
 		t.Fatal("missed stale cache fill")
+	})
+}
+
+// TestBatch builds the entire batch privately. The reader can only
+// observe the initial count or the complete batch after the single store.
+func TestBatch(t *testing.T) {
+	runBatch(t, "batch-v2", func(published *uint32, prepared uint32) {
+		var staged uint32
+		for range prepared {
+			staged++
+		}
+		atomic.StoreUint32(published, staged)
+	})
+}
+
+// TestBrokenBatch is the deliberately faulty control for the explorer.
+// Each increment is atomic, but a reader can see a partial batch.
+func TestBrokenBatch(t *testing.T) {
+	runBatch(t, "broken-batch-v1", func(published *uint32, prepared uint32) {
+		for range prepared {
+			atomic.AddUint32(published, 1)
+		}
+	})
+}
+
+func runBatch(t *testing.T, setup string, publish func(*uint32, uint32)) {
+	seed := resetSeed(t)
+	synctest.Test(t, func(t *testing.T) {
+		c, err := explore.Freeze(func() {
+			var prepared, published uint32
+			observed := make(chan uint32, 1)
+			go func() { observed <- atomic.LoadUint32(&published) }()
+			const size = 1300
+			for range size {
+				atomic.AddUint32(&prepared, 1)
+			}
+			publish(&published, atomic.LoadUint32(&prepared))
+			n := <-observed
+			explore.Sometimes("reader saw publication", n > 0)
+			explore.Always("batch visible atomically", n == 0 || n == size)
+			explore.Always("batch fully published", atomic.LoadUint32(&published) == size)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if handled, err := c.Control(seed, setup); handled {
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if r, err := c.RunPlan(nil); err != nil || r.Failed() {
+			t.Fatal(r, err)
+		}
 	})
 }

@@ -7,8 +7,10 @@
 package filelock
 
 import (
+	"internal/goexperiment"
 	"io/fs"
 	"syscall"
+	"time"
 )
 
 type lockType int16
@@ -19,8 +21,20 @@ const (
 )
 
 func lock(f File, lt lockType) (err error) {
+	op := int(lt)
+	if goexperiment.Onethread && lt != syscall.LOCK_UN {
+		// Another goroutine in this process may hold the lock. A
+		// blocking flock would prevent that goroutine from releasing it.
+		op |= syscall.LOCK_NB
+	}
+	delay := time.Millisecond
 	for {
-		err = syscall.Flock(int(f.Fd()), int(lt))
+		err = syscall.Flock(int(f.Fd()), op)
+		if op&syscall.LOCK_NB != 0 && err == syscall.EWOULDBLOCK {
+			time.Sleep(delay)
+			delay = min(delay*2, 16*time.Millisecond)
+			continue
+		}
 		if err != syscall.EINTR {
 			break
 		}

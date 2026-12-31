@@ -20,6 +20,8 @@ type campaignTrial struct {
 }
 
 type costStats struct {
+	Quantum                                            uint32
+	ComputeYields                                      uint64
 	Fanout, CombinedTrials, MaxDepth                   int
 	PromotionNS, ReusedPrefixNS, RootOverheadNS        int64
 	FailedPromotions, UnprofitableEvictions            int

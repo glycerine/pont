@@ -270,6 +270,10 @@ func (c *Checkpoint) Minimize(r Result, budget int) (Result, error) {
 	if err := c.Replay(r); err != nil {
 		return r, err
 	}
+	if r.Quantum != 0 {
+		defer func(old uint32) { c.quantum = old }(c.quantum)
+		c.quantum = r.Quantum
+	}
 	want := r.Signature()
 	for budget > 0 {
 		plan := r.Plan()

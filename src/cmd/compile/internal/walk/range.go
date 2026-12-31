@@ -6,6 +6,7 @@ package walk
 
 import (
 	"go/constant"
+	"internal/buildcfg"
 	"unicode/utf8"
 
 	"cmd/compile/internal/base"
@@ -161,6 +162,15 @@ func (w *walkState) walkRange(nrange *ir.RangeStmt) ir.Node {
 			// old typechecker doesn't know OSLICEARR, so we set types explicitly
 			hs.SetType(types.NewSlice(elem))
 			hs.SetTypecheck(1)
+		}
+
+		if buildcfg.Experiment.Onethread {
+			// A backedge poll can move the stack. Keep the typed slice
+			// base live across the call, never an untracked uintptr.
+			tmp := ir.NewIndexExpr(base.Pos, hs, hv1)
+			tmp.SetBounded(true)
+			body = []ir.Node{rangeAssign2(w.curfunc, nrange, hv1, tmp)}
+			break
 		}
 
 		// We use a "pointer" to keep track of where we are in the backing array
