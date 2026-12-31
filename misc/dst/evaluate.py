@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Run the held-out workload matrix with a local Pont build and Tube checkout."""
 import argparse
-from experiments import batch, digest, publish
 import json
 import os
 import platform
@@ -9,6 +8,8 @@ from collections import defaultdict
 from pathlib import Path
 import subprocess
 import time
+
+from experiments import batch, digest, publish
 
 
 def summarize(output):

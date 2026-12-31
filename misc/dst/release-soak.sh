@@ -26,7 +26,9 @@ go test -c -o "$out/rpc" ../misc/dsim/{rpc,explore}_test.go
 cd "$GOROOT/misc/dst"
 go test -count=1 -timeout=2m ./...
 go vet ./...
+python3 -B -m unittest -q test_experiments
 go build -o "$out/runner" .
+go test -c -tags=pontfixture -o "$out/batch.test" ./test_vectors/batch
 go test -c -o "$out/demo" ./demo
 if [[ -n ${RPC25519:-} ]]; then
  # Match evaluate.py's physical working directory even for a symlinked
@@ -57,9 +59,23 @@ PYTHON
 }
 # Exercise a forced GC across the automatic probe and explicit replay. A
 # variable number of background scavenger yields used to change this queue.
+# Check parallel execution and rebuilding a report from durable per-test results.
+batch_args=(-db corpus -bin ./batch.test -max-squeeze 4 -quanta 65536,16384 -rotation short -trials 12 -resume batch -ids)
+./runner "${batch_args[@]}" -jobs 2 -report batch-first.json campaign >batch-first.ids
+./runner "${batch_args[@]}" -jobs 1 -report batch-again.json campaign >batch-again.ids
+cmp batch-first.json batch-again.json
+cmp batch-first.ids batch-again.ids
+python3 - <<'PYTHON'
+import json
+rows = json.load(open("batch-first.json"))
+if ([r["Test"] for r in rows] != ["TestA", "TestB"] or
+        any(not r["IDs"] or not r["Stats"]["SchedulerSwaps"] or
+            r["Stats"]["Rotation"] != "short" for r in rows)):
+    raise SystemExit("incomplete parallel campaign")
+PYTHON
 record_replay_probe ./rpc TestForkRPC 1010 rpc.pont
 PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Quanta|Guidance|Training|Rotation)$' -test.v -test.timeout=10m
-sha256sum explore runner rpc demo > builds.sha256
+sha256sum explore runner rpc demo batch.test > builds.sha256
 if [[ -f tube ]]; then sha256sum tube >> builds.sha256; fi
 # A single long-lived root reveals leaks across promotions that would be
 # hidden by a new workload executable on each iteration.

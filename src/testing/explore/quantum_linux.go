@@ -50,6 +50,7 @@ type quantumStats struct {
 // Contest indices and the residual poll budget at a Boundary depend on
 // the quantum. Never move a child or a priced prefix to another queue.
 type quantumSearch struct {
+	initial   int // untried baseline children at the front during a short rotation
 	stats     quantumStats
 	feedback  arm
 	queue     []campaignTrial
@@ -107,4 +108,26 @@ func (a *allocator) chooseQuantum(searches []quantumSearch, step int) *quantumSe
 		}
 	}
 	return best
+}
+
+// With little time per quantum, cover distinct starting decisions before
+// spending the budget on nearby descendants. Every third selection can
+// still descend, and an exhausted prefix never restricts the selector.
+// Move the selected item to the front for the retention cost model.
+func (s *quantumSearch) selectTrial(a *allocator, step int) {
+	q := s.queue
+	eligible := q
+	if s.initial > 0 && s.stats.Trials%3 != 0 {
+		eligible = q[:s.initial]
+	}
+	j := a.choose(eligible, step, s.stats.Quantum)
+	q[0], q[j] = q[j], q[0]
+	if s.initial > 0 {
+		if j < s.initial {
+			s.initial--
+		} else {
+			// Keep the displaced child within the prefix after queue[0] is removed.
+			q[j], q[s.initial] = q[s.initial], q[j]
+		}
+	}
 }

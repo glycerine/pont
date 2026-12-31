@@ -17,7 +17,10 @@ def campaign(out, key, case, stage, seed, mode, limit, args):
     test = fixtures.TESTS[case]
     binary = out / f"{fixtures.target(case)}-{stage}"
     env = dict(os.environ, BRIEF_DST_SEED=str(seed), BRIEF_DST_SECS=str(args.seconds))
-    workload = [out / "runner", "-db", out / "corpus", "-bin", binary,
+    # A time-limited campaign must not start with history from the
+    # equal-trial comparison on that same seed.
+    corpus = out / ("corpus-" + limit if mode == "warm" else "corpus")
+    workload = [out / "runner", "-db", corpus, "-bin", binary,
                 "-run", "^" + test + "$", "-seed", str(seed), "-timeout", "3m"]
     policy = {"baseline": "fifo", "warm": "auto"}.get(mode, mode)
     trials = 1 if mode == "baseline" else args.trials if limit == "trials" else 100000
@@ -46,7 +49,8 @@ def campaign(out, key, case, stage, seed, mode, limit, args):
                 return outcome
             raise
         stats = json.loads(report.read_text())
-        if stats["Test"] != test or stats["Seed"] != seed or ids != stats["IDs"]:
+        if (stats["Test"] != test or stats["Seed"] != seed or ids != stats["IDs"]
+                or stats["Policy"] != policy or not 1 <= stats["Trials"] <= trials):
             raise ValueError("campaign identity mismatch")
         outcome.update(elapsedNS=time.monotonic_ns()-begin, stats=stats)
         if stats.get("Skipped"):
@@ -138,7 +142,9 @@ def main():
         ledger.finish()
         summary = summarize(ledger.rows)
         publish(out / "summary.json", json.dumps(summary, indent=2) + "\n")
-        if any(row["inconclusive"] or (row["stage"] == "after" and row["findings"]) for row in ledger.rows):
+        if any(row["inconclusive"] or (row["stage"] == "after" and row["findings"]) or
+               (row["case"] == "tube" and row["stage"] == "before" and
+                row["mode"] == "baseline" and not row["findings"]) for row in ledger.rows):
             raise SystemExit("unexpected or inconclusive results, inspect trials.jsonl")
 
 

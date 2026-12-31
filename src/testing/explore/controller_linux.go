@@ -221,8 +221,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		c.quantum = current.stats.Quantum
 		p := &current.retention
 		queue := current.queue
-		j := policy.choose(queue, i, c.quantum)
-		queue[0], queue[j] = queue[j], queue[0]
+		current.selectTrial(policy, i)
 		q := queue[0]
 		if err := p.prepare(c, queue[:min(budget-i, len(queue))]); err != nil {
 			return costStats{}, err
@@ -307,6 +306,9 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 			limit = capacity / len(searches)
 		}
 		current.queue = q.extend(current.queue, i, r, limit, stats.Fanout, stats.MaxSqueeze)
+		if q.parent < 0 && policy.rotation == "short" {
+			current.initial = len(current.queue)
+		}
 	}
 	if len(searches) > 1 {
 		for _, search := range searches {

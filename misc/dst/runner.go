@@ -5,11 +5,9 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -121,16 +119,11 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 	if op == "campaign" && !options.fresh && (options.policy == "auto" || options.policy == "linucb") {
 		// Hash once per suite. The controller checks its own mapped binary
 		// again before using or returning any training data.
-		f, err := os.Open(binary)
+		sum, err := fileDigest(binary)
 		if err != nil {
 			return err
 		}
-		h := sha256.New()
-		_, err = io.Copy(h, f)
-		if err = errors.Join(err, f.Close()); err != nil {
-			return err
-		}
-		options.build = fmt.Sprintf("%x", h.Sum(nil))
+		options.build = fmt.Sprintf("%x", sum)
 	}
 	if op == "campaign" || op == "record" {
 		names, err := listTests(binary, pattern, seed, timeout, options.policy)
@@ -290,7 +283,7 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 		}
 		cancel()
 		done <- completion{result, func() error {
-			err := options.collect(s, op, dir, input, parent, scope, result, runErr)
+			err := options.collect(s, op, dir, input, parent, scope, seed, result, runErr)
 			if err == nil {
 				os.RemoveAll(dir)
 			} else {
@@ -302,7 +295,7 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 	return nil
 }
 
-func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, scope string, result *testResult, runErr error) error {
+func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, scope string, seedForReport uint64, result *testResult, runErr error) error {
 	files, err := filepath.Glob(dir + "/bug-*")
 	if err != nil {
 		return err
@@ -341,7 +334,12 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 		if err != nil {
 			return err
 		}
-		if !json.Valid(stats) {
+		var identity struct {
+			Trials int
+			Seed   uint64
+			Policy string
+		}
+		if json.Unmarshal(stats, &identity) != nil || identity.Trials < 1 || identity.Seed != seedForReport || identity.Policy != options.policy {
 			return errors.New("invalid campaign report")
 		}
 		// An older workload would silently ignore PONT_QUANTA.

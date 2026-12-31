@@ -94,7 +94,8 @@ def build(repo, output, cases):
                     adapt_tube(src, repo)
                     package = "./tube"
                 subprocess.run([go, "test", "-c", "-mod=readonly", "-buildvcs=false",
-                                "-tags=synctest", "-o", output / f"{kind}-{stage}", package],
+                                "-tags=synctest", "-covermode=atomic", "-coverpkg=" + package,
+                                "-o", output / f"{kind}-{stage}", package],
                                cwd=src, env=env, check=True)
 
 

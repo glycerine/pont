@@ -138,9 +138,9 @@ func TestHeldOutRotation(t *testing.T) {
 		t.Skip("set PONT_HELD_OUT=1 to compare rotations")
 	}
 	for _, budget := range []int{12, 16, 32} {
-		compareQuanta(t, 12101, 64, budget, "", []string{"uniform", "mixed"})
+		compareQuanta(t, 13101, 64, budget, "", []string{"uniform", "mixed"})
 		for _, rotation := range []string{"full", "short"} {
-			compareQuanta(t, 12101, 64, budget, rotation, []string{"auto"})
+			compareQuanta(t, 13101, 64, budget, rotation, []string{"auto"})
 		}
 	}
 }
