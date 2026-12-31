@@ -1,7 +1,12 @@
-# golang_determinator : determinstic simulation testing for Go
+# Project Ogilvie
 
-This project forks the Go runtime and updates it to have
-replayable, deterministic, single threaded execution. 
+Project Ogilvie is a determinator and guided fuzzer for Go, based on a custon single-threaded
+Go runtime heavily modified to make its execution reproducible. 
+
+Ogilvie does DST (determinstic simulation testing) on Go
+test programs. [Gosimnet](https://github.com/glycerine/gosimnet) or an equivalent synctest based network mock
+should be used to mock networking entirely in memory in a single process.
+Disk I/O should be simulated in memory.
 
 Similar to the RR debuger and the commercial Anthithesis offering, golang_determinator
 lets the user test Go projects under "squeeze" scheduling, to
