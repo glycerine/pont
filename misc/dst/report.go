@@ -24,7 +24,7 @@ func campaignJSON(results []testResult) ([]byte, error) {
 		return json.Marshal(results)
 	}
 	r := results[0]
-	if r.Error != "" {
+	if r.Error != "" || r.Stopped {
 		return json.Marshal(r)
 	}
 	var stats map[string]any

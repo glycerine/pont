@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"testing/explore"
 	"time"
 
 	"github.com/glycerine/pont/dst/bugs"
@@ -25,9 +27,11 @@ import (
 type batchJournal struct {
 	dir      *os.File
 	identity [32]byte
+	pass     uint64
 }
 
 type batchSpec struct {
+	Continuous                                          bool `json:",omitempty"`
 	Version                                             int
 	Runner, Binary                                      [32]byte
 	Database, Pattern, Policy, Quanta, Rotation, Inputs string
@@ -41,11 +45,34 @@ type batchSpec struct {
 }
 
 type completedTest struct {
+	Pass     uint64
 	Batch    [32]byte
 	Result   testResult
 	Scope    string
 	Previous [32]byte
 	Update   []byte
+}
+
+// Changing -jobs or affinity on resume must not change the worker width
+// that selected the plans. openBatch verifies the full manifest under
+// the directory lock before using any results or learning.
+func (o *campaignOptions) resumeWidth() error {
+	data, err := os.ReadFile(filepath.Join(o.resume, "manifest.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var spec batchSpec
+	if json.Unmarshal(data, &spec) != nil || spec.Workers < 1 || spec.Workers > explore.MaxWorkers {
+		return errors.New("invalid worker count in resume manifest")
+	}
+	if o.jobs*spec.Workers > 256 {
+		return fmt.Errorf("resume uses %d workers per test, reduce -jobs to %d or less", spec.Workers, 256/spec.Workers)
+	}
+	o.workers = spec.Workers
+	return nil
 }
 
 func fileDigest(path string) ([32]byte, error) {
@@ -64,7 +91,7 @@ func fileDigest(path string) ([32]byte, error) {
 }
 
 func (o campaignOptions) openBatch(binary, pattern string, seed uint64, budget int, timeout time.Duration, names []string) (*batchJournal, error) {
-	spec := batchSpec{Version: 1, Pattern: pattern, Policy: o.policy, Quanta: o.quanta, Rotation: o.rotation,
+	spec := batchSpec{Version: 1, Continuous: o.continuous != nil, Pattern: pattern, Policy: o.policy, Quanta: o.quanta, Rotation: o.rotation,
 		Tests: names, Seed: seed, Workers: o.workers, Trials: budget, Fanout: o.fanout, Quantum: o.quantum, MaxSqueeze: o.maxSqueeze,
 		Timeout: timeout, Wall: o.wall, CheckpointKiB: o.checkpointKiB, Fresh: o.fresh, Inputs: o.inputs,
 		Runtime: map[string]string{}}
@@ -99,12 +126,43 @@ func (o campaignOptions) openBatch(binary, pattern string, seed uint64, budget i
 	if err != nil {
 		return nil, err
 	}
-	j := &batchJournal{dir, sha256.Sum256(data)}
-	if err = j.init(data); err != nil {
+	j := &batchJournal{dir: dir, identity: sha256.Sum256(data)}
+	err = j.init(data)
+	if err == nil && spec.Continuous {
+		err = j.readPass()
+	}
+	if err != nil {
 		j.close()
 		return nil, fmt.Errorf("resume %s: %w", o.resume, err)
 	}
 	return j, nil
+}
+
+// Reuse the same per-test files across passes. The cursor advances only
+// after all results are committed and the report has been published.
+func (j *batchJournal) readPass() error {
+	b, err := os.ReadFile(filepath.Join(j.dir.Name(), "pass"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(b) != 8+sha256.Size || sha256.Sum256(b[:8]) != [sha256.Size]byte(b[8:]) {
+		return errors.New("invalid campaign pass number")
+	}
+	j.pass = binary.LittleEndian.Uint64(b)
+	return nil
+}
+
+func (j *batchJournal) advance() error {
+	b := binary.LittleEndian.AppendUint64(nil, j.pass+1)
+	sum := sha256.Sum256(b)
+	if err := j.publish(filepath.Join(j.dir.Name(), "pass"), append(b, sum[:]...)); err != nil {
+		return err
+	}
+	j.pass++
+	return nil
 }
 
 func (j *batchJournal) init(data []byte) error {
@@ -154,7 +212,7 @@ func (j *batchJournal) commit(s *bugs.Store, r testResult, scope string, update 
 		}
 		return nil
 	}
-	row := completedTest{Batch: j.identity, Result: r, Scope: scope, Update: update}
+	row := completedTest{Batch: j.identity, Pass: j.pass, Result: r, Scope: scope, Update: update}
 	if update != nil {
 		prior, err := s.Learning(scope)
 		if err != nil {
@@ -202,10 +260,12 @@ func (j *batchJournal) restore(s *bugs.Store, r *testResult) (bool, error) {
 		return false, nil
 	}
 	path := j.path(r.Test)
-	raw, err := os.ReadFile(path + ".done")
-	pending := errors.Is(err, os.ErrNotExist)
-	if pending {
-		raw, err = os.ReadFile(path + ".pending")
+	// A pending update for this pass can coexist with the preceding
+	// pass's completed record. Finish the update first.
+	raw, err := os.ReadFile(path + ".pending")
+	pending := err == nil
+	if errors.Is(err, os.ErrNotExist) {
+		raw, err = os.ReadFile(path + ".done")
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
@@ -216,8 +276,12 @@ func (j *batchJournal) restore(s *bugs.Store, r *testResult) (bool, error) {
 	var row completedTest
 	if len(raw) <= sha256.Size || sha256.Sum256(raw[sha256.Size:]) != [sha256.Size]byte(raw) ||
 		json.Unmarshal(raw[sha256.Size:], &row) != nil || row.Batch != j.identity ||
+		row.Pass > j.pass || pending && row.Pass != j.pass ||
 		row.Result.Test != r.Test || row.Result.Error != "" || len(row.Result.Stats) == 0 {
 		return false, fmt.Errorf("invalid batch record for %s", r.Test)
+	}
+	if row.Pass != j.pass {
+		return false, nil
 	}
 	for _, id := range row.Result.IDs {
 		if _, err = s.Get(id); err != nil {

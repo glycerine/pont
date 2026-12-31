@@ -23,6 +23,8 @@ import (
 )
 
 type campaignOptions struct {
+	continuous     context.Context // non-nil while running successive passes
+	autoWorkers    bool
 	jobs, workers  int
 	resume, inputs string
 	dbPath         string
@@ -135,8 +137,11 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 		options.build = fmt.Sprintf("%x", sum)
 	}
 	if op == "campaign" || op == "record" {
-		names, err := listTests(binary, pattern, seed, timeout, options.policy, options.workers, options.checkpointKiB)
+		names, err := options.listTests(binary, pattern, seed, timeout)
 		if err != nil {
+			if options.stopping() && errors.Is(err, context.Canceled) {
+				return nil
+			}
 			return err
 		}
 		if op == "campaign" || len(names) != 1 {
@@ -153,12 +158,14 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 }
 
 type testResult struct {
+	trials   int
 	pattern  string
 	Test     string
 	IDs      []string
 	Stats    json.RawMessage `json:",omitempty"`
 	Error    string          `json:",omitempty"`
 	TimedOut bool            `json:",omitempty"`
+	Stopped  bool            `json:",omitempty"`
 }
 
 // Only the coordinator touches YogaDB, the journal or test results.
@@ -222,7 +229,7 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 				return errors.New("archive predates test discovery, supply -run with its test name")
 			}
 		} else if pattern != "" {
-			names, err := listTests(binary, pattern, a.Seed, timeout, "", 1, 0)
+			names, err := options.listTests(binary, pattern, a.Seed, timeout)
 			if err != nil {
 				return err
 			}
@@ -261,15 +268,29 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 	if filter == "" {
 		filter = "^" + regexp.QuoteMeta(test) + "$"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(options.context(), timeout)
 	cmd := exec.CommandContext(ctx, binary, "-test.run="+filter, "-test.timeout="+timeout.String())
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	if options.continuous != nil {
+		// Only dst should receive the terminal interrupt. Let a cooperative
+		// controller finish its round and publish its findings and learning.
+		// A stuck workload or an older controller still has a firm deadline.
+		cmd.SysProcAttr.Setpgid = true
+		cmd.Cancel = func() error {
+			if ctx.Err() == context.Canceled {
+				return os.WriteFile(dir+"/stop", nil, 0600)
+			}
+			return cmd.Process.Kill()
+		}
+		cmd.WaitDelay = 2 * time.Second
+	}
 	wall := ""
 	if options.wall > 0 {
 		wall = options.wall.String()
 	}
 	cmd.Env = append(os.Environ(),
+		"PONT_CONTINUOUS="+strconv.FormatBool(options.continuous != nil),
 		"PONT_TRACE_CHUNKS=1", "PONT_WORKERS="+strconv.Itoa(options.workers),
 		"PONT_MAX_SQUEEZE="+strconv.Itoa(options.maxSqueeze), "PONT_ROTATION="+options.rotation,
 		"PONT_LEARNING_BUILD="+options.build,
@@ -280,22 +301,41 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 		"PONT_QUANTUM="+strconv.Itoa(options.quantum), "PONT_QUANTA="+options.quanta, "PONT_CAMPAIGN_WALL="+wall)
 	cmd.Stderr = os.Stderr
 	cmd.Stdout = os.Stderr
+	var diagnostic diagnosticTail
+	if options.continuous != nil {
+		cmd.Stderr, cmd.Stdout = &diagnostic, &diagnostic
+	}
 	if err := cmd.Start(); err != nil {
 		cancel()
+		if options.stopping() && errors.Is(err, context.Canceled) {
+			started = true
+			os.RemoveAll(dir)
+		}
 		return err
 	}
 	started = true
 	go func() {
 		runErr := cmd.Wait()
-		if runErr != nil {
+		if ctx.Err() == context.Canceled {
+			// CommandContext reports cancellation even for a clean stop.
+			// A forced stop can still leave published findings to import.
+			if cmd.ProcessState != nil && cmd.ProcessState.Success() {
+				runErr = nil
+			} else if exit, ok := runErr.(*exec.ExitError); ok && exit.Sys().(syscall.WaitStatus).Signal() == syscall.SIGKILL {
+				runErr = context.Canceled
+			}
+		} else if runErr != nil {
 			runErr = errors.Join(ctx.Err(), runErr)
 		}
 		cancel()
 		done <- completion{result, func() error {
 			err := options.collect(s, op, dir, input, parent, scope, seed, result, runErr)
-			if err == nil {
+			if err == nil || options.continuous != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				os.RemoveAll(dir)
 			} else {
+				if len(diagnostic) > 0 {
+					fmt.Fprintln(os.Stderr, string(diagnostic))
+				}
 				fmt.Fprintln(os.Stderr, "retained campaign files in", dir)
 			}
 			return err
@@ -345,6 +385,7 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 		}
 		var identity struct {
 			Trials, Workers, PeakInFlight, Rounds int
+			Stopped                               bool
 			Seed                                  uint64
 			Policy                                string
 		}
@@ -381,6 +422,12 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 			}
 		}
 		result.Stats = stats
+		result.trials = identity.Trials
+		if identity.Stopped && options.journal != nil {
+			// A resumable test must rerun this seed. Do not mark it done
+			// or credit its partial training a second time on restart.
+			return nil
+		}
 		// The done marker and successful process exit must both precede
 		// publication. Failed tests may still have yielded valid bug files.
 		var update []byte
@@ -397,8 +444,8 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 
 var validTest = regexp.MustCompile(`^Test[\p{L}\p{Nd}_]*$`)
 
-func listTests(binary, pattern string, seed uint64, timeout time.Duration, policy string, workers int, checkpointKiB int64) ([]string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func (options *campaignOptions) listTests(binary, pattern string, seed uint64, timeout time.Duration) ([]string, error) {
+	ctx, cancel := context.WithTimeout(options.context(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "-test.list=^Test", "-test.run="+pattern)
 	cmd.Env = append(os.Environ(), "PONT_LIST_TESTS=1", "PONT_CONTROL_DIR=", "GO_DSIM_SEED="+strconv.FormatUint(seed, 10))
@@ -415,16 +462,25 @@ func listTests(binary, pattern string, seed uint64, timeout time.Duration, polic
 	if body == "" {
 		return nil, fmt.Errorf("no top-level tests match -run %q", pattern)
 	}
-	if (policy == "auto" || policy == "linucb") && !strings.HasPrefix(trailer, "PONT_AUTO_POLICY_V1\n") {
-		return nil, fmt.Errorf("test binary lacks -policy %s: rebuild it with the current Pont go test -c or use -policy mixed", policy)
-	}
-	if workers > 1 && !strings.Contains(trailer, "\nPONT_WORKERS_V1\n") {
-		return nil, errors.New("test binary lacks -workers: rebuild it with the current Pont go test -c")
-	}
-	if workers > 1 && checkpointKiB > 0 && !strings.Contains(trailer, "\nPONT_POOL_PROMOTION_V1\n") {
-		return nil, errors.New("test binary lacks parallel promotion: rebuild it with the current Pont go test -c")
+	if (options.policy == "auto" || options.policy == "linucb") && !strings.HasPrefix(trailer, "PONT_AUTO_POLICY_V1\n") {
+		return nil, fmt.Errorf("test binary lacks -policy %s: rebuild it with the current Pont go test -c", options.policy)
 	}
 	names := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+	if options.autoWorkers {
+		options.jobs = min(options.jobs, len(names))
+		options.workers = availableWorkers(options.jobs)
+		if options.resume != "" {
+			if err := options.resumeWidth(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if options.workers > 1 && !strings.Contains(trailer, "\nPONT_WORKERS_V1\n") {
+		return nil, errors.New("test binary lacks -workers: rebuild it with the current Pont go test -c")
+	}
+	if options.workers > 1 && options.checkpointKiB > 0 && !strings.Contains(trailer, "\nPONT_POOL_PROMOTION_V1\n") {
+		return nil, errors.New("test binary lacks parallel promotion: rebuild it with the current Pont go test -c")
+	}
 	for _, name := range names {
 		if !validTest.MatchString(name) {
 			return nil, fmt.Errorf("unexpected test name %q", name)
@@ -449,6 +505,13 @@ func (options campaignOptions) runSuite(s *bugs.Store, op, binary, input string,
 		defer j.close()
 		options.journal = j
 	}
+	if options.continuous != nil {
+		return options.runContinuously(s, binary, seed, budget, timeout, names, pattern)
+	}
+	return options.runPass(s, op, binary, input, seed, budget, timeout, names, pattern, nil)
+}
+
+func (options campaignOptions) runPass(s *bugs.Store, op, binary, input string, seed uint64, budget int, timeout time.Duration, names []string, pattern string, progress *campaignProgress) error {
 	results := make([]testResult, len(names))
 	seen := map[string]bool{}
 	var pending []int
@@ -470,11 +533,11 @@ func (options campaignOptions) runSuite(s *bugs.Store, op, binary, input string,
 	active := 0
 	var failures []error
 	for active != 0 || len(pending) > 0 {
-		for active < options.jobs && len(pending) > 0 {
+		for active < options.jobs && len(pending) > 0 && !options.stopping() {
 			i := pending[0]
 			pending = pending[1:]
 			name := names[i]
-			if len(names) > 1 {
+			if len(names) > 1 && progress == nil {
 				fmt.Fprintf(os.Stderr, "[%d/%d] %s\n", i+1, len(names), name)
 			}
 			path := input
@@ -484,11 +547,26 @@ func (options campaignOptions) runSuite(s *bugs.Store, op, binary, input string,
 			options.startTest(s, op, binary, path, seed, budget, timeout, &results[i], done)
 			active++
 		}
+		if active == 0 {
+			break
+		}
 		job := <-done
 		active--
-		if err := job.finish(); err != nil {
+		err := job.finish()
+		job.result.TimedOut = errors.Is(err, context.DeadlineExceeded)
+		if progress != nil {
+			progress.completed(job.result, seed)
+		}
+		if err != nil {
+			if options.stopping() && errors.Is(err, context.Canceled) {
+				job.result.Stopped = true
+				continue
+			}
 			job.result.Error = err.Error()
-			job.result.TimedOut = errors.Is(err, context.DeadlineExceeded)
+			if progress != nil && job.result.TimedOut {
+				fmt.Fprintf(os.Stderr, "%s timed out at seed %d, moving on\n", job.result.Test, seed)
+				continue
+			}
 			failures = append(failures, err)
 		}
 	}
@@ -497,6 +575,12 @@ func (options campaignOptions) runSuite(s *bugs.Store, op, binary, input string,
 		ids = append(ids, r.IDs...)
 	}
 	if op == "campaign" {
+		if progress != nil {
+			for _, i := range pending {
+				results[i].Stopped = true
+			}
+			return errors.Join(options.publishPass(results, ids), errors.Join(failures...))
+		}
 		err := options.reportCampaign(results, ids)
 		if len(failures) != 0 {
 			// The summary already lists each incomplete test and its error.

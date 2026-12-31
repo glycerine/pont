@@ -77,7 +77,8 @@ echo '{"Seed":18446744073709551615,"Trials":1}' > stats
 		t.Fatal(err)
 	}
 	run := func(flags ...string) (string, string, error) {
-		args := append([]string{"-bin", workload, "-timeout", "1s"}, flags...)
+		// This legacy fixture has no pool protocol. Exercise a finite pass.
+		args := append([]string{"-bin", workload, "-timeout", "1s", "-trials", "64", "-workers", "1"}, flags...)
 		cmd := exec.Command(dst, append(args, "campaign")...)
 		cmd.Dir = d
 		cmd.Env = append(os.Environ(), "TMPDIR="+d)

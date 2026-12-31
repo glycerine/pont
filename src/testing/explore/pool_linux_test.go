@@ -239,6 +239,37 @@ func TestCooperativeLimits(t *testing.T) {
 	}
 }
 
+// A requested stop completes the current round and still publishes its
+// feedback. A finite campaign ignores the optional stop mechanism.
+func TestCampaignStop(t *testing.T) {
+	cooperative(t, 3)
+	dir := t.TempDir()
+	t.Setenv("PONT_CONTROL_DIR", dir)
+	t.Setenv("PONT_CONTINUOUS", "true")
+	c, err := Freeze(func() {
+		Buggify("retry")
+		Always("invariant", false)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	calls := 0
+	save := func(string, Result) error {
+		calls++
+		return os.WriteFile(dir+"/stop", nil, 0600)
+	}
+	stats, err := c.campaign(42, 20, save)
+	if err != nil || !stats.Stopped || stats.WallLimitReached || stats.Trials != 1 || calls != 1 || stats.DistinctFailures != 1 {
+		t.Fatal(stats, calls, err)
+	}
+	t.Setenv("PONT_CONTINUOUS", "false")
+	stats, err = c.campaign(42, 20, save)
+	if err != nil || stats.Stopped || stats.Trials != 2 || calls != 3 {
+		t.Fatal(stats, calls, err)
+	}
+}
+
 // A large machine with a small trial budget must still be able to
 // pursue discoveries made after the first interventions.
 func TestCooperativeFeedback(t *testing.T) {

@@ -28,11 +28,22 @@ installation and run `(cd src && ./make.bash)` from the repository root.
 
 ## Explore an existing test suite
 
+If you already have a current Pont test executable, start with
+
+```bash
+dst -bin tube.test campaign
+```
+
+This searches all tests until you press **Ctrl-C**. The runner uses
+available CPUs, tries alternative schedules, learns from completed
+searches and saves failures in `pont-bugs`. Use `dst list` after stopping.
+Run `dst -h` for the short version or `dst help` for every option.
+
 Build the runner and the test executable with the same current Pont
 checkout. Rebuild both when upgrading. The test executable contains the
-learning code. If you need to use a binary that predates the automatic
-policy but already supports test discovery, pass `-policy mixed` until
-you can rebuild it.
+learning and checkpoint code. Rebuild an older test executable to
+enable automatic parallelism and promotion. Keep the old executable if
+you still need it for replay.
 For example, from the Pont repository root, using the Tube package's
 `synctest` build tag for its simulated environment, run
 
@@ -42,19 +53,61 @@ export PATH="$GOROOT/bin:$PATH"
 (cd "$GOROOT/misc/dst" && go install .)
 cd ~/rpc_hybrid/tube
 go test -c -tags=synctest -covermode=atomic -coverpkg=. -o tube.test .
-dst -bin tube.test -db bugs -trials 10 campaign
+dst -bin tube.test -db bugs campaign
 ```
 
-Omit `-policy` to let `dst` try several search strategies within that
-budget. Use [the policy guide](#6-choose-and-evaluate-a-learning-policy)
+### Run continuously or set a stopping point
+
+A **trial** is one attempt to run one test with a particular schedule
+and choices. A **pass** visits every selected test with the same seed.
+By default the first pass uses seed 42, the next uses 43, and so on.
+A test with no more branches gives way to the next test. After the last
+test, the runner starts a new pass. The default policy carries learning
+between passes through YogaDB. Finding a failure does not end the search.
+
+Each visit gets up to 4,096 trials. To keep the suite moving, the search
+also checks a soft time limit between rounds, half the per-test timeout
+(30 seconds by default). The one-minute timeout covers the full visit,
+including setup and cleanup. Neither limit ends a continuous campaign.
+A timed-out test is reported and can run again on the next pass. A
+harness error such as divergent checkpoint replay still fails the run.
+
+For a finite run, give the command a trial count or a time budget.
+
+```bash
+dst -bin tube.test -db bugs -trials 10 campaign
+dst -bin tube.test -db bugs -run '^TestElection$' -wall 20s campaign
+```
+
+The first command tries up to ten schedules **per test** in one pass.
+The second does one search with a soft 20-second limit and the maximum
+100,000 trials. Either can finish sooner when the queue empties.
+An explicit `-trials` replaces the automatic limits. Use both flags to
+bound the same pass by trials and time. Scripts and CI jobs should give
+a stopping point.
+
+The default search processes one test at a time using the logical CPUs
+Linux makes available to `dst`, up to 64. Each worker is a separate
+single-threaded process. An extra checkpoint can retain up to 128 MiB
+of private dirty memory at admission. This is a limit on one reusable
+snapshot per test. Memory is allocated on demand and the workers also
+need memory. No tuning is required to [reuse rare events](#keep-progress-across-rare-events).
+
+Stop with Ctrl-C or send `SIGTERM`. The runner stops starting tests,
+gives controllers up to two seconds to finish a round and imports
+published findings before it closes YogaDB. A forced kill of the runner
+(`SIGKILL`) prevents this final collection. For multi-day runs, allow
+disk space for findings from different seeds. To restart at the current
+pass after a stop, use [a journal](#run-a-large-suite-and-resume-it).
+
+Omit `-policy` to let `dst` try several search strategies. Use [the policy guide](#6-choose-and-evaluate-a-learning-policy)
 to see which ones ran or force one. For CPU-bound code, add
 `-quanta auto` and allow enough trials to explore the six baselines.
 
 Omit `-run` to explore every top-level test compiled into the binary.
 Each test gets its own process, checkpoint, learning history, deadline
-and trial budget. Ten trials means **up to ten per test**, including
-the unmodified run. A test with no alternative decisions can finish in
-one trial. Benchmarks, examples and fuzz targets are excluded.
+and trial budget. The unmodified run counts as a trial. A test with no
+alternative decisions can finish in one trial. Benchmarks, examples and fuzz targets are excluded.
 
 Use the same regular expressions as `go test -run`. Matching is unanchored
 unless you add anchors. Quote the expression to protect it from the shell.
@@ -95,15 +148,17 @@ Check the clocks used by dependencies too. A library that reads
 for that library during a test. See the
 [Tube results](DST.md#parallel-test-campaigns) for an example.
 
-The campaign prints a [summary table](#9-read-a-campaign-report) and lists each incomplete test with
+A finite campaign prints a [summary table](#9-read-a-campaign-report) and lists each incomplete test with
 its error. Completed tests include skips. Trial, yield and distinct failure
 totals come from completed tests. Findings saved also include any records
 recovered before a timeout. A runner timeout leaves a test incomplete
 and does not establish that the workload has a bug. The runner continues
 with the remaining tests and exits nonzero if any were incomplete.
 
-The full report goes to `dst.out.json` in the current directory. Each run
-replaces that file. Use `-report FILE` to keep separate reports. For multiple
+A continuous campaign prints periodic counts and the first saved ID for
+each test. `dst.out.json` in the current directory holds the latest pass.
+A graceful stop can leave a partial pass with `Stopped` entries. Each
+new report replaces the preceding one. Earlier findings remain in YogaDB. Use `-report FILE` to keep separate reports. For multiple
 tests the report is an array of entries with `Test`, `IDs`, `Stats` and any
 runner `Error`. A single test has `Test`, `IDs` and statistics at the top
 level. An incomplete test has an `Error` and may lack statistics.
@@ -121,9 +176,11 @@ file for each successful recording.
 
 ### Use several cores for one test
 
-Use `-workers` to share a single test's search across CPU cores. Keep
-`-jobs` for running different tests at once. Rebuild both executables
-as above. An older test binary cannot supervise concurrent trials.
+This happens automatically. Use `-workers` only to pin the width for
+a comparison or limit memory and CPU use. With `-jobs`, the runner
+divides available CPUs across simultaneous tests, giving each at least
+one worker. Supplying both flags fixes each limit explicitly. The
+following example pins a repeatable experiment.
 
 ```bash
 dst -bin tube.test -db bugs \
@@ -235,9 +292,9 @@ under `auto`, `hints`, `mixed`, `ucb` and `linucb`. Forced `fifo`,
 before the decisions you want to vary. A marker with no remaining
 alternatives gives the explorer nothing to try.
 
-Set `-workers` above one and give `-checkpoint-kib` a positive budget
-to enable this search. The example allows 64 MiB of private dirty
-pages. Each test can retain one additional live checkpoint. It advances
+On a multicore machine this search is enabled by default. The example
+pins 24 workers and a 64 MiB budget to reproduce the measurements. You
+can omit both flags. Each test can retain one additional live checkpoint. It advances
 as the search gets deeper. Other plans still use the initial checkpoint.
 The coordinator never forks its learned state into a worker. No Linux
 administrator privileges are needed.
@@ -266,10 +323,21 @@ dst -bin tube.test -db bugs -trials 10 -jobs 4 -timeout 3m \
   -resume tube-run-42 -resume-key fixture-v1 -report tube-42.json campaign
 ```
 
-If interrupted, repeat the command. You can change `-jobs`, `-report`
-and `-ids`. Discovery runs again. Completed tests, including skips and
+This is a finite batch. To journal a continuous search instead, run
+
+```bash
+dst -bin tube.test -db bugs -resume continuous-run campaign
+```
+
+If interrupted, repeat the same command. A continuous journal records
+the pass number and reuses one result file per test. It restarts any
+unfinished test at the same seed without applying partial learning
+twice. After that pass, the next seed runs automatically. A journal
+also pins the original worker count when it was chosen automatically.
+
+You can change `-jobs`, `-report` and `-ids`. Discovery runs again. Completed tests, including skips and
 tests with findings, come from the journal. Unfinished tests start at
-their baseline. Repeating a completed batch rebuilds the report. Use a
+their baseline. Repeating a completed finite batch rebuilds the report. Use a
 new journal directory for a new search, even if you want to reuse the
 same database and training history.
 
@@ -1124,7 +1192,7 @@ include examples where good hints helped and misleading hints hurt.
 | `-seed` | 42 | Simulation seed and input to the controller's separate PRNG. Replay reads the archive seed |
 | `-run` | All tests | Go test regular expression. Replay and reduction default to the archived test |
 | `-policy` | `auto` | Share the trial budget across strategies or force one [policy](#force-a-single-policy) |
-| `-trials` | 64 | Maximum attempts per test including baselines, or reduction attempts. Range 1–100,000 |
+| `-trials` | Continuous | Set 1–100,000 attempts per test including baselines for one pass. Reduction defaults to 64 attempts |
 | `-quantum` | 0 | Polls per worker dispatch for record and campaign, 1–4,294,967,295. Zero uses the workload setting, normally 65,536 |
 | `-quanta` | Off | Campaign only. Use `auto` or 2–16 comma-separated poll counts. Mutually exclusive with a fixed nonzero `-quantum` |
 | `-rotation` | `full` | Choose `full` or `short` with automatic policy selection and multiple quanta |
@@ -1132,14 +1200,14 @@ include examples where good hints helped and misleading hints hurt.
 | `-fanout` | 0 | Children per parent, 0–100,000. Zero uses remaining queue space |
 | `-fresh` | Off | Ignore saved training and leave it unchanged |
 | `-jobs` | 1 | Concurrent top-level test campaigns, 1–256 |
-| `-workers` | 1 | Concurrent trials within each test, 1–64 |
+| `-workers` | Available CPUs shared across jobs | Concurrent trials per test, 1–64 |
 | `-resume` | Off | Directory for a new or interrupted campaign journal |
 | `-resume-key` | Empty | External input identity to check with `-resume` |
-| `-wall` | 0 | Soft campaign duration checked between trials or cooperative rounds. Trial one always runs. Positive values must be below `-timeout` |
-| `-timeout` | 1m | Hard deadline per test process, including setup and cleanup |
-| `-checkpoint-kib` | 0 | Private dirty KiB allowed for one retained prefix at admission. Zero uses only the initial checkpoint |
-| `-report` | `dst.out.json` | File for the full campaign report, including finding IDs |
-| `-ids` | Off | Print the campaign's JSON array of finding IDs on stdout and the table on stderr |
+| `-wall` | Half of `-timeout` in continuous mode | Positive values select one pass with a soft time limit per test. Must be below `-timeout` |
+| `-timeout` | 1m | Hard deadline per test in each pass, including setup and cleanup |
+| `-checkpoint-kib` | 131072 (128 MiB) | Private dirty KiB allowed for one retained prefix at admission. Zero uses only the initial checkpoint |
+| `-report` | `dst.out.json` | Latest pass report, including its finding IDs |
+| `-ids` | Off | Print a JSON array of finding IDs per pass on stdout and status on stderr |
 | `-db` | `pont-bugs` | Local YogaDB corpus directory |
 
 Inside the test, use `FreezeWith` to set worker limits.
@@ -1214,11 +1282,10 @@ With one worker the runner prices each quantum's baseline and releases
 the checkpoint when switching quanta. With multiple workers it can also
 promote a path discovered by changing a schedule or overriding a choice.
 [Milestones](#keep-progress-across-rare-events) take priority even when
-the prefix itself is cheap. Use a positive budget only if the extra
-process and admission cost are worthwhile for your workload.
+the prefix itself is cheap.
 
-Try `-checkpoint-kib 65536` for a 64 MiB admission budget. Compare with
-zero using identical seeds and policies. Check `Promotions`, `Resumes`,
+The default budget is 128 MiB. To measure the benefit, compare against
+`-checkpoint-kib 0` using identical seeds, trial counts and policies. Check `Promotions`, `Resumes`,
 `PromotionNS`, estimated `ReusedPrefixNS`, `BudgetEvictions` and
 `UnprofitableEvictions`. `PeakPrivateDirtyKiB` includes rejected candidates.
 `PeakWorkerKiB` reports the largest individual worker's RSS.
@@ -1235,8 +1302,7 @@ In the [release measurements](DST.md#whole-campaign-measurements),
 reusing a prefix that wrote 32 MiB and forced a GC cut median campaign
 time from 738 ms to 226 ms. Across 111 paired RPC campaigns, retention
 saved some page faults but left total search time roughly unchanged.
-Start with the initial checkpoint. Keep retention enabled when repeated measurements show
-a benefit on your workload and you have room for the extra process.
+Set the budget to zero if the extra process costs too much memory.
 
 ## 8. Put the search in CI
 
@@ -1395,7 +1461,7 @@ six runner timeouts reproduced to show the current output format.
 
 ```bash
 cd ~/rpc_hybrid/tube
-dst -bin tube.test -db pont-bugs -seed 0 -policy fifo -trials 64 campaign
+dst -bin tube.test -db pont-bugs -seed 0 -policy fifo -trials 64 -workers 1 -checkpoint-kib 0 campaign
 ```
 
 ```text

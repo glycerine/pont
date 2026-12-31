@@ -8,11 +8,42 @@ See [cooperative exploration](#cooperative-exploration-of-one-test) for
 the process design and single-test scaling measurements.
 The experiment results and original design discussion provide background.
 
+## Continuous exploration
+
+Run `dst -bin package.test campaign` to explore all the tests until
+Ctrl-C or SIGTERM. [The user guide](DST_USER_GUIDE.md#run-continuously-or-set-a-stopping-point)
+explains finite runs and replay. The [runner](misc/dst/continuous.go)
+uses Linux CPU affinity because the Pont runtime reports one CPU.
+Automatic width divides available CPUs among simultaneous test jobs,
+subject to 64 workers per test and 256 overall. The default is one job.
+
+Each pass gives every selected test a fresh checkpoint and a shared
+seed. The seed starts at 42 and advances after each pass. A visit ends
+when the queue empties, it reaches 4,096 trials, or it reaches the soft
+time limit between rounds. The soft limit is half the test timeout,
+normally 30 seconds. This bounds the queue and lets other tests run.
+The 4,096-trial limit accommodates the three-gate example in one visit.
+The next pass reuses saved policy learning. Live checkpoints and queues
+expire at the end of a visit.
+
+An explicit `-trials N` selects one pass with at most N attempts per
+test. An explicit positive `-wall` also selects one pass and uses
+100,000 attempts unless `-trials` sets a smaller limit. The existing
+record, replay and reduction commands stay finite and serial.
+
+During continuous search the runner keeps workload process groups
+separate from the terminal. On interruption it stops dispatching and
+requests a stop between rounds. Controllers get two seconds to finish
+and publish. The runner imports complete findings, including those from
+an interrupted workload, before closing YogaDB. Only successfully
+published training is eligible for reuse. The latest pass replaces
+`dst.out.json` atomically. The corpus retains findings across passes.
+
 ## Cost-based promotion and policy qualification
 
 Campaigns use [automatic policy selection](#automatic-policy-selection)
 unless the caller forces a strategy with `-policy`. Use `-checkpoint-kib N`
-to set the retained checkpoint budget.
+to change the default 128 MiB (131,072 KiB) retained checkpoint budget.
 Zero KiB starts each trial from the initial checkpoint. A positive
 budget permits one additional live checkpoint per test when the process
 budget allows it. [Parallel checkpoint promotion](#parallel-checkpoint-promotion)
@@ -37,7 +68,7 @@ large boundary leaves smaller candidates eligible. A failed memory reading
 or resource-limited fork disables further promotion. Prefix divergence
 is an error.
 
-The command prints a campaign summary and lists incomplete tests. It saves
+For a finite campaign the command prints a summary and lists incomplete tests. It saves
 the full report with finding IDs in `dst.out.json` in the current directory.
 Use `-report FILE` to change the path. Scripts that read finding IDs from
 stdout should pass `-ids`, which sends the summary to stderr. The `-wall` flag
@@ -464,7 +495,7 @@ failures and unreachable overrides. Summed campaign wall time was 13.51 s
 without retention and 13.57 s with a 64 MiB budget. Retention was faster in 45
 of 111 pairs. Worker minor faults fell from 2,419,385 to 2,351,186.
 The paired run promoted 124 checkpoints, illustrating the sensitivity
-of admission to timing. Keep the zero-budget default.
+of admission to timing. This comparison used the earlier zero-budget default.
 
 ### Compiler-assisted scheduling
 
@@ -1157,9 +1188,9 @@ the explorer experimental.
 | 1. Replay | Versioned archives bind the workload, setup and seed. Replay checks each decision and reports divergence. | [Archive](src/testing/explore/archive_linux.go), [divergence and identity tests](src/testing/explore/supervise_linux_test.go), [independent RPC replays](#runtime-compatibility) |
 | 2. Fork and cleanup | The runtime checks fork state, restores the worker poller and tracks parent death. The supervisor limits workers, reaps them and recovers from lost promotions. | [Runtime](src/runtime/explore_linux.go), [resource checks](src/testing/explore/supervise_linux.go), [controller death](src/testing/explore/orphan_linux_test.go), [stress test](src/testing/explore/soak_linux_test.go) |
 | 3. Interventions and reduction | Campaigns combine squeezes, selects, timers and named faults. Large findings share trace chunks. Reduction verifies the failure by replay. | [Candidate generation](src/testing/explore/controller_linux.go), [trace storage](src/testing/explore/spool_linux.go), [corpus round trip](misc/dst/runner_test.go) |
-| 4. Checkpoint budget | Retention defaults to off. A positive budget allows one retained prefix. [Parallel workers](#parallel-checkpoint-promotion) can advance it through successive milestones. | [Parity tests](src/testing/explore/cost_linux_test.go), [time and memory measurements](#whole-campaign-measurements) |
+| 4. Checkpoint budget | The runner allows one retained prefix per test with a default 128 MiB admission budget. [Parallel workers](#parallel-checkpoint-promotion) can advance it through successive milestones. | [Parity tests](src/testing/explore/cost_linux_test.go), [time and memory measurements](#whole-campaign-measurements) |
 | 5. Policy evaluation | Automatic selection, LinUCB, discounted credit, adaptive quantum allocation, developer guidance and bounded training history are implemented. | [Held-out comparisons](#held-out-policy-evaluation), [guidance](#developer-guidance-experiments), [training transfer](#learning-across-campaigns) |
-| 6. Runner and integration | `dst` discovers ordinary tests, runs bounded campaigns, saves Greenpack findings in YogaDB and supports replay and reduction. The Tube probe checks client writes through two leader crashes. | [Runner](misc/dst/runner.go), [store](misc/dst/bugs/store.go), [failover probe](misc/dsim/tubeprobe/cluster_test.go), [release script](misc/dst/release-soak.sh) |
+| 6. Runner and integration | `dst` discovers ordinary tests, runs continuous or finite campaigns, saves Greenpack findings in YogaDB and supports replay and reduction. The Tube probe checks client writes through two leader crashes. | [Runner](misc/dst/runner.go), [store](misc/dst/bugs/store.go), [failover probe](misc/dsim/tubeprobe/cluster_test.go), [release script](misc/dst/release-soak.sh) |
 
 ### Scope of the evidence
 
@@ -1199,9 +1230,9 @@ Keep these results separate from the [earlier five-policy results](#external-wor
 
 The [user guide](DST_USER_GUIDE.md#run-a-large-suite-and-resume-it)
 covers running a suite, interpreting scheduler swaps and resuming work.
-The experiments below test where those controls help. The defaults
-remain one job, a one-decision squeeze limit, the full policy rotation
-and no retained prefix.
+The experiments below test where those controls help. The historical
+and held-out comparisons pin one worker and zero retention so the
+automatic width and checkpoint defaults do not change their baselines.
 
 ### Historical failures
 
@@ -1436,6 +1467,15 @@ verifies finding IDs and finishes a pending update only if the old or
 new history matches. It refuses a conflicting replacement. Interrupted
 tests without a published record restart at their baseline.
 
+A continuous journal pins the initially resolved worker width and stores
+a checksummed pass counter. Completed records include the pass number.
+Recovery checks pending updates before older completed records and skips
+only tests already committed for the current pass. A partial stop still
+saves findings, while its uncommitted learning is discarded so restarting
+the test cannot credit the same observations twice. Journal storage stays
+proportional to the number of tests. [CLI tests](misc/dst/continuous_test.go)
+exercise both signals, changing job counts, training transfer and replay.
+
 [Runner tests](misc/dst/batch_test.go) cover publication, a workload
 exiting after writing findings, changed inputs, truncated records,
 exclusive ownership and history reuse. In five additional process
@@ -1509,8 +1549,9 @@ that still links the old module.
 
 ### Cooperative exploration of one test
 
-Use [`-workers N`](DST_USER_GUIDE.md#use-several-cores-for-one-test)
-to share a campaign across cores. The [runner](misc/dst/runner.go)
+The runner shares a campaign across cores automatically. Use
+[`-workers N`](DST_USER_GUIDE.md#use-several-cores-for-one-test)
+to fix the width. The [runner](misc/dst/runner.go)
 checks the workload protocol before starting. The
 [allocator](src/testing/explore/controller_linux.go) owns all decisions.
 Only [frozen supervisors](src/testing/explore/pool_linux.go) fork trials.
@@ -1565,7 +1606,7 @@ change the search and belongs in the resume identity. Each finding still
 contains a complete root-relative plan and replays with a single worker.
 
 Wall time is checked between rounds. The outer deadline and trial budget
-cover the whole test. The default is still one worker.
+cover all workers in one test visit.
 
 #### Parallel checkpoint promotion
 

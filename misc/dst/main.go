@@ -5,11 +5,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 	"testing/explore"
 	"time"
 
@@ -23,16 +26,30 @@ func main() {
 	}
 }
 
+const usage = `Explore all tests until Ctrl-C
+  dst -bin package.test campaign
+
+Select tests or run a finite search
+  dst -bin package.test -run 'TestElection' campaign
+  dst -bin package.test -trials 100 campaign
+
+Findings are saved in pont-bugs
+  dst list
+  dst -bin package.test replay ID`
+
 func run() (err error) {
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), usage+"\n\nRun dst help for all commands and optional settings.")
+	}
 	db := flag.String("db", "pont-bugs", "YogaDB corpus directory")
 	binary := flag.String("bin", "", "workload test executable")
 	runPattern := flag.String("run", "", "go test -run regexp (default all for campaign and record, archived test for replay and reduce)")
 	seed := flag.Uint64("seed", 42, "workload seed")
-	budget := flag.Int("trials", 64, "trial budget per test")
-	timeout := flag.Duration("timeout", time.Minute, "deadline per test")
+	budget := flag.Int("trials", 0, "stop after one pass with up to N attempts per test (default continuous, 64 for reduce)")
+	timeout := flag.Duration("timeout", time.Minute, "deadline per test per pass")
 	var options campaignOptions
 	flag.StringVar(&options.inputs, "resume-key", "", "identity of external workload inputs for -resume")
-	flag.IntVar(&options.workers, "workers", 1, "concurrent trial processes per campaign test (1 to 64)")
+	flag.IntVar(&options.workers, "workers", 0, "concurrent trials per test (default available CPUs shared across jobs, up to 64)")
 	flag.IntVar(&options.jobs, "jobs", 1, "concurrent test processes for campaign (1 to 256)")
 	flag.StringVar(&options.resume, "resume", "", "campaign journal directory to create or resume")
 	flag.BoolVar(&options.fresh, "fresh", false, "run a campaign without reading or updating saved learning")
@@ -42,13 +59,15 @@ func run() (err error) {
 	flag.StringVar(&options.rotation, "rotation", "", "automatic strategy rotation with -quanta: full or short")
 	flag.IntVar(&options.fanout, "fanout", 0, "maximum candidates per trial, sampled across the trace (zero uses queue capacity)")
 	flag.StringVar(&options.policy, "policy", "", "campaign allocation: auto (default), fifo, uniform, coverage, hints, ucb, mixed or linucb")
-	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "maximum retained checkpoint private dirty KiB (zero uses the initial checkpoint only)")
-	flag.DurationVar(&options.wall, "wall", 0, "campaign duration checked between trials or cooperative rounds (zero uses the whole workload timeout)")
+	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "retained checkpoint budget per test in KiB (default 131072, zero disables retention)")
+	flag.DurationVar(&options.wall, "wall", 0, "run one pass with a soft time limit per test, checked between rounds")
 	flag.StringVar(&options.report, "report", "", "campaign JSON report path (default "+defaultReport+")")
-	flag.BoolVar(&options.ids, "ids", false, "print campaign finding IDs as JSON on stdout and the summary on stderr")
+	flag.BoolVar(&options.ids, "ids", false, "print one JSON array of finding IDs per pass on stdout, status on stderr")
 	flag.Parse()
+	set := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	options.dbPath = *db
-	if options.workers < 1 || options.workers > explore.MaxWorkers {
+	if set["workers"] && (options.workers < 1 || options.workers > explore.MaxWorkers) {
 		return fmt.Errorf("-workers must be between 1 and %d", explore.MaxWorkers)
 	}
 	if options.jobs < 1 || options.jobs > 256 {
@@ -58,8 +77,33 @@ func run() (err error) {
 		return errors.New("-max-squeeze must be between 1 and 32")
 	}
 	args := flag.Args()
+	if len(args) == 1 && args[0] == "help" {
+		flag.CommandLine.SetOutput(os.Stdout)
+		fmt.Println(usage)
+		fmt.Println("\nCommands\n  campaign | record FILE | replay ID_OR_FILE | reduce ID_OR_FILE\n  list | save FILE | inspect ID | export ID FILE | archive ID FILE\n\nOptional settings")
+		flag.PrintDefaults()
+		return nil
+	}
 	if len(args) == 0 {
-		return errors.New("usage: dst [flags] campaign | record FILE | replay ID_OR_FILE | reduce ID_OR_FILE | list | save FILE | inspect ID | export ID FILE | archive ID FILE")
+		return errors.New("usage: dst -bin package.test campaign (use dst help for all commands)")
+	}
+	if !set["trials"] {
+		*budget = 64 // reduction budget, also required by the control protocol
+	}
+	if args[0] == "campaign" {
+		options.autoWorkers = !set["workers"]
+		if !set["checkpoint-kib"] {
+			options.checkpointKiB = 128 << 10
+		}
+		if !set["trials"] && options.wall > 0 {
+			*budget = 100000
+		} else if !set["trials"] && options.wall == 0 {
+			*budget = 4096
+			options.wall = *timeout / 2
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			options.continuous = ctx
+		}
 	}
 	s, err := bugs.Open(*db)
 	if err != nil {

@@ -287,8 +287,22 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 
 	var previous *quantumSearch
 	pending := make([]reservation, slots)
+	var stopPath string
+	if os.Getenv("PONT_CONTINUOUS") == "true" && os.Getenv("PONT_CONTROL_DIR") != "" {
+		stopPath = os.Getenv("PONT_CONTROL_DIR") + "/stop"
+	}
 	for stats.Trials < budget {
 		first := stats.Trials
+		// Only the controller checks for a graceful stop. Processes
+		// executing the simulation never poll host state or take signals.
+		if first > 0 && stopPath != "" {
+			if _, err := os.Stat(stopPath); err == nil {
+				stats.Stopped = true
+				break
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return stats, err
+			}
+		}
 		if first > 0 && wall > 0 && monotonic()-startNS >= int64(wall) {
 			stats.WallLimitReached = true
 			break

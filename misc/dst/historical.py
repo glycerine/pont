@@ -26,6 +26,7 @@ def campaign(out, key, case, stage, seed, mode, limit, args):
     trials = 1 if mode == "baseline" else args.trials if limit == "trials" else 100000
     report = out / (key + ".json")
     flags = ["-ids", "-report", report, "-policy", policy, "-trials", str(trials),
+             "-workers", "1", "-checkpoint-kib", "0",
              "-max-squeeze", str(args.max_squeeze), "-fanout", "6",
              "-resume", out / (key + ".batch"), "-resume-key", key]
     if mode != "warm":

@@ -161,3 +161,65 @@ func TestPendingBatch(t *testing.T) {
 		t.Fatal("accepted truncated batch")
 	}
 }
+
+func TestContinuousJournalRecovery(t *testing.T) {
+	d := t.TempDir()
+	o := campaignOptions{continuous: t.Context(), workers: 2, dbPath: filepath.Join(d, "db"), resume: filepath.Join(d, "journal")}
+	s, err := bugs.Open(o.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	open := func() *batchJournal {
+		t.Helper()
+		j, err := o.openBatch("/proc/self/exe", "", 42, 100, time.Minute, []string{"TestA"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	j := open()
+	r := testResult{Test: "TestA", Stats: json.RawMessage(`{"Seed":42}`)}
+	if err := j.commit(s, r, "scope", []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	base := j.path(r.Test)
+	first, err := os.ReadFile(base + ".done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.advance(); err != nil {
+		t.Fatal(err)
+	}
+	j.close()
+
+	j = open()
+	if ok, err := j.restore(s, &r); err != nil || ok || j.pass != 1 {
+		t.Fatal(ok, j.pass, err)
+	}
+	r.Stats = json.RawMessage(`{"Seed":43}`)
+	if err := j.commit(s, r, "scope", []byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	j.close()
+	// Simulate a crash after syncing pass two's learning and before
+	// replacing pass one's completed record.
+	if err := os.Rename(base+".done", base+".pending"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base+".done", first, 0600); err != nil {
+		t.Fatal(err)
+	}
+	j = open()
+	defer j.close()
+	got := testResult{Test: r.Test}
+	if ok, err := j.restore(s, &got); err != nil || !ok || !bytes.Equal(got.Stats, r.Stats) {
+		t.Fatal(ok, got, err)
+	}
+	if err := os.WriteFile(filepath.Join(o.resume, "pass"), []byte("torn"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.readPass(); err == nil {
+		t.Fatal("accepted truncated campaign cursor")
+	}
+}

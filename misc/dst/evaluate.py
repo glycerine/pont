@@ -82,6 +82,7 @@ def main():
         start = time.monotonic_ns()
         with log.open("w") as stream:
             run = subprocess.run(command + ["-fresh", "-policy", mode, "-trials", "24",
+                                            "-workers", "1", "-checkpoint-kib", "0",
                                             "-fanout", str(fanout), "-report", report, "-ids", "campaign"],
                                  cwd=output, env=env, stderr=stream,
                                  stdout=subprocess.PIPE, check=True)
