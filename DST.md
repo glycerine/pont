@@ -2,7 +2,9 @@
 
 Start with the [user guide](DST_USER_GUIDE.md) to run the cache
 example, instrument a simulation, inspect policy selection and reproduce a
-finding. This document records design decisions and release experiments.
+finding. The [implementation plan](#implementation-plan) separates the
+six implemented milestones from [proposed next steps](#proposed-next-steps).
+The experiment results and original design discussion provide background.
 
 ## Cost-based promotion and policy qualification
 
@@ -758,10 +760,9 @@ failovers recorded 5,387, 534, 2,711 and 6,470 scheduler words respectively.
 All four workers finished without a timeout or failed assertion and
 replayed in fresh processes. Replay requires the exact saved binary.
 
-The experimental release gates below track the broader runtime audit and
-supported-toolchain qualification. The runner supports FIFO-boundary
-promotion and seeded policy selection. The SDK also exposes SearchTree
-for nested squeeze-prefix experiments.
+See [runtime compatibility](#runtime-compatibility) for the fork and
+cleanup tests and [broader runtime qualification](#broader-runtime-qualification)
+for the supported toolchain configuration and exclusions.
 
 ## Third iteration results
 
@@ -769,8 +770,8 @@ The explorer now controls immediately ready select cases and equal-deadline
 virtual timers as well as runnable goroutines. A three-node Tube cluster
 survived 30 branches and 30 replays from live snapshots. A separate test
 replayed a combined failure-search schedule and choice overrides in a
-new process. See the [implementation plan](#implementation-plan) for
-the approved path to a supported Linux explorer.
+new process. The [implementation plan](#implementation-plan) also covers
+the later client recovery and repeated failover probes.
 
 ### Tube leader isolation
 
@@ -1018,11 +1019,12 @@ the promoted process. SearchTree releases it before returning. A trial
 budget excludes promotion runs. Replay after search checks the whole
 execution from the root, including boundary offsets and coverage IDs.
 
-Minimize tries deleting each squeeze and shortening its duration. It
-preserves the ordered names of failed invariants and the raw exit status.
+[`Minimize`](src/testing/explore/tree_linux.go) tries deleting overrides
+and squeezes and shortening squeeze durations. It preserves the
+[failure signature](src/testing/explore/search_linux.go), which records
+ordered assertion names, a timeout, or exit status and panic site.
 The budget counts candidate runs. Two additional replays check the input
-and output. Reduction is greedy and cannot distinguish two unrelated
-crashes with the same wait status.
+and output. Unrelated failures can still have the same signature.
 
 ## Compiler coverage and Tube
 
@@ -1128,12 +1130,136 @@ parent. Ordinary tests can continue using `testing.T`.
 
 ## Implementation plan
 
-The explorer targets Linux only. The supported configuration is pure Go
-on amd64 or arm64 with one seeded synctest bubble, simulated resources
-and one controller. Keep
-`Freeze`, `Always`, `Sometimes`, `Cover` and `Boundary` as the application
-surface. Move search policy, budgeting and corpus persistence into the
-controller. The following milestones are approved. Keep the experimental label until the gates pass.
+Reviewed against Pont `06992f4bc4` on 2026-12-31. All six original
+milestones have implementations. Qualification covers trusted pure Go
+simulations on Linux/amd64 and Linux/arm64, with simulated resources
+and a single controller. See [limits](#evaluation-and-limits) for what
+the runtime can check. The [user guide](DST_USER_GUIDE.md) still labels
+the explorer experimental.
+
+| Original milestone | What is in the tree | Evidence |
+| --- | --- | --- |
+| 1. Replay | Versioned archives bind the workload, setup and seed. Replay checks each decision and reports divergence. | [Archive](src/testing/explore/archive_linux.go), [divergence and identity tests](src/testing/explore/supervise_linux_test.go), [independent RPC replays](#runtime-compatibility) |
+| 2. Fork and cleanup | The runtime checks fork state, restores the worker poller and tracks parent death. The supervisor limits workers, reaps them and recovers from lost promotions. | [Runtime](src/runtime/explore_linux.go), [resource checks](src/testing/explore/supervise_linux.go), [controller death](src/testing/explore/orphan_linux_test.go), [stress test](src/testing/explore/soak_linux_test.go) |
+| 3. Interventions and reduction | Campaigns combine squeezes, selects, timers and named faults. Large findings share trace chunks. Reduction verifies the failure by replay. | [Candidate generation](src/testing/explore/controller_linux.go), [trace storage](src/testing/explore/spool_linux.go), [corpus round trip](misc/dst/runner_test.go) |
+| 4. Checkpoint budget | Root-only is the default. A positive budget allows one retained prefix, priced and evicted by measured cost and reuse. | [Parity tests](src/testing/explore/cost_linux_test.go), [time and memory measurements](#whole-campaign-measurements) |
+| 5. Policy evaluation | Automatic selection, LinUCB, discounted credit, adaptive quantum allocation, developer guidance and bounded training history are implemented. | [Held-out comparisons](#held-out-policy-evaluation), [guidance](#developer-guidance-experiments), [training transfer](#learning-across-campaigns) |
+| 6. Runner and integration | `dst` discovers ordinary tests, runs bounded campaigns, saves Greenpack findings in YogaDB and supports replay and reduction. The Tube probe checks client writes through two leader crashes. | [Runner](misc/dst/runner.go), [store](misc/dst/bugs/store.go), [failover probe](misc/dsim/tubeprobe/cluster_test.go), [release script](misc/dst/release-soak.sh) |
+
+### Scope of the evidence
+
+The supported amd64 `all.bash` run passed with the documented
+[single-thread exclusions](#broader-runtime-qualification). ARM64 evidence
+includes [full-system QEMU runs](#linux-on-arm64). The earlier builds
+`b063af3196` and `ae06f2663a` completed hour-long soaks with 333 and 289
+cycles. Two later eight-policy runs stopped after 172 and 134 cycles.
+Both completed the four held-out tests before the interruption. Neither
+completed the final soak checks. These are limits on the results we can
+claim for those builds. No separate runtime audit is scheduled.
+
+The eight-policy [external evaluation](misc/dst/evaluate.py) completed
+both paired runs on seeds 3001–3004 with matching executable manifests.
+Each ran 96 campaigns of 24 trials on RPC, Tube isolation and Tube
+recovery. Fanout six produced 1,745 combined trials, versus zero with
+the default queue. Neither run found a failure. The separate default
+run on seeds 2003–2018 stopped after 350 of 384 campaigns and used a
+different runner binary. Keep it separate from the paired comparison
+and the [earlier five-policy results](#external-workload-results).
+
+### Proposed next steps
+
+**1. Measure discovery on historical failures.** The current evaluator
+runs three probes with `-fresh` and 24 trials. It replays one finding
+per signature per campaign. It has no pairs of failing and fixed builds.
+The [demo](misc/dst/demo/workload_test.go) supplies planted bugs and
+the live probes exercise real protocols. We still need to measure how
+often exploration finds a historical failure that the same seed's
+unmodified schedule misses.
+
+* In the external `rpc_hybrid` repository, start with Brief's
+  `tube/brief_full_text_search/dst_test.go`. Revisions `72da4659` and
+  `2f76eacd` are adjacent and share `TestDST_PerDocLinearizable`.
+  The latter fixes three linearizability bugs. Brief's own seeded
+  simulation found them. First verify both builds work under Pont.
+  Pin `BRIEF_DST_SEED` and `BRIEF_DST_SECS` as well as
+  the Pont seed for each comparison and replay. The checker logs
+  `porc.Unknown` and returns normally on timeout. Record such trials as
+  inconclusive. Check that the test's failure diagnostics are isolated
+  between workers.
+* Use the existing Tube regressions as controls. The earlier 48-trial
+  mixed campaign ran only the baseline for seven of `Test1001` through
+  `Test1008` in `tube/specular_test.go`. Only `Test1007` used all 48
+  trials. It explicitly partitions both followers before requesting a
+  membership change. The test arrived with fix `2f7a76b0`, so use the
+  same test fixture on both sides of that fix. Classify failures already
+  present on the baseline separately. To measure discovery, let the
+  search vary when the partition occurs.
+* Compare the unmodified baseline, uniform, mixed and auto on held-out
+  seeds. Use both equal trial counts and equal search time in separate
+  comparisons. Keep cold and history-enabled campaigns separate.
+  Report reproducible failures missed by the baseline, time and trials
+  to first failure, unsolved seeds, skips, timeouts and replay divergence.
+  Reduce and replay against the exact failing executable. Run the same
+  workload and budgets independently on the fixed revision. A normal
+  test failure is keyed by [test name](src/testing/explore/automatic_linux.go),
+  so use distinct invariant names or confirm the underlying history
+  before counting separate bugs.
+
+**2. Make scheduler interventions measurable, then test longer squeezes.**
+The [campaign generator](src/testing/explore/controller_linux.go) already
+chooses different starts and combines actions. It always creates
+`Duration: 1`. The SDK's [Search](src/testing/explore/search_linux.go)
+and [SearchTree](src/testing/explore/tree_linux.go) already extend
+durations. The [report](misc/dst/report.go) counts compute yields,
+combined interventions and injected faults. None gives the number of
+actual scheduler swaps.
+
+* Count trials with a swap and total swaps by comparing each recorded
+  winner with the original head in the [scheduler trace](src/runtime/explore.go).
+  Cover zero contests, mixed choices and reused prefixes. The earlier
+  squeeze-only Tube measurement used temporary instrumentation.
+* Compare the current generator with bounded duration extensions using
+  the SDK's `canExtend` condition. Verify replay, reduction and retention
+  parity. Keep the current default unless the extra candidates improve
+  discovery under the same budgets.
+
+**3. Test the short-budget quantum tradeoff.** `-policy auto` selects
+strategies. `-quanta auto` opts into six dispatch budgets.
+[Quantum selection](src/testing/explore/quantum_linux.go) already tries
+each baseline and allocates later trials among live queues.
+[TestHeldOutQuanta](src/testing/explore/heldout_linux_test.go) uses four
+quanta and 16 trials. Auto solved 5 of 48 cases and mixed solved 14.
+Four baselines and seven initial strategy choices leave only five
+trials for revisiting strategies when all queues stay live. Compare
+shorter initial exploration against the current rotation on fresh seeds
+and several budgets. Check the unhinted schedule cases too, where auto
+did well. This is a hypothesis to test before changing policy defaults.
+
+**4. Add restartable batches if campaigns need to run unattended.**
+[Training history](src/testing/explore/training_linux.go) already saves up
+to 64 observations per compatible auto or LinUCB scope. A new campaign
+rebuilds its queues, novelty sets, random stream and checkpoints.
+[Interrupted campaign tests](misc/dst/learning_test.go) cover completed
+findings and unpublished training. The runner currently writes the
+suite report after its serial loop. The evaluator requires a new output
+directory. A first extension could record completed test, seed and policy
+combinations durably, verify the manifest on restart and rerun only
+unfinished work. Test interruption during publication and compare the
+resumed ledger with an uninterrupted one. Exact mid-trial continuation
+would be a separate feature.
+
+**5. Consider parallel controllers after measuring throughput.**
+[runSuite](misc/dst/runner.go) waits for one workload at a time.
+The [YogaDB store](misc/dst/bugs/store.go) belongs to one controller
+goroutine. If serial execution limits useful trials per hour, compare
+independent single-threaded workload processes under one coordinator.
+Keep one database writer, isolate work directories and define ordering
+for updates to the same training scope. Compare completed trials per
+hour, peak aggregate memory, replay and finding IDs against serial
+execution with the same inputs and frozen starting history.
+
+<details>
+<summary>Original acceptance criteria for the six milestones</summary>
 
 1. **Make a replay failure actionable.** Define a versioned decision
    stream shared by schedule, select and timer hooks. Add executable
@@ -1184,13 +1310,14 @@ controller. The following milestones are approved. Keep the experimental label u
    the supported toolchain test matrix before removing the experimental
    label. Consider parallel Linux controllers afterwards.
 
-The first deliverable should combine milestones 1 and 2 in a replay-only
-runner. A search result needs to survive process loss and distinguish
-a real finding from infrastructure failure before scaling campaigns.
+</details>
 
 ---
 
 # Original design discussion
+
+The proposals below record the initial design and subsequent experiments.
+Use the [implementation plan](#implementation-plan) for current status.
 
 Prompt:
 
