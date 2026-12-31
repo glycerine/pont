@@ -1,10 +1,10 @@
 # Project Ogilvie : like free Antithesis for Gophers
 
 ![image](ogilvie_gophers_can_fork.png)
-image: "The Forkable Gopher" shows the Go Gopher in [Ogilvie](https://en.wikipedia.org/wiki/Clan_Ogilvy) tartan at a fork in the road. 
+Image: "The Forkable Gopher" shows the Go Gopher in [Ogilvie](https://en.wikipedia.org/wiki/Clan_Ogilvy) tartan at a fork in the road. 
 Some take the high road, some take the low road. One will be in Scotland afore ye.
 Fun fact: clan Ogilvie comes from Angus in eastern Scotland, where the fertile Lowlands meet the southern 
-foothills of the Grampians. The name is derived from Ocel-fa or "high plain" in Old Welsh.
+foothills of the Grampians (the Highlands). The Ogilvie name is derived from Ocel-fa or "high plain" in Old Welsh.
 
 Project Ogilvie is a determinator and guided fuzzer for Go, based on a custom single-threaded
 Go runtime heavily modified from the original in order to make its execution deterministic 
