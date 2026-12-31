@@ -70,7 +70,14 @@ func (c *contextual) context(r Result, novel, hint bool) trialContext {
 		names := c.names[group]
 		mask := names[e]
 		if mask == 0 && len(names) < 4 {
-			mask = 1 << (4*group + len(names))
+			mask = 1 << (4 * group)
+			var used uint16
+			for _, bit := range names {
+				used |= bit
+			}
+			for used&mask != 0 {
+				mask <<= 1
+			}
 			names[e] = mask
 		}
 		ctx.names |= mask
@@ -121,8 +128,10 @@ type linearModel struct {
 
 // Retain only the original features and model, never the worker trace.
 type observation struct {
-	model *linearModel
-	x     vector
+	model    *linearModel
+	x        vector
+	strategy string
+	reward   float64
 }
 
 // A corrected target changes X'y but leaves X'X untouched. Apply the
@@ -159,7 +168,7 @@ func (m *linearModel) score(x vector) float64 {
 }
 
 // Recursive least squares with a rank-one update of the inverse covariance.
-// No worker state or historical feature vectors are retained.
+// A training row needs no worker state.
 func (m *linearModel) update(x vector, reward float64) {
 	v := m.project(x)
 	denom := 1 + dot(x, v)

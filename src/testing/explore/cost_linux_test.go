@@ -90,7 +90,7 @@ func BenchmarkCostCampaign(b *testing.B) {
 					b.Setenv("PONT_OPERATION", "campaign")
 					b.Setenv("PONT_POLICY", "fifo")
 					b.Setenv("PONT_CHECKPOINT_KIB", strconv.Itoa(budget))
-					var resumes, private, faults int64
+					var resumes, private, faults, concurrent, controller int64
 					for b.Loop() {
 						runtime.ResetDsimSeed(42)
 						heap := make([]byte, mib<<20)
@@ -134,10 +134,14 @@ func BenchmarkCostCampaign(b *testing.B) {
 						resumes += int64(stats.Resumes)
 						private = max(private, stats.PeakPrivateDirtyKiB)
 						faults += stats.MinorFaults
+						controller = max(controller, stats.PeakControllerKiB)
+						concurrent = max(concurrent, stats.PeakConcurrentKiB)
 					}
 					b.ReportMetric(float64(resumes)/float64(b.N), "resumes/op")
 					b.ReportMetric(float64(private), "max-retained-dirty-KiB")
 					b.ReportMetric(float64(faults)/float64(b.N), "worker-minflt/op")
+					b.ReportMetric(float64(controller), "controller-KiB")
+					b.ReportMetric(float64(concurrent), "combined-RSS-KiB")
 				})
 			}
 		}

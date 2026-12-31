@@ -5,9 +5,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +29,8 @@ type campaignOptions struct {
 	fanout         int
 	policy, report string
 	ids            bool
+	fresh          bool
+	build          string
 	checkpointKiB  int64
 	wall           time.Duration
 }
@@ -65,8 +69,8 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 	if options.checkpointKiB < 0 || options.wall < 0 || options.wall >= timeout {
 		return errors.New("checkpoint budget and wall duration must be nonnegative, with -wall below -timeout")
 	}
-	if op != "campaign" && (options.fanout != 0 || options.report != "" || options.ids || options.wall != 0 || options.checkpointKiB != 0 || options.policy != "" && options.policy != "fifo") {
-		return errors.New("-fanout, -policy, -checkpoint-kib, -wall, -report and -ids apply to campaigns only")
+	if op != "campaign" && (options.fresh || options.fanout != 0 || options.report != "" || options.ids || options.wall != 0 || options.checkpointKiB != 0 || options.policy != "" && options.policy != "fifo") {
+		return errors.New("-fresh, -fanout, -policy, -checkpoint-kib, -wall, -report and -ids apply to campaigns only")
 	}
 	// Send an explicit default. Older test executables would otherwise
 	// silently select FIFO or mixed when given an empty policy.
@@ -83,6 +87,20 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 		return err
 	}
 	result := testResult{IDs: []string{}, pattern: pattern}
+	if op == "campaign" && !options.fresh && (options.policy == "auto" || options.policy == "linucb") {
+		// Hash once per suite. The controller checks its own mapped binary
+		// again before using or returning any training data.
+		f, err := os.Open(binary)
+		if err != nil {
+			return err
+		}
+		h := sha256.New()
+		_, err = io.Copy(h, f)
+		if err = errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+		options.build = fmt.Sprintf("%x", h.Sum(nil))
+	}
 	if op == "campaign" || op == "record" {
 		names, err := listTests(binary, pattern, seed, timeout, options.policy)
 		if err != nil {
@@ -140,7 +158,7 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 			}
 		}
 		if b == nil {
-			b, err = os.ReadFile(input)
+			b, err = explore.ReadFinding(input)
 			if err != nil {
 				return err
 			}
@@ -182,6 +200,19 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 	if !strings.Contains(pattern, "/") {
 		pattern = ""
 	}
+	scope := ""
+	if options.build != "" {
+		scope = fmt.Sprintf("%s:%s:%q:%q", options.build, options.policy, test, pattern)
+		data, err := s.Learning(scope)
+		if err != nil {
+			return fmt.Errorf("load learning history (use -fresh to bypass): %w", err)
+		}
+		if data != nil {
+			if err := os.WriteFile(dir+"/training.in", data, 0600); err != nil {
+				return err
+			}
+		}
+	}
 	filter := pattern
 	if filter == "" {
 		filter = "^" + regexp.QuoteMeta(test) + "$"
@@ -193,6 +224,8 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 		wall = options.wall.String()
 	}
 	cmd.Env = append(os.Environ(),
+		"PONT_TRACE_CHUNKS=1",
+		"PONT_LEARNING_BUILD="+options.build,
 		"PONT_TEST="+test, "PONT_RUN="+pattern, "PONT_EXPLICIT="+explicit, "PONT_LIST_TESTS=0",
 		"PONT_CONTROL_DIR="+dir, "PONT_TRIALS="+strconv.Itoa(budget),
 		"PONT_OPERATION="+op, "GO_DSIM_SEED="+strconv.FormatUint(seed, 10),
@@ -209,7 +242,7 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 		if filepath.Ext(path) == ".tmp" {
 			continue
 		}
-		b, err := os.ReadFile(path)
+		b, err := explore.ReadFinding(path)
 		if err != nil {
 			return err
 		}
@@ -255,6 +288,18 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 			}
 		}
 		result.Stats = stats
+		// The done marker and successful process exit must both precede
+		// publication. Failed tests may still have yielded valid bug files.
+		if scope != "" {
+			data, err := os.ReadFile(dir + "/training.out")
+			if err == nil {
+				if err := s.SaveLearning(scope, data); err != nil {
+					return err
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
 	}
 	success = true
 	return nil

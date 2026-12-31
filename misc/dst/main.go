@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"testing/explore"
 	"time"
 
 	"github.com/glycerine/pont/dst/bugs"
@@ -30,6 +31,7 @@ func run() (err error) {
 	budget := flag.Int("trials", 64, "trial budget per test")
 	timeout := flag.Duration("timeout", time.Minute, "deadline per test")
 	var options campaignOptions
+	flag.BoolVar(&options.fresh, "fresh", false, "run a campaign without reading or updating saved learning")
 	flag.IntVar(&options.quantum, "quantum", 0, "compiler polls per worker dispatch for record or campaign (zero uses workload default)")
 	flag.StringVar(&options.quanta, "quanta", "", "campaign dispatch budgets: auto or 2 to 16 comma-separated poll counts")
 	flag.IntVar(&options.fanout, "fanout", 0, "maximum candidates per trial, sampled across the trace (zero uses queue capacity)")
@@ -60,7 +62,7 @@ func run() (err error) {
 		}
 		return json.NewEncoder(os.Stdout).Encode(ids)
 	case args[0] == "save" && len(args) == 2:
-		b, err := os.ReadFile(args[1])
+		b, err := explore.ReadFinding(args[1])
 		if err != nil {
 			return err
 		}

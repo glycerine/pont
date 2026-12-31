@@ -31,8 +31,17 @@ func (c *Checkpoint) Control(seed uint64, setup string) (handled bool, err error
 	if err != nil || budget < 1 || budget > 100000 {
 		return true, errors.New("explore: invalid trial budget")
 	}
+	op := os.Getenv("PONT_OPERATION")
+	spool := traceSpool{dir: dir}
 	write := func(name string, r Result) error {
-		b, err := (Archive{Seed: seed, Setup: setup, Test: os.Getenv("PONT_TEST"), Run: os.Getenv("PONT_RUN"), Result: r}).MarshalBinary()
+		a := Archive{Seed: seed, Setup: setup, Test: os.Getenv("PONT_TEST"), Run: os.Getenv("PONT_RUN"), Result: r}
+		var b []byte
+		var err error
+		if op == "campaign" && os.Getenv("PONT_TRACE_CHUNKS") == "1" {
+			b, err = spool.append(a)
+		} else {
+			b, err = a.MarshalBinary()
+		}
 		if err != nil {
 			return err
 		}
@@ -42,7 +51,6 @@ func (c *Checkpoint) Control(seed uint64, setup string) (handled bool, err error
 		}
 		return os.Rename(path+".tmp", path)
 	}
-	op := os.Getenv("PONT_OPERATION")
 	if op != "campaign" && os.Getenv("PONT_QUANTA") != "" {
 		return true, errors.New("explore: -quanta applies to campaigns only")
 	}
@@ -90,10 +98,11 @@ func (c *Checkpoint) Control(seed uint64, setup string) (handled bool, err error
 		}
 		return true, err
 	case "campaign":
-		stats, err := c.campaign(seed, budget, write)
+		stats, err := c.runCampaign(seed, budget, write, setup)
 		if err != nil {
 			return true, err
 		}
+		stats.TraceChunks, stats.ReusedChunks = spool.written, spool.reused
 		data, err := json.Marshal(stats)
 		if err != nil {
 			return true, err
@@ -104,6 +113,10 @@ func (c *Checkpoint) Control(seed uint64, setup string) (handled bool, err error
 }
 
 func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result) error) (stats costStats, err error) {
+	return c.runCampaign(seed, budget, write, "")
+}
+
+func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Result) error, setup string) (stats costStats, err error) {
 	if c.box == nil || recording {
 		return stats, errors.New("explore: campaign requires an open checkpoint")
 	}
@@ -143,9 +156,15 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		}
 	}
 	oldQuantum := c.quantum
+	box := c.box
+	box.controllerPID, box.rootPID = os.Getpid(), c.pid
 	defer func() {
+		if c.box != nil {
+			box.controllerPID, box.rootPID = 0, 0
+		}
 		err = errors.Join(err, c.release())
 		c.quantum = oldQuantum
+		stats.sampleController()
 		stats.WallNS = monotonic() - startNS
 	}()
 	policy, err := newAllocator(mode, seed)
@@ -154,6 +173,10 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 	}
 	stats.Policy = policy.mode
 	stats.Policies = policy.policies
+	history, err := policy.loadTraining(setup, &stats)
+	if err != nil {
+		return costStats{}, err
+	}
 	searches := make([]quantumSearch, len(quanta))
 	for i, quantum := range quanta {
 		searches[i] = quantumSearch{
@@ -249,6 +272,7 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		stats.ComputeYields += r.ComputeYields
 		stats.MinorFaults += r.MinorFaults
 		stats.PeakWorkerKiB = max(stats.PeakWorkerKiB, r.PeakKiB)
+		stats.PeakConcurrentKiB = max(stats.PeakConcurrentKiB, box.concurrentKiB)
 		if slices.ContainsFunc(r.Events, func(e Event) bool { return e.Kind == "skip" }) {
 			stats.Skipped++
 		}
@@ -283,6 +307,11 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 	stats.Transitions = len(policy.guide.edges)
 	stats.Maxima = policy.guide.maxima
 	stats.GuidanceSaturated = policy.guide.saturated
+	if history != nil {
+		if err := history.save(policy, &stats); err != nil {
+			return stats, err
+		}
+	}
 	return stats, nil
 }
 

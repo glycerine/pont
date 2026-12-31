@@ -37,19 +37,27 @@ const archiveLimit = 16 << 20
 
 // MarshalBinary compresses repeated candidate lists and observations.
 func (a Archive) MarshalBinary() ([]byte, error) {
+	if err := a.prepare(); err != nil {
+		return nil, err
+	}
+	return a.compress()
+}
+
+func (a *Archive) prepare() error {
 	if a.Version == 0 {
 		a.Version = 2
 		var err error
 		a.Executable, err = executable()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		a.Settings = settings()
 		a.SetupHash = a.digest()
 	}
-	if err := a.Validate(a.Seed, a.Setup); err != nil {
-		return nil, err
-	}
+	return a.Validate(a.Seed, a.Setup)
+}
+
+func (a Archive) compress() ([]byte, error) {
 	data, err := json.Marshal(a)
 	if err != nil {
 		return nil, err
@@ -130,9 +138,14 @@ var executable = sync.OnceValues(func() (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 })
 
-func settings() string {
+func settings() string { return runtimeSettings(true) }
+
+func runtimeSettings(includeSeed bool) string {
 	s := runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH
 	for _, key := range []string{"GODEBUG", "GOGC", "GOMEMLIMIT", "GO_DSIM_SEED", "GOMAXPROCS"} {
+		if key == "GO_DSIM_SEED" && !includeSeed {
+			continue
+		}
 		s += fmt.Sprintf(" %s=%q", key, os.Getenv(key))
 	}
 	return s

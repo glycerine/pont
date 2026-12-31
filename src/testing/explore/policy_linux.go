@@ -52,6 +52,7 @@ type allocator struct {
 	blocks         map[uint64]bool
 	events         map[string]bool
 	guide          guidance
+	prior          map[string]float64
 }
 
 func newAllocator(mode string, seed uint64) (*allocator, error) {
@@ -94,7 +95,12 @@ func (a *allocator) selectStrategy(step int) {
 			best = i
 			break
 		}
-		if score := ucb(p.Reward, p.Trials, step); score > high {
+		sum, visits := p.Reward, p.Trials
+		if mean, ok := a.prior[p.Name]; ok {
+			sum += mean
+			visits++
+		}
+		if score := ucb(sum, visits, step); score > high {
 			best, high = i, score
 		}
 	}
@@ -147,7 +153,7 @@ func (a *allocator) observe(r Result, q campaignTrial, search *quantumSearch) {
 		if a.model != nil {
 			m, x := a.model.features(parent.context, q, search.stats.Quantum)
 			m.update(x, v.combined)
-			child.sample = &observation{m, x}
+			child.sample = &observation{m, x, a.strategy, v.combined}
 		}
 		// A high-water mark becomes stale as soon as a better value is
 		// seen. Only carry the other signals back through earlier actions.

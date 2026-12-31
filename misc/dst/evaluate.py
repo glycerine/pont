@@ -86,7 +86,7 @@ def main():
                     report = log.with_suffix(".json")
                     start = time.monotonic_ns()
                     with log.open("w") as stream:
-                        run = subprocess.run(command + ["-policy", mode, "-trials", "24",
+                        run = subprocess.run(command + ["-fresh", "-policy", mode, "-trials", "24",
                                                         "-fanout", str(fanout), "-report", report, "-ids", "campaign"],
                                              cwd=output, env=env, stderr=stream,
                                              stdout=subprocess.PIPE, check=True)

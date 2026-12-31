@@ -26,6 +26,11 @@ type campaignTrial struct {
 }
 
 type costStats struct {
+	PeakControllerKiB, PeakConcurrentKiB               int64
+	TraceChunks                                        int            `json:",omitempty"`
+	ReusedChunks                                       int            `json:",omitempty"`
+	TrainingLoaded                                     int            `json:",omitempty"`
+	TrainingSaved                                      int            `json:",omitempty"`
 	Skipped                                            int            `json:",omitempty"`
 	Quanta                                             []quantumStats `json:",omitempty"`
 	Quantum                                            uint32
@@ -50,6 +55,35 @@ type costStats struct {
 	PeakPrivateDirtyKiB                                int64
 	WallNS, FirstFailureNS, MinorFaults, PeakWorkerKiB int64
 	FirstFailureTrial, DistinctFailures, CoverPoints   int
+}
+
+// Sum resident pages, including shared pages once per mapping. This is
+// an RSS sample, not a measure of the extra physical cost of a fork.
+func concurrentRSS(pids ...int) int64 {
+	var pages int64
+	for _, pid := range pids {
+		if pid == 0 {
+			continue
+		}
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid))
+		fields := strings.Fields(string(b))
+		if err != nil || len(fields) < 2 {
+			return 0
+		}
+		n, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			return 0
+		}
+		pages += n
+	}
+	return pages * int64(os.Getpagesize()/1024)
+}
+
+func (s *costStats) sampleController() {
+	var usage syscall.Rusage
+	if syscall.Getrusage(syscall.RUSAGE_SELF, &usage) == nil {
+		s.PeakControllerKiB = usage.Maxrss
+	}
 }
 
 // Use the observed FIFO prefix as a candidate. Each alternative is still

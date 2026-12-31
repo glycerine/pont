@@ -66,20 +66,22 @@ type mailbox struct {
 		contests int
 	}
 
-	limits      Limits
-	server      int
-	timeout     bool
-	faults, rss int64
-	choices     branch.Buffer
-	plan        [32][2]int
-	n, position int
-	promote     int // one-based boundary requested, zero for normal execution
-	parked      bool
-	status      int32
-	errno       uintptr
-	used, size  int
-	trace       [branch.TraceWords]uint64
-	data        [256 << 10]byte
+	limits                 Limits
+	controllerPID, rootPID int
+	concurrentKiB          int64
+	server                 int
+	timeout                bool
+	faults, rss            int64
+	choices                branch.Buffer
+	plan                   [32][2]int
+	n, position            int
+	promote                int // one-based boundary requested, zero for normal execution
+	parked                 bool
+	status                 int32
+	errno                  uintptr
+	used, size             int
+	trace                  [branch.TraceWords]uint64
+	data                   [256 << 10]byte
 }
 
 // Checkpoint is a frozen process. Use serially and always call Close.
@@ -270,6 +272,11 @@ func serve(fd int, b *mailbox, fn func()) {
 	} else {
 		b.size = copy(b.data[:], data)
 	}
+	// Sample only after disabling the decision stream and freezing the
+	// report. All the other processes are parked during this sample.
+	if b.controllerPID != 0 {
+		b.concurrentKiB = concurrentRSS(b.controllerPID, b.rootPID, b.server, syscall.Getpid())
+	}
 	syscall.Exit(0)
 }
 
@@ -376,6 +383,7 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 	b.used, b.position, b.size, b.status, b.errno = 0, 0, 0, 0, 0
 	b.parked, b.promote = false, promote
 	b.timeout = false
+	b.concurrentKiB = 0
 	suffix := plan
 	if p := c.cache; p != nil {
 		if p.quantum != c.quantum {

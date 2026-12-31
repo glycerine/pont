@@ -105,8 +105,20 @@ func observe(c *tube.TubeCluster, initial, before int64, stage string) {
 
 // TestRecovery snapshots a live client session with an acknowledged write.
 func TestRecovery(t *testing.T) {
+	runRecovery(t, false)
+}
+
+// TestFailovers keeps the same client session through two leader crashes.
+func TestFailovers(t *testing.T) {
+	runRecovery(t, true)
+}
+
+func runRecovery(t *testing.T, repeat bool) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := tube.NewTubeConfigTest(3, t.Name(), true)
+		if !cfg.UseSimNet || !cfg.NoDisk {
+			t.Fatal("need simulated network and storage")
+		}
 		cluster, name, leader, term := tube.SetupTestClusterWithCustomConfig(cfg, t, 3, 0, 0)
 		defer cluster.Close()
 		clientCfg := *cfg
@@ -127,6 +139,10 @@ func TestRecovery(t *testing.T) {
 		time.Sleep(5 * time.Second)
 		before := cluster.Nodes[leader].Inspect().State.CommitIndex
 		c, err := explore.Freeze(func() {
+			if repeat {
+				checkFailovers(cluster, session, leader, term, before)
+				return
+			}
 			cluster.Nodes[leader].SimCrash()
 			time.Sleep(10 * time.Second)
 			cluster.SimBoot(leader)
@@ -140,7 +156,11 @@ func TestRecovery(t *testing.T) {
 		}
 		defer c.Close()
 		seed, _ := strconv.ParseUint(os.Getenv("GO_DSIM_SEED"), 10, 64)
-		if handled, err := c.Control(seed, "tube-client-recovery-v1"); handled {
+		setup := "tube-client-recovery-v1"
+		if repeat {
+			setup = "tube-two-failovers-v1"
+		}
+		if handled, err := c.Control(seed, setup); handled {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -154,4 +174,61 @@ func TestRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func checkFailovers(cluster *tube.TubeCluster, session *tube.Session, leader int, term, commit int64) {
+	ctx := context.Background()
+	const wait = 10 * time.Second
+	keys := []tube.Key{"a", "b", "c"}
+	values := []string{"acknowledged", "second", "third"}
+	explore.State("leader", leader)
+	for round := range 2 {
+		old := leader
+		cluster.Nodes[old].SimCrash()
+		time.Sleep(wait)
+		leader = -1
+		for i, node := range cluster.Nodes {
+			if i == old {
+				continue
+			}
+			s := node.Inspect()
+			if s.Role == tube.LEADER {
+				explore.Always("one replacement leader", leader == -1)
+				explore.Always("election advances term", s.State.CurrentTerm > term)
+				leader, term = i, s.State.CurrentTerm
+			}
+		}
+		explore.Always("majority elects a replacement", leader >= 0)
+		if leader < 0 {
+			return
+		}
+		explore.State("leader", leader)
+		explore.Sometimes("second election", round == 1)
+		cluster.SimBoot(old)
+		time.Sleep(2 * wait)
+		observe(cluster, term-1, commit, "healed")
+		// Follow the live leader even if a further election occurred on boot.
+		for i, node := range cluster.Nodes {
+			if s := node.Inspect(); s.Role == tube.LEADER {
+				leader, term = i, s.State.CurrentTerm
+			}
+		}
+		w, err := session.Write(ctx, "", keys[round+1], []byte(values[round+1]), wait, "", 0, false)
+		explore.Always("client write acknowledged", err == nil && w != nil)
+		if err != nil || w == nil {
+			return
+		}
+		explore.Always("write advances commit", w.LogIndex > commit)
+		commit = w.LogIndex
+		explore.Maximize("acknowledged writes", round+2)
+		// Check every acknowledged key after each commit, including those
+		// accepted before the snapshot and by the previous leader.
+		for i := 0; i <= round+1; i++ {
+			r, err := session.Read(ctx, "", keys[i], wait)
+			explore.Always("committed value "+string(keys[i]), err == nil && r != nil && string(r.Val) == values[i])
+		}
+		time.Sleep(3 * time.Second)
+		observe(cluster, term, commit, "healed")
+		explore.Boundary()
+	}
 }

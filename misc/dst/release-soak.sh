@@ -8,7 +8,7 @@ GOROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 export GOROOT CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
 # Only the dedicated invocations below should run the opt-in experiments.
-unset PONT_QUANTUM PONT_QUANTA PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED
+unset PONT_QUANTUM PONT_QUANTA PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED PONT_LEARNING_BUILD PONT_TRACE_CHUNKS PONT_POLICY
 seconds=${1:-3600}
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || exit 2
 out=$(mktemp -d "${TMPDIR:-/tmp}/pont-soak.XXXXXXXX")
@@ -56,7 +56,16 @@ while (( SECONDS-start < seconds )); do
  policies=(auto linucb uniform coverage hints ucb mixed fifo)
  mode=${policies[iteration % ${#policies[@]}]}
  ./explore -test.shuffle="$seed" -test.timeout=90s
- ./runner -db corpus -bin ./demo -run TestOrdering -seed 42 -trials 128 -ids campaign > ids.json
+ ./runner -db corpus -bin ./demo -run TestOrdering -seed 42 -trials 128 -report ordering.json -ids campaign > ids.json
+ python3 - "$iteration" <<'PYTHON'
+import json, sys
+with open("ordering.json") as stream:
+    stats = json.load(stream)
+    if (stats.get("TrainingSaved", 0) == 0 or
+            bool(stats.get("TrainingLoaded")) != (int(sys.argv[1]) > 0) or
+            min(stats["PeakConcurrentKiB"], stats["PeakControllerKiB"]) <= 0):
+        raise SystemExit(f"missing history or memory sample: {stats}")
+PYTHON
  id=$(python3 -c 'import json; print(json.load(open("ids.json"))[0])')
  ./runner -db corpus -bin ./demo -run TestOrdering replay "$id"
  ./runner -db corpus -bin ./demo -run TestBrokenBatch -seed 42 -quanta auto -policy "$mode" -trials 12 -ids campaign > batch-ids.json
@@ -82,6 +91,17 @@ PYTHON
  ./runner -db corpus -bin ./rpc -run TestForkRPC -seed "$seed" "$op" rpc.pont
  done
  if [[ -f tube ]]; then
+ if (( iteration % 8 == 0 )); then
+ ./runner -db corpus -bin ./tube -run '^TestFailovers$' -seed "$seed" -timeout 90s -trials 2 -report failovers.json -ids campaign > failovers.ids
+ python3 - <<'PYTHON'
+import json
+with open("failovers.json") as stream:
+    stats = json.load(stream)
+    if (stats["Trials"] != 2 or stats["Unreachable"] or stats["IDs"] or
+            stats["Maxima"]["acknowledged writes"] != "3" or stats["Transitions"] < 2):
+        raise SystemExit(f"failed repeated leader changes: {stats}")
+PYTHON
+ fi
  for name in TestCluster TestRecovery; do
  for op in record replay; do
  ./runner -db corpus -bin ./tube -run "$name" -seed "$seed" "$op" tube.pont
