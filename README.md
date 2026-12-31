@@ -4,7 +4,7 @@
 image: "The Forkable Gopher" shows the Go Gopher in Ogilvie tartan at a fork in the road. 
 Some take the high road, some take the low road. One will be in Scotland afore ye.
 Fun fact: clan Ogilvie comes from Angus in eastern Scotland, where the fertile Lowlands meet the southern 
-foothills of the Grampians. The name is derived Ocel-fa or "high plain" in Old Welsh.
+foothills of the Grampians. The name is derived from Ocel-fa or "high plain" in Old Welsh.
 
 Project Ogilvie is a determinator and guided fuzzer for Go, based on a custom single-threaded
 Go runtime heavily modified from the original in order to make its execution deterministic 
