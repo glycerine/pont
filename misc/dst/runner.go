@@ -339,8 +339,13 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 			Seed   uint64
 			Policy string
 		}
-		if json.Unmarshal(stats, &identity) != nil || identity.Trials < 1 || identity.Seed != seedForReport || identity.Policy != options.policy {
+		if json.Unmarshal(stats, &identity) != nil || identity.Trials < 1 {
 			return errors.New("invalid campaign report")
+		}
+		// Legacy reports omit the policy and can use a workload-specific
+		// seed. Only journal results that match the batch identity.
+		if options.journal != nil && (identity.Seed != seedForReport || identity.Policy != options.policy) {
+			return errors.New("batch requires matching workload seed and policy in campaign report")
 		}
 		// An older workload would silently ignore PONT_QUANTA.
 		if quanta, _ := explore.ParseQuanta(options.quanta); len(quanta) > 0 {

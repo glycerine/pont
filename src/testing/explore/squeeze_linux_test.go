@@ -132,3 +132,32 @@ func TestRotation(t *testing.T) {
 		}
 	}
 }
+
+func TestShortRotationQueue(t *testing.T) {
+	// Random picks must neither drop descendants nor contaminate the
+	// prefix of untried baseline children used on breadth-first selections.
+	for seed := range uint64(20) {
+		a, _ := newAllocator("uniform", seed)
+		s := quantumSearch{initial: 12}
+		for i := range 36 {
+			s.queue = append(s.queue, campaignTrial{parent: i / 12, width: i})
+		}
+		var seen [36]bool
+		for len(s.queue) > 0 {
+			s.stats.Trials++
+			restricted := s.stats.Trials%3 != 0 && s.initial > 0
+			s.selectTrial(a, s.stats.Trials)
+			q := s.queue[0]
+			s.queue = s.queue[1:]
+			if seen[q.width] || restricted && q.parent != 0 {
+				t.Fatal(seed, q)
+			}
+			seen[q.width] = true
+			for i, other := range s.queue {
+				if (i < s.initial) != (other.parent == 0) {
+					t.Fatal(seed, s.initial, i, other)
+				}
+			}
+		}
+	}
+}
