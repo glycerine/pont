@@ -11,7 +11,7 @@ test programs. [Gosimnet](https://github.com/glycerine/gosimnet) or an equivalen
 should be used to mock networking entirely in memory in a single process.
 Disk I/O should be simulated in memory.
 
-Similar to the RR debuger and the commercial Anthithesis offering, golang_determinator
+Similar to the RR debuger and the commercial Antithesis offering, Ogilvie
 lets the user test Go projects under "squeeze" scheduling, to
 hunt for bugs that depend on rare goroutine schedules.
 
@@ -24,9 +24,10 @@ See [fork exploration](DST.md) for the design and measurements.
 Linux builds default to pure Go. Set `CGO_ENABLED=1` explicitly for a
 native library that calls back only on the original thread. A blocking C
 call stalls the whole process. Callbacks from foreign threads can crash
-the process. Fork exploration requires `CGO_ENABLED=0`.
+the process. Fork exploration requires `CGO_ENABLED=0`; hence we say
+that CGO is not supported.
 
-The golang_determinator project is derived from [Pont, our fork of Go.](https://github.com/glycerine/pont)
+Project Ogilvie is derived from [Pont, our fork of Go.](https://github.com/glycerine/pont)
 
 The regular Pont readme follows.
 
