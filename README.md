@@ -38,11 +38,13 @@ call stalls the whole process. Callbacks from foreign threads can crash
 the process. Fork exploration requires `CGO_ENABLED=0`; hence we say
 that CGO is not supported.
 
-Project Ogilvie is derived from [Pont, our fork of Go.](https://github.com/glycerine/pont)
+Project Ogilvie is derived from [Pont, our superset of Go.](https://github.com/glycerine/pont)
 
 The regular Pont readme follows.
 
 ![image](ogilvie_tartan.png)
+
+# Pont
 
 * News 2026 December 27: rebased Pont onto go1.28rc1. 
 
