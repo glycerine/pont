@@ -324,9 +324,15 @@ after rebuilding. These exceptions are listed in `pontTestExclusions`.
 | internal/trace | A trace records a processor count change or runs during a raw blocking read |
 | sync | A stripe grows when GOMAXPROCS doubles |
 | cmd/api | The API comparison typechecks unsupported targets including linux/386 |
-| cmd/compile/internal/wasm | The structured control flow test builds for js/wasm |
-| cmd/go | A nested test waits for parallel subtests while holding the only test slot |
-| cmd/internal/testdir | The race-detector assembly check forces a cgo race build |
+| cmd/go | A nested test waits for parallel subtests while holding the only test slot. Three scripts link 32-bit executables and another requires a C archive |
+
+The driver checks target and runtime compatibility when planning a link.
+This lets metadata queries, dry runs and standalone package compilation
+work for other targets. The WebAssembly control flow and race-detector
+assembly tests run unchanged. Explicit `GOMAXPROCS` values can request
+up to 32 compiler workers, all goroutines sharing the same thread.
+Dist uses up to eight package jobs, eight test slots in the Go command
+and compiler test harnesses, and four concurrent build variants.
 
 The Go command uses nonblocking file lock attempts with a capped delay
 so a local lock holder can run. In particular, concurrent module fetches
@@ -338,6 +344,11 @@ loops and permanently pinned critical sections can stall the process.
 A runnable loop prevents synctest virtual time from advancing.
 
 ## Linux runner and bug corpus
+
+The runner vendors its dependencies for offline builds. When updating
+them, keep `golang.org/x/sys` aligned with `src/go.mod`, then run
+`go mod tidy` and `go mod vendor` in `misc/pontexplore`. Run
+`go test -short cmd/internal/moddeps` from `src` to check the tree.
 
 Build the explorer with this branch of Pont on Linux/amd64. The runner
 launches a fresh workload executable for each campaign, replay or reduction.

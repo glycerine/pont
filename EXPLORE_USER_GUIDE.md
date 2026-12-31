@@ -25,9 +25,9 @@ installation and run `(cd src && ./make.bash)` from the repository root.
 ## 1. Find your first bug
 
 Start in the Pont repository root. Use Bash and Python 3. The runner is a
-separate module with pinned Greenpack and YogaDB dependencies. The first
-build may need module downloads. Keep the working directory and executable
-until you have finished replaying your findings.
+separate module with vendored Greenpack and YogaDB dependencies, so this
+example builds offline. Keep the working directory and executable until
+you have finished replaying your findings.
 
 ```bash
 export GOROOT="$(pwd -P)"

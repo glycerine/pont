@@ -1077,6 +1077,15 @@ func (b *Builder) addTransitiveLinkDeps(s *modload.Loader, a, a1 *Action, shlib 
 	// which will require doing a little bit more rebuilding.
 	b.addTransitiveCompileActions(a, a1)
 
+	// Diagnose restricted builds before applying the target-specific
+	// runtime checks. Only now do we know if runtime/cgo is linked.
+	if cfg.RestrictedBuild() {
+		if err := checkBindingExternalLinker(a, ldBuildmode, false, nil, nil); err != nil {
+			base.Fatal(err)
+		}
+	}
+	checkPontLink()
+
 	// If this is go build -linkshared, then the link depends on the shared libraries
 	// in addition to the packages themselves. (The compile steps do not.)
 	if cfg.BuildLinkshared {

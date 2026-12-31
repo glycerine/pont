@@ -522,6 +522,11 @@ func (opts *goTest) buildArgs(t *tester) (build, run, pkgs, testFlags []string, 
 	if opts.parallel > 0 {
 		build = append(build, "-p="+strconv.Itoa(opts.parallel))
 	}
+	if opts.pkg == "cmd/go" || opts.pkg == "cmd/internal/testdir" {
+		// These harnesses run independent subprocesses. With just
+		// one test slot all compiler and script tests run serially.
+		run = append(run, "-parallel=8")
+	}
 	skip := opts.skip
 	if !t.compileOnly && !opts.compileOnly() {
 		if excluded := pontTestExclusions(opts.pkg); excluded != "" {
@@ -661,17 +666,11 @@ func pontTestExclusions(pkg string) string {
 		// The all-platform API comparison typechecks the runtime on
 		// unsupported targets, including 32-bit architectures.
 		return "^TestCheck$"
-	case "cmd/compile/internal/wasm":
-		// Explicitly cross-compiles for js/wasm.
-		return "^TestStructuredControlFlow$"
 	case "cmd/go":
-		// A nested go test must admit a second parallel subtest while
-		// the first holds the only slot (default -parallel=GOMAXPROCS).
-		return "^TestScript$/^test_finished_subtest_goroutines$"
-	case "cmd/internal/testdir":
-		// The assembly check forces CGO_ENABLED=1 and builds with
-		// the race detector, which needs a multi-thread runtime.
-		return `^Test$/^codegen$/^race\.go$`
+		// The nested go test needs two parallel subtest slots. The
+		// other scripts link linux/arm or linux/386 programs, or build
+		// a C archive that starts the Go runtime on another thread.
+		return "^TestScript$/^(test_finished_subtest_goroutines|build_arm|build_cache_arch_mode|install_cross_gobin|cgo_callback)$"
 	case "syscall":
 		// Deliberately bypasses the poller and blocks in syscall.Read.
 		return "^TestAllThreadsSyscallBlockedSyscall$"
@@ -710,18 +709,16 @@ func (t *tester) registerStdTest(pkg string) {
 			pkgs:    stdMatches,
 			trace:   "std",
 		}
-		if len(stdMatches) > 1 && t.hasParallelism() && !isEnvSet("GOMAXPROCS") {
-			if n := runtime.GOMAXPROCS(0); n > maxTestGOMAXPROCS {
-				gt.parallel = n
-				gt.env = []string{"GOMAXPROCS=" + strconv.Itoa(maxTestGOMAXPROCS)}
-			}
-		}
+		// Dist can build and run independent test binaries concurrently.
+		// Each child still runs on one OS thread. Bound the number of
+		// processes independently of Pont's fixed GOMAXPROCS.
+		gt.parallel = 8
 		// A shared -skip could mask unrelated tests in another package.
-		// Split out only packages with exclusions, keeping the rest batched.
+		// Split out packages with their own flags, keeping the rest batched.
 		var failures []error
 		start := 0
 		for i, pkg := range stdMatches {
-			if pontTestExclusions(pkg) == "" {
+			if pontTestExclusions(pkg) == "" && pkg != "cmd/internal/testdir" {
 				continue
 			}
 			if i > start {
@@ -1655,7 +1652,7 @@ func (t *tester) runPending(nextTest *distTest) {
 	if len(worklist) > 0 {
 		pendingSpan = startSpan("runPending")
 	}
-	maxbg := runtime.GOMAXPROCS(0)
+	maxbg := 4 // independent go test processes for build variants
 	if t.compileOnly {
 		// go build is decently well parallelized.
 		// Avoid running too many builds which each

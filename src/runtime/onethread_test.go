@@ -121,6 +121,54 @@ func main() {
 	}
 }
 
+func TestOnethreadCallbackPanic(t *testing.T) {
+	mustSupportOnethread(t)
+	testenv.MustHaveCGO(t)
+	out := runOnethreadProgram(t, `package main
+
+/*
+extern void GoCallback(int);
+static void call(int n) { GoCallback(n); }
+*/
+import "C"
+import (
+	"fmt"
+	"runtime"
+)
+
+//export GoCallback
+func GoCallback(n C.int) {
+	if n != 0 {
+		panic(int(n))
+	}
+}
+
+func check(n int) {
+	defer func() {
+		if v := recover(); v != n {
+			panic(fmt.Sprintf("got %v, want %d", v, n))
+		}
+	}()
+	C.call(C.int(n))
+}
+
+func main() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for n := 1; n <= 10; n++ {
+		check(n)
+		// The stack and lock state must allow another callback.
+		C.call(0)
+		runtime.Gosched()
+	}
+	fmt.Println("callback ok")
+}
+`, "CGO_ENABLED=1")
+	if got := strings.TrimSpace(out); got != "callback ok" {
+		t.Fatalf("unexpected callback output %q", got)
+	}
+}
+
 func mustSupportOnethread(t *testing.T) {
 	t.Helper()
 	testenv.MustHaveGoBuild(t)

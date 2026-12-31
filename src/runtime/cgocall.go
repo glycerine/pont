@@ -490,11 +490,8 @@ func (gp *g) cgoCtxtTop() int {
 // A foreign C-created thread calling in is the only other case, and it cannot
 // be supported on a single thread; it is rejected earlier in needm.
 //
-// This v1 path supports callbacks that return normally (or recover within the
-// callback). A Go panic that propagates out through the C frames is not yet
-// handled here; cgocallbackg1 installs a deferred unwindm whose accounting
-// assumes the general entersyscall/lockOSThread setup, so panic-through-C must
-// be addressed separately before it can be enabled.
+// On panic, unwindm restores the system stack and balances ncgo. This
+// path never acquires an internal thread lock for the callback.
 func cgocallbackg_onethread(fn, frame unsafe.Pointer, ctxt uintptr) {
 	gp := getg()
 	if gp != gp.m.curg {
@@ -661,7 +658,9 @@ func unwindm(restore *bool) {
 		// Here we don't need to worry about preemption, because we're
 		// panicking out of the callback and unwinding the g0 stack,
 		// instead of reentering cgo (which requires the same thread).
-		unlockOSThread()
+		if !goexperiment.Onethread {
+			unlockOSThread()
+		}
 
 		releasem(mp)
 	}

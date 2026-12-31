@@ -79,6 +79,7 @@ func ParseGOEXPERIMENT(goos, goarch, goexp string) (*ExperimentFlags, error) {
 	dwarf5Supported := (goos != "darwin" && goos != "ios" && goos != "aix")
 
 	baseline := goexperiment.Flags{
+		Onethread:             true,
 		RegabiWrappers:        regabiSupported,
 		RegabiArgs:            regabiSupported,
 		Dwarf5:                dwarf5Supported,
@@ -152,8 +153,8 @@ func ParseGOEXPERIMENT(goos, goarch, goexp string) (*ExperimentFlags, error) {
 	}
 
 	// Pont requires the single-thread runtime even after "none" or
-	// "noonethread". Keep it in the canonical experiment string so
-	// older bootstrap tools and build caches see the same configuration.
+	// "noonethread". It is a baseline feature of this toolchain, so
+	// the version suffix only needs to list non-default experiments.
 	flags.Onethread = true
 
 	if regabiAlwaysOn {

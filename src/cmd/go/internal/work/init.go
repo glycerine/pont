@@ -107,7 +107,6 @@ func BuildInit(ld *modload.Loader) {
 		}
 	}
 
-	onethreadInit()
 	modload.Init(ld)
 	if _, err := buildcfg.ParseGowasm(cfg.GOWASM); err != nil {
 		base.Fatal(err)
@@ -170,7 +169,13 @@ func BuildInit(ld *modload.Loader) {
 	}
 }
 
-func onethreadInit() {
+// checkPontLink applies the runtime restrictions only when planning an
+// actual link. Metadata queries, dry runs and standalone archives have no
+// running scheduler and can target other platforms.
+func checkPontLink() {
+	if cfg.BuildN {
+		return
+	}
 	switch cfg.Goos + "/" + cfg.Goarch {
 	case "linux/amd64", "linux/arm64", "linux/riscv64",
 		"darwin/amd64", "darwin/arm64":

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -291,6 +292,11 @@ var (
 // initCompilerConcurrencyPool sets the number of tokens in the pool. It needs
 // to be run after init, so that it can use the value of cfg.BuildP.
 func initCompilerConcurrencyPool() {
+	// Pont always has one P. An explicit GOMAXPROCS can still request
+	// concurrent backend workers, which are goroutines on that P.
+	if n, err := strconv.Atoi(os.Getenv("GOMAXPROCS")); err == nil && n > 0 {
+		maxCompilerConcurrency = min(n, 32)
+	}
 	// Size the pool to allow 2*maxCompilerConcurrency extra tokens to
 	// be distributed amongst the compile actions in addition to the minimum
 	// of min(4,GOMAXPROCS) tokens for each of the potentially cfg.BuildP
