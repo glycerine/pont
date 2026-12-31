@@ -74,6 +74,7 @@ func campaignSummary(results []testResult) (string, error) {
 	var trials, yields, combined, failures uint64
 	var calls, injected, fires uint64
 	var squeezed, swaps, workers, peak uint64
+	var promotions, resumes, guided, advances, evicted uint64
 	haveSwaps := true
 	allocations := make(map[string]uint64)
 	var incomplete strings.Builder
@@ -89,12 +90,13 @@ func campaignSummary(results []testResult) (string, error) {
 			continue
 		}
 		var s struct {
-			Workers, PeakInFlight                                            uint64
-			Trials, Skipped, ComputeYields, CombinedTrials, DistinctFailures uint64
-			SqueezedTrials                                                   uint64
-			SchedulerSwaps                                                   *uint64
-			BuggifyCalls, BuggifyTrials, BuggifyFires                        uint64
-			Policies                                                         []struct {
+			Promotions, Resumes, GuidedPromotions, CheckpointAdvances, BudgetEvictions uint64
+			Workers, PeakInFlight                                                      uint64
+			Trials, Skipped, ComputeYields, CombinedTrials, DistinctFailures           uint64
+			SqueezedTrials                                                             uint64
+			SchedulerSwaps                                                             *uint64
+			BuggifyCalls, BuggifyTrials, BuggifyFires                                  uint64
+			Policies                                                                   []struct {
 				Name   string
 				Trials uint64
 			}
@@ -106,6 +108,11 @@ func campaignSummary(results []testResult) (string, error) {
 		if s.Skipped > 0 {
 			skipped++
 		}
+		promotions += s.Promotions
+		resumes += s.Resumes
+		guided += s.GuidedPromotions
+		advances += s.CheckpointAdvances
+		evicted += s.BudgetEvictions
 		workers = max(workers, s.Workers)
 		peak = max(peak, s.PeakInFlight)
 		trials += s.Trials
@@ -144,6 +151,13 @@ func campaignSummary(results []testResult) (string, error) {
 	if workers > 1 {
 		row("Worker limit per test", workers)
 		row("Peak in flight per test", peak)
+	}
+	if promotions+evicted > 0 {
+		row("Checkpoints promoted", promotions)
+		row("Guided promotions", guided)
+		row("Checkpoint advances", advances)
+		row("Trials resumed", resumes)
+		row("Checkpoint budget evictions", evicted)
 	}
 	row("Compute yields", yields)
 	if haveSwaps && completed > 0 {

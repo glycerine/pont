@@ -40,6 +40,21 @@ func prepareBatch(t *testing.T, c *Checkpoint, quanta ...uint32) {
 	}
 }
 
+// A child must see just its own page-aligned slot, even when its index
+// changes between forks or the promoted supervisor remaps that slot.
+func checkWorkerSlot() {
+	data, err := os.ReadFile("/proc/self/maps")
+	if err != nil {
+		syscall.Exit(92)
+	}
+	mask := uintptr(os.Getpagesize() - 1)
+	start := uintptr(unsafe.Pointer(worker.box))
+	end := start + ((unsafe.Sizeof(mailbox{}) + mask) &^ mask)
+	if strings.Count(string(data), " rw-s ") != 1 || !strings.Contains(string(data), fmt.Sprintf("%x-%x rw-s ", start, end)) {
+		syscall.Exit(93)
+	}
+}
+
 // Trial one blocks until trial three signals. With two workers this
 // requires both concurrent execution and refilling behind a straggler.
 // The pipe is a test-only barrier, never used by the simulated workload.
@@ -63,18 +78,7 @@ func TestCooperativeIsolation(t *testing.T) {
 				syscall.Exit(91)
 			}
 		}
-		// The controller's mapping contains four slots. Each child must
-		// see just its own, including when its index changes between forks.
-		data, err := os.ReadFile("/proc/self/maps")
-		if err != nil {
-			syscall.Exit(92)
-		}
-		mask := uintptr(os.Getpagesize() - 1)
-		start := uintptr(unsafe.Pointer(worker.box))
-		end := start + ((unsafe.Sizeof(mailbox{}) + mask) &^ mask)
-		if strings.Count(string(data), " rw-s ") != 1 || !strings.Contains(string(data), fmt.Sprintf("%x-%x rw-s ", start, end)) {
-			syscall.Exit(93)
-		}
+		checkWorkerSlot()
 		Cover(fmt.Sprintf("%d/%d", syscall.Getppid(), heap))
 		heap++
 	})

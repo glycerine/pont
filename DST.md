@@ -13,9 +13,13 @@ The experiment results and original design discussion provide background.
 Campaigns use [automatic policy selection](#automatic-policy-selection)
 unless the caller forces a strategy with `-policy`. Use `-checkpoint-kib N`
 to set the retained checkpoint budget.
-Zero KiB selects root-only execution. A positive budget enables one
-retained checkpoint when the process budget allows it. The controller
-measures wall time to each of the first 256 FIFO boundaries and the time
+Zero KiB starts each trial from the initial checkpoint. A positive
+budget permits one additional live checkpoint per test when the process
+budget allows it. [Parallel checkpoint promotion](#parallel-checkpoint-promotion)
+can advance through a sequence of rare events. Both modes work as an
+ordinary Linux user.
+
+With one worker, the controller measures wall time to each of the first 256 FIFO boundaries and the time
 spent outside the FIFO callback. It considers up to 32 queued trials.
 A boundary is eligible when every intervening squeeze and override in the
 projected reuse group starts at or after that boundary. The estimated
@@ -50,7 +54,7 @@ These are median milliseconds from three samples of five campaigns each,
 on the same Linux/amd64 host during release testing. The dirty prefix
 writes to every resident heap page and forces a GC before its boundary.
 
-| Resident heap | Prefix | Root only | 64 MiB retention budget | Reuses per campaign |
+| Resident heap | Prefix | Initial checkpoint only | 64 MiB retention budget | Reuses per campaign |
 |---|---|---:|---:|---:|
 | 1 MiB | Clean | 23.0 | 24.6 | 0 |
 | 1 MiB | Write and GC | 62.6 | 31.5 | 23 |
@@ -59,12 +63,12 @@ writes to every resident heap page and forces a GC before its boundary.
 
 The 32 MiB dirty case used at most 33,872 KiB of retained private dirty
 pages. Median worker minor faults fell from 205,123 to 11,765 per
-campaign. Earlier builds measured 691.3 and 709.0 ms root-only and
+campaign. Earlier builds measured 691.3 and 709.0 ms without retention and
 246.4 and 209.1 ms with retention for that case. Clean runs never
 promoted a checkpoint, so differences in their timings reflect host
 variability and measurement overhead. The parity test compares every
 serialized trial in 32-trial FIFO, mixed, LinUCB and automatic campaigns under
-root-only, retained and immediate eviction configurations. It includes
+zero budget, retention and immediate eviction. It includes
 selects before and after a boundary.
 
 One additional 24-trial run measured the simultaneous footprint of the
@@ -79,7 +83,7 @@ samples. These numbers describe process footprints. The admission
 decision uses private dirty pages.
 
 After the scavenger change, the same three-sample, five-campaign
-benchmark measured 731.4 ms root-only and 224.2 ms retained for the
+benchmark measured 731.4 ms without retention and 224.2 ms retained for the
 32 MiB dirty case. Median worker minor faults fell from 205,402 to
 12,005. With the controller reaching 69,904 KiB over repeated campaigns,
 the median sampled aggregate peak rose from 181,296 to 251,308 KiB.
@@ -453,10 +457,10 @@ five-policy rotation, with 48 trials and six children per parent.
 Alternate which budget runs first on each seed. The two sets of 5,328
 trials matched the original run on coverage, depth, combined trial count,
 failures and unreachable overrides. Summed campaign wall time was 13.51 s
-root-only and 13.57 s with a 64 MiB budget. Retention was faster in 45
+without retention and 13.57 s with a 64 MiB budget. Retention was faster in 45
 of 111 pairs. Worker minor faults fell from 2,419,385 to 2,351,186.
 The paired run promoted 124 checkpoints, illustrating the sensitivity
-of admission to timing. Keep the root-only default.
+of admission to timing. Keep the zero-budget default.
 
 ### Compiler-assisted scheduling
 
@@ -1149,7 +1153,7 @@ the explorer experimental.
 | 1. Replay | Versioned archives bind the workload, setup and seed. Replay checks each decision and reports divergence. | [Archive](src/testing/explore/archive_linux.go), [divergence and identity tests](src/testing/explore/supervise_linux_test.go), [independent RPC replays](#runtime-compatibility) |
 | 2. Fork and cleanup | The runtime checks fork state, restores the worker poller and tracks parent death. The supervisor limits workers, reaps them and recovers from lost promotions. | [Runtime](src/runtime/explore_linux.go), [resource checks](src/testing/explore/supervise_linux.go), [controller death](src/testing/explore/orphan_linux_test.go), [stress test](src/testing/explore/soak_linux_test.go) |
 | 3. Interventions and reduction | Campaigns combine squeezes, selects, timers and named faults. Large findings share trace chunks. Reduction verifies the failure by replay. | [Candidate generation](src/testing/explore/controller_linux.go), [trace storage](src/testing/explore/spool_linux.go), [corpus round trip](misc/dst/runner_test.go) |
-| 4. Checkpoint budget | Root-only is the default. A positive budget allows one retained prefix, priced and evicted by measured cost and reuse. | [Parity tests](src/testing/explore/cost_linux_test.go), [time and memory measurements](#whole-campaign-measurements) |
+| 4. Checkpoint budget | Retention defaults to off. A positive budget allows one retained prefix. [Parallel workers](#parallel-checkpoint-promotion) can advance it through successive milestones. | [Parity tests](src/testing/explore/cost_linux_test.go), [time and memory measurements](#whole-campaign-measurements) |
 | 5. Policy evaluation | Automatic selection, LinUCB, discounted credit, adaptive quantum allocation, developer guidance and bounded training history are implemented. | [Held-out comparisons](#held-out-policy-evaluation), [guidance](#developer-guidance-experiments), [training transfer](#learning-across-campaigns) |
 | 6. Runner and integration | `dst` discovers ordinary tests, runs bounded campaigns, saves Greenpack findings in YogaDB and supports replay and reduction. The Tube probe checks client writes through two leader crashes. | [Runner](misc/dst/runner.go), [store](misc/dst/bugs/store.go), [failover probe](misc/dsim/tubeprobe/cluster_test.go), [release script](misc/dst/release-soak.sh) |
 
@@ -1505,7 +1509,7 @@ Use [`-workers N`](DST_USER_GUIDE.md#use-several-cores-for-one-test)
 to share a campaign across cores. The [runner](misc/dst/runner.go)
 checks the workload protocol before starting. The
 [allocator](src/testing/explore/controller_linux.go) owns all decisions.
-The [supervisor](src/testing/explore/pool_linux.go) owns all trial forks.
+Only [frozen supervisors](src/testing/explore/pool_linux.go) fork trials.
 
 The coordinator never supplies a trial heap after it starts learning.
 Only process supervision runs in the parked root.
@@ -1513,18 +1517,20 @@ Only process supervision runs in the parked root.
 ```text
 dst                             owns YogaDB and the batch journal
   └─ test process               setup, then campaign coordinator
-       └─ frozen root           one snapshot, raw Linux supervision
+       └─ initial checkpoint    raw Linux supervision
             ├─ trial            private copy, one writable report slot
-            ├─ trial
-            └─ ...
+            └─ promoted prefix  optional, parked at Boundary
+                 ├─ trial       begins at that boundary
+                 └─ trial
 ```
 
 Freeze prepares transport, collects garbage and forks the root **once**.
 The automatic harness resolves whether the test supplies its own
 checkpoint before loading training or allocating a policy. An explicit
 test discards the probe and freezes after its own setup. All cores
-share that setup. An ordinary test still runs its body on every trial.
-The coordinator is the trials' grandparent. The root never runs a
+share that setup. For ordinary tests the initial snapshot precedes the
+test body. The coordinator is the grandparent of direct trials and has
+one more generation between it and resumed trials. The root never runs a
 trial callback, enters the scheduler, scores a plan, reads
 training, decodes reports or opens the database. A pool of independently
 initialized test executables would repeat setup and could freeze different
@@ -1554,11 +1560,97 @@ Completion order cannot choose a plan or assign novelty. Width can
 change the search and belongs in the resume identity. Each finding still
 contains a complete root-relative plan and replays with a single worker.
 
-The default is still one worker. Prefix promotion requires that mode.
-A retained suffix owns the root socket and shares a report buffer with
-its children. Mixing that protocol with a batch would violate ownership.
-The runner rejects that combination. Wall time is checked between
-rounds. The outer test deadline and trial budget cover the whole test.
+Wall time is checked between rounds. The outer deadline and trial budget
+cover the whole test. The default is still one worker.
+
+#### Parallel checkpoint promotion
+
+Use [the staged search example](DST_USER_GUIDE.md#keep-progress-across-rare-events)
+with multiple workers and a positive `-checkpoint-kib` budget. The
+[controller](src/testing/explore/stages_linux.go) separates the decision
+to explore a promising path from the decision to keep a process alive.
+
+* A previously unseen `Sometimes` goal or a new `Maximize` high earns
+  priority for continuations after the next usable `Boundary`. If one
+  trial crosses several new milestones, prefer the latest one with
+  alternatives. Only successful trials and their first 256 markers are
+  eligible. The discovering plan must have finished all interventions by
+  the marker. A squeeze cannot straddle it.
+* The guided search tries those continuations first, after mandatory
+  quantum baselines, keeping earlier alternatives behind them within the
+  queue and fanout limits. It builds plans in execution order so a choice
+  can expose a new squeeze and that squeeze can expose a further choice.
+  Each choice reports how many scheduling decisions preceded it, giving
+  mixed plans a unique extension order. A new milestone can redirect the
+  next round. Measured costs never decide the order.
+* Unhinted candidates compete on prefix time multiplied by projected
+  reuses less one admission run and measured fork/report overhead. The
+  estimate looks at up to 32 new children. A guided checkpoint takes
+  priority over these candidates. Forced FIFO, uniform and coverage
+  policies keep the original schedule-first order and use only cost.
+* An admission runs the discovered path once in a clean child of the
+  initial supervisor. For a compatible later milestone the parked process
+  advances from its current point after the previous children exit.
+  It only executes the new leg. The controller compares the entire
+  scheduler trace, choice records, applied overrides, observations,
+  boundary offsets and compute yield counts. A mismatch stops the campaign.
+  It checks private dirty KiB at each admission, including an advance.
+  A rejected process leaves the same scheduled plans available.
+* One parked process can serve many workers. The initial supervisor
+  delegates the matching subset of each round over a private socket.
+  The [promotion supervisor](src/testing/explore/promote_pool_linux.go)
+  maps each assigned memfd slot at its single inherited transport address
+  before forking. Disposable trials close the backing descriptor. Each
+  sees one slot with its own complete prefix and remaining interventions.
+  After those suffixes finish, the initial supervisor runs any incompatible
+  plans, including other quanta. Both groups share one worker limit.
+  Results return to the learner in original reservation order.
+* If a promotion dies during a round the initial supervisor reaps its
+  descendants before reporting the loss. The controller retries the same
+  reservations from the initial checkpoint and credits each result once.
+  Learning history and complete findings persist in YogaDB. Live processes
+  last only for the current campaign.
+
+[Stage tests](src/testing/explore/stages_linux_test.go) cover mixed
+squeezes and faults, a partially consumed quantum, explicit GC, multiple
+quanta, lost checkpoints and divergent observations. The
+[runner test](misc/dst/runner_test.go) compares admission and eviction,
+loads the full saved plan, replays it and invokes reduction.
+
+##### Three successive one-in-a-thousand choices
+
+In [the ordinary test](misc/dst/demo/rare_test.go), a single ready case
+out of 1,000 opens each gate. All 1,000 are eligible. With seed 42,
+`-fresh -trials 3001` and no fanout cap, the queue exhausted after
+one baseline and three sets of 999 alternatives. These Linux/amd64
+campaigns found the same three-override counterexample.
+
+| Workers | Budget KiB | First failure trial | Guided promotions | Advances | Resumed trials | Budget evictions |
+|---:|---:|---:|---:|---:|---:|---:|
+| 24 | 0 | 1,406 | 0 | 0 | 0 | 0 |
+| 24 | 1 | 1,142 | 0 | 0 | 0 | 2 |
+| 24 | 65,536 | 1,142 | 2 | 1 | 1,095 | 0 |
+| 4 | 65,536 | 1,669 | 2 | 1 | 1,775 | 0 |
+
+The two 24-worker runs at 65,536 KiB reproduced the same counts. Serial
+replay and reduction preserved all three overrides and both boundaries.
+The four-worker run under full-system Linux/arm64 emulation also resumed
+1,775 trials and replayed successfully.
+
+Blind independent sampling would average one billion complete runs.
+Saving each success would average 3,000 individual stage attempts with
+replacement. Pont can already repeat a known plan and enumerate siblings.
+The change in first failure trial here came from prioritizing continuations.
+The live snapshot saves repeated execution. With cheap gates, the 24-worker
+search took about 0.74 s with retention and 0.72 s with immediate eviction.
+
+To measure repeated work, a local variant allocated and kept a fresh
+4 MiB slice on each of the first two successes, writing one byte every
+4,096 bytes before the marker. At four workers, three paired runs with
+1 KiB and 65,536 KiB budgets reached the same finding on trial 1,669.
+Median campaign time fell from 3.19 s to 1.97 s and median worker minor
+faults fell from 4,219,301 to 1,205,094. These measurements describe this
+fixture and host. Check a workload's own costs before choosing a budget.
 
 #### What the worker limit changes
 
@@ -1667,7 +1759,7 @@ PONT_HELD_OUT=1 CGO_ENABLED=0 ./bin/go test -count=1 -v \
    peak concurrent RSS and private dirty pages on representative heaps.
    Promote when expected saved work exceeds setup and retention cost.
    Evict by measured reuse under a byte and process budget. Keep a
-   root-only mode. Compare identical plan sequences in both modes and
+   zero-budget mode. Compare identical plan sequences in both modes and
    require equal decisions and outcomes. Measure whole campaigns including
    cold setup, failed promotions, GC-heavy workers and controller memory.
 5. **Evaluate policies independently.** Keep a seeded uniform allocation

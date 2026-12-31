@@ -8,6 +8,7 @@ GOROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 export GOROOT CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
 # Only the dedicated invocations below should run the opt-in experiments.
+unset PONT_CHECKPOINT_KIB PONT_THOUSAND_GATES
 unset PONT_WORKERS PONT_ROTATION PONT_MAX_SQUEEZE PONT_QUANTUM PONT_QUANTA PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED PONT_LEARNING_BUILD PONT_TRACE_CHUNKS PONT_POLICY
 seconds=${1:-3600}
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || exit 2
@@ -74,24 +75,44 @@ PYTHON
 # Exercise a forced GC across the automatic probe and explicit replay. A
 # variable number of background scavenger yields used to change this queue.
 record_replay_probe ./rpc TestForkRPC 1010 rpc.pont
+# Check a full three-stage search and replay its result without a pool.
+./runner -db corpus -bin ./demo -run '^TestThreeRareEvents$' -seed 42 -fresh \
+ -workers 4 -checkpoint-kib 65536 -trials 3001 -timeout 90s -report stages.json campaign
+stage_id=$(python3 - <<'PYTHON'
+import json
+s = json.load(open("stages.json"))
+if (s["GuidedPromotions"] != 2 or s["CheckpointAdvances"] != 1 or
+        s["PeakInFlight"] != 4 or not s["Resumes"] or len(s["IDs"]) != 1):
+    raise SystemExit("incomplete staged search")
+print(s["IDs"][0])
+PYTHON
+)
+./runner -db corpus -bin ./demo replay "$stage_id"
 PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Cooperative|Quanta|Guidance|Training|Rotation)$' -test.v -test.timeout=10m
 sha256sum explore runner rpc demo batch.test > builds.sha256
 if [[ -f tube ]]; then sha256sum tube >> builds.sha256; fi
-# A single long-lived root reveals leaks across promotions that would be
-# hidden by a new workload executable on each iteration.
+# Long-lived serial and cooperative checkpoints reveal leaks that
+# restarting the workload executable on each iteration would hide.
 PONT_CHECKPOINT_SOAK="${seconds}s" ./explore -test.run='^TestCheckpointSoak$' -test.v \
  -test.timeout="$((seconds+120))s" > checkpoint.log 2>&1 &
 checkpoint_pid=$!
+PONT_CHECKPOINT_SOAK="${seconds}s" ./explore -test.run='^TestCooperativePromotionSoak$' -test.v \
+ -test.timeout="$((seconds+120))s" > promotion.log 2>&1 &
+promotion_pid=$!
 stop_checkpoint_soak() {
- if jobs -pr | grep -Fxq "$checkpoint_pid"; then
-   kill "$checkpoint_pid" 2>/dev/null || true
- fi
+ local pid
+ for pid in "$checkpoint_pid" "$promotion_pid"; do
+   if jobs -pr | grep -Fxq "$pid"; then
+     kill "$pid" 2>/dev/null || true
+     wait "$pid" || true
+   fi
+ done
 }
 trap stop_checkpoint_soak EXIT
 start=$SECONDS
 iteration=0
 while (( SECONDS-start < seconds )); do
- if ! kill -0 "$checkpoint_pid" 2>/dev/null; then
+ if ! kill -0 "$checkpoint_pid" 2>/dev/null || ! kill -0 "$promotion_pid" 2>/dev/null; then
    break
  fi
  seed=$((1009 + iteration))
@@ -152,9 +173,11 @@ PYTHON
  echo "$iteration $seed $((SECONDS-start))" >> iterations
 done
 wait "$checkpoint_pid"
+wait "$promotion_pid"
 trap - EXIT
 (( iteration > 0 && SECONDS-start >= seconds ))
 grep -q '^--- PASS: TestCheckpointSoak ' checkpoint.log
+grep -q '^--- PASS: TestCooperativePromotionSoak ' promotion.log
 sha256sum --check builds.sha256
 echo "PASS $iteration iterations in $((SECONDS-start)) seconds" > result
 exit 0

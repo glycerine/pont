@@ -56,9 +56,6 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 	if options.workers < 1 || options.workers > explore.MaxWorkers {
 		return fmt.Errorf("-workers must be between 1 and %d", explore.MaxWorkers)
 	}
-	if options.workers > 1 && options.checkpointKiB != 0 {
-		return errors.New("-workers greater than one requires -checkpoint-kib 0")
-	}
 	if options.jobs*options.workers > 256 {
 		return errors.New("-jobs times -workers must not exceed 256")
 	}
@@ -138,7 +135,7 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 		options.build = fmt.Sprintf("%x", sum)
 	}
 	if op == "campaign" || op == "record" {
-		names, err := listTests(binary, pattern, seed, timeout, options.policy, options.workers)
+		names, err := listTests(binary, pattern, seed, timeout, options.policy, options.workers, options.checkpointKiB)
 		if err != nil {
 			return err
 		}
@@ -225,7 +222,7 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 				return errors.New("archive predates test discovery, supply -run with its test name")
 			}
 		} else if pattern != "" {
-			names, err := listTests(binary, pattern, a.Seed, timeout, "", 1)
+			names, err := listTests(binary, pattern, a.Seed, timeout, "", 1, 0)
 			if err != nil {
 				return err
 			}
@@ -400,7 +397,7 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 
 var validTest = regexp.MustCompile(`^Test[\p{L}\p{Nd}_]*$`)
 
-func listTests(binary, pattern string, seed uint64, timeout time.Duration, policy string, workers int) ([]string, error) {
+func listTests(binary, pattern string, seed uint64, timeout time.Duration, policy string, workers int, checkpointKiB int64) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "-test.list=^Test", "-test.run="+pattern)
@@ -423,6 +420,9 @@ func listTests(binary, pattern string, seed uint64, timeout time.Duration, polic
 	}
 	if workers > 1 && !strings.Contains(trailer, "\nPONT_WORKERS_V1\n") {
 		return nil, errors.New("test binary lacks -workers: rebuild it with the current Pont go test -c")
+	}
+	if workers > 1 && checkpointKiB > 0 && !strings.Contains(trailer, "\nPONT_POOL_PROMOTION_V1\n") {
+		return nil, errors.New("test binary lacks parallel promotion: rebuild it with the current Pont go test -c")
 	}
 	names := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
 	for _, name := range names {

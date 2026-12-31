@@ -122,9 +122,10 @@ type reservation struct {
 	search   *quantumSearch
 	trial    campaignTrial
 	selected *policyStats
+	slot     int
 }
 
-func (a *allocator) reserve(searches []quantumSearch, first int, pending []reservation) []reservation {
+func (a *allocator) reserve(searches []quantumSearch, first int, pending []reservation, g *stages) []reservation {
 	if first < len(searches) {
 		// No descendant can compete against an unobserved quantum.
 		pending = pending[:min(len(pending), len(searches)-first)]
@@ -132,15 +133,23 @@ func (a *allocator) reserve(searches []quantumSearch, first int, pending []reser
 	for j := range pending {
 		i := first + j
 		a.selectStrategy(i - len(searches))
-		s := a.chooseQuantum(searches, i)
-		if s == nil {
-			return pending[:j]
+		var s *quantumSearch
+		if g.remaining > 0 && i >= len(searches) {
+			s = g.focus
+			k := a.choose(s.queue[:g.remaining], i, s.stats.Quantum)
+			s.queue[0], s.queue[k] = s.queue[k], s.queue[0]
+			g.remaining--
+		} else {
+			s = a.chooseQuantum(searches, i)
+			if s == nil {
+				return pending[:j]
+			}
+			s.selectTrial(a, i)
 		}
-		s.selectTrial(a, i)
 		q := s.queue[0]
 		s.queue[0] = campaignTrial{}
 		s.queue = s.queue[1:]
-		pending[j] = reservation{s, q, a.selected}
+		pending[j] = reservation{search: s, trial: q, selected: a.selected}
 		// Include outstanding visits in UCB and round-robin decisions.
 		// Replace these provisional visits when the real reward arrives.
 		s.stats.Trials++
@@ -208,9 +217,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 	}
 	oldQuantum := c.quantum
 	stats.Workers = c.workers
-	if c.workers > 1 && budgetKiB > 0 {
-		return stats, errors.New("explore: cooperative campaigns require root-only checkpoints")
-	}
+	group := stages{budgetKiB: budgetKiB, stats: &stats}
 	slots := len(c.mem) / c.stride
 	for i := range slots {
 		box := c.slot(i)
@@ -223,7 +230,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 				box.controllerPID, box.rootPID = 0, 0
 			}
 		}
-		err = errors.Join(err, c.release())
+		err = errors.Join(err, group.release(c), c.release())
 		c.quantum = oldQuantum
 		stats.sampleController()
 		stats.WallNS = monotonic() - startNS
@@ -257,6 +264,9 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 	}
 	stats.Rotation = policy.rotation
 	stats.Policy = policy.mode
+	if c.retain && budgetKiB > 0 && policy.mode != "fifo" && policy.mode != "uniform" && policy.mode != "coverage" {
+		policy.guide.milestones = make([]int, 0)
+	}
 	stats.Policies = policy.policies
 	history, err := policy.loadTraining(setup, &stats)
 	if err != nil {
@@ -295,7 +305,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		if usingProbe {
 			width = 1
 		}
-		round := policy.reserve(searches, first, pending[:width])
+		round := policy.reserve(searches, first, pending[:width], &group)
 		if len(round) == 0 {
 			break
 		}
@@ -303,7 +313,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		case usingProbe:
 			// Already complete. Do not reset its timing and RSS samples.
 		case c.workers > 1:
-			if err := c.dispatchRound(round); err != nil {
+			if err := group.dispatchRound(c, round); err != nil {
 				return costStats{}, err
 			}
 		default:
@@ -321,7 +331,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 			}
 		}
 		stats.Rounds++
-		stats.PeakInFlight = max(stats.PeakInFlight, min(len(round), c.workers))
+		stats.PeakInFlight = max(stats.PeakInFlight, 1)
 		for j, item := range round {
 			i := first + j
 			current, q := item.search, item.trial
@@ -335,7 +345,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 				r, elapsed = probe, probeNS
 				probe = Result{}
 			case c.workers > 1:
-				r, err = c.slot(j).result(q.plan, q.overrides, 0)
+				r, err = c.slot(item.slot).result(q.plan, q.overrides, 0)
 			default:
 				begin := monotonic()
 				r, err = c.RunChoices(q.plan, q.overrides)
@@ -352,7 +362,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 			} else if resumed {
 				stats.LostPromotions++
 			}
-			if q.parent == -1 && err == nil && r.Status == 0 && budgetKiB > 0 {
+			if c.workers == 1 && q.parent == -1 && err == nil && r.Status == 0 && budgetKiB > 0 {
 				p.base = r
 				p.candidates = prices(r, c.box)
 				p.overhead = max(1, elapsed-(c.box.finishNS-c.box.startNS))
@@ -392,7 +402,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 			stats.ComputeYields += r.ComputeYields
 			stats.MinorFaults += r.MinorFaults
 			stats.PeakWorkerKiB = max(stats.PeakWorkerKiB, r.PeakKiB)
-			stats.PeakConcurrentKiB = max(stats.PeakConcurrentKiB, c.slot(j).concurrentKiB)
+			stats.PeakConcurrentKiB = max(stats.PeakConcurrentKiB, c.slot(item.slot).concurrentKiB)
 			if slices.ContainsFunc(r.Events, func(e Event) bool { return e.Kind == "skip" }) {
 				stats.Skipped++
 			}
@@ -414,8 +424,12 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 			if len(searches) > 1 {
 				limit = capacity / len(searches)
 			}
-			current.queue = q.extend(current.queue, i, r, limit, stats.Fanout, stats.MaxSqueeze)
-			if q.parent < 0 && policy.rotation == "short" {
+			if c.retain && budgetKiB > 0 {
+				group.expand(current, q, i, r, c.slot(item.slot), limit, policy.guide.milestones, budget-first-len(round))
+			} else {
+				current.queue = q.extend(current.queue, i, r, limit, stats.Fanout, stats.MaxSqueeze)
+			}
+			if q.parent < 0 && policy.rotation == "short" && group.focus != current {
 				current.initial = len(current.queue)
 			}
 		}
@@ -444,16 +458,40 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 // combination has a unique path. When fanout is set, divide the available
 // slots between kinds and sample across each remaining range.
 func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capacity, fanout, maxSqueeze int) []campaignTrial {
+	return q.extendAfter(queue, parent, r, capacity, fanout, maxSqueeze, nil)
+}
+
+// Guided parallel exploration grows plans in execution order. This lets
+// an injected fault expose a new scheduling contest, while preventing the
+// same pair from also being generated by adding the squeeze first. A
+// choice at position k precedes scheduler decision k. A nil boundary
+// retains the original schedule-first order for ordinary campaigns.
+func (q campaignTrial) extendAfter(queue []campaignTrial, parent int, r Result, capacity, fanout, maxSqueeze int, after *pricedBoundary) []campaignTrial {
 	if len(queue) >= capacity {
 		return queue
 	}
 	start, index := 0, 0
+	if after != nil {
+		start, index = after.position, after.contests
+	}
 	if n := len(q.plan); n > 0 {
 		a := q.plan[n-1]
-		start = a.Start + a.Duration
+		start = max(start, a.Start+a.Duration)
+		if after != nil {
+			for index < len(r.Choices) && r.Choices[index].Position < a.Start+a.Duration {
+				index++
+			}
+		}
 	}
 	if n := len(q.overrides); n > 0 {
-		index = q.overrides[n-1].Index + 1
+		last := q.overrides[n-1].Index
+		if last >= len(r.Choices) {
+			return queue // partial report from an interrupted choice
+		}
+		index = max(index, last+1)
+		if after != nil {
+			start = max(start, r.Choices[last].Position)
+		}
 	}
 	schedules, alternatives := 0, 0
 	firstFault, faultOrdinal := -1, -1
@@ -461,9 +499,11 @@ func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capac
 	// delay by one produces exactly the same schedule as an adjacent
 	// one-step action. Generate only one of the two, saving a plan slot.
 	extendLast := false
-	if len(q.overrides) == 0 {
-		if n := len(q.plan); n > 0 && q.plan[n-1].Duration < maxSqueeze {
-			extendLast = canExtend(r, q.plan[n-1])
+	if after != nil || len(q.overrides) == 0 {
+		if n := len(q.plan); n > 0 {
+			a := q.plan[n-1]
+			extendLast = a.Start+a.Duration == start && a.Duration < maxSqueeze &&
+				(after == nil || a.Start >= after.position) && canExtend(r, a)
 		}
 		if len(q.plan) < 32 {
 			schedules = max(0, decisions(r.Trace)-start)
@@ -531,7 +571,7 @@ func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capac
 			} else {
 				plan = append(plan, a)
 			}
-			queue = append(queue, campaignTrial{parent: parent, plan: plan,
+			queue = append(queue, campaignTrial{parent: parent, plan: plan, overrides: q.overrides,
 				width: int(trace[0]), position: float64(a.Start+1) / float64(start+schedules)})
 		}
 	}

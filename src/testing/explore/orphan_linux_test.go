@@ -20,12 +20,13 @@ import (
 // A Linux subreaper adopts this test's descendants when their parents die.
 // This lets the test check the exit status of every generation directly.
 func TestControllerDeath(t *testing.T) {
-	controllerDeath(t, false)
+	controllerDeath(t, false, false)
 }
 func TestCooperativeControllerDeath(t *testing.T) {
-	controllerDeath(t, true)
+	controllerDeath(t, true, false)
 }
-func controllerDeath(t *testing.T, pool bool) {
+func TestCooperativePromotedDeath(t *testing.T) { controllerDeath(t, true, true) }
+func controllerDeath(t *testing.T, pool, promoted bool) {
 	if os.Getenv("PONT_DEATH_HELPER") == "1" {
 		runtime.ResetDsimSeed(42)
 		announce := func(pid int) {
@@ -37,9 +38,18 @@ func controllerDeath(t *testing.T, pool bool) {
 		}
 		if pool {
 			cooperative(t, 2)
+			if promoted {
+				t.Setenv("PONT_CHECKPOINT_KIB", "65536")
+			}
 		}
 		c, err := FreezeWith(Limits{Timeout: 30 * time.Second}, func() {
 			if pool {
+				if promoted {
+					Boundary()
+					if worker.box.server == 0 {
+						return
+					}
+				}
 				announce(syscall.Getpid())
 				for {
 				}
@@ -59,6 +69,11 @@ func controllerDeath(t *testing.T, pool bool) {
 		defer c.Close()
 		if pool {
 			announce(c.pid)
+			if promoted {
+				g, s := admitForTest(t, c)
+				announce(g.active.pid)
+				t.Fatalf("suffixes returned before controller death: %v", g.dispatchRound(c, []reservation{{search: s}, {search: s}}))
+			}
 			prepareBatch(t, c, 65536, 65536)
 			t.Fatalf("batch returned before controller death: %v", c.runBatch(2))
 		}
@@ -96,7 +111,11 @@ func controllerDeath(t *testing.T, pool bool) {
 		}
 	}()
 	write.Close()
-	var pids [3]int
+	n := 3
+	if promoted {
+		n++
+	}
+	pids := make([]int, n)
 	for i := range pids {
 		if ok, e := waitReady(int(read.Fd()), -1, monotonic()+int64(5*time.Second)); e != 0 || !ok {
 			t.Fatalf("waiting for child %d: %v", i, e)
@@ -107,9 +126,9 @@ func controllerDeath(t *testing.T, pool bool) {
 		}
 		pids[i] = int(binary.LittleEndian.Uint32(raw[:]))
 	}
-	// Pin identities while all three processes are alive. A supervisor
+	// Pin identities while all processes are alive. A supervisor
 	// may reap its worker on socket hangup before the kernel kills it.
-	var fds [3]int
+	fds := make([]int, n)
 	for i, pid := range pids {
 		fd, e := pidfd(pid)
 		if e != 0 {

@@ -26,6 +26,7 @@ type campaignTrial struct {
 }
 
 type costStats struct {
+	CheckpointAdvances, GuidedPromotions, MaxPromotedBoundary    int
 	Workers, PeakInFlight, Rounds                                int
 	SqueezedTrials, SchedulerSwaps, MaxSwaps, MaxSqueezeDuration int
 	MaxSqueeze                                                   int

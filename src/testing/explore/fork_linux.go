@@ -57,15 +57,21 @@ type Result struct {
 	MinorFaults, PeakKiB int64 `json:"-"`
 }
 
+type boundarySample struct {
+	ns                      int64
+	contests, events, words int
+	yields                  uint64
+}
+
 // Shared only for transport. The socket transfers exclusive ownership.
 // No Go pointers may be stored here.
 type mailbox struct {
+	suffixCount       int
 	explicit          bool
 	startNS, finishNS int64
-	boundaryCost      [256]struct {
-		ns       int64
-		contests int
-	}
+	overheadNS        int64
+	prefixNS          int64 // work already done before a cooperative resume
+	boundaryCost      [256]boundarySample
 
 	limits                 Limits
 	controllerPID, rootPID int
@@ -88,6 +94,8 @@ type mailbox struct {
 // Checkpoint is a frozen process. Use serially and always call Close.
 type Checkpoint struct {
 	workers, stride int
+	bank            int // private to the supervisors, -1 without cooperative promotion
+	retain          bool
 	automatic       bool
 	quantum         uint32
 	pid, fd         int
@@ -121,6 +129,10 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 	if err != nil {
 		return nil, err
 	}
+	retain := workers > 1 && os.Getenv("PONT_CHECKPOINT_KIB") != "" && os.Getenv("PONT_CHECKPOINT_KIB") != "0"
+	if retain && l.Processes == 0 {
+		l.Processes = workers + 2
+	}
 	if err := l.check(growth, workers); err != nil {
 		return nil, err
 	}
@@ -133,16 +145,20 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 	if workers > 1 {
 		size *= 2 * workers
 	}
-	mem, err := syscall.Mmap(-1, 0, size, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED|syscall.MAP_ANON)
+	retain = retain && l.Processes >= workers+2
+	mem, bank, err := mapBank(size, retain)
 	if err != nil {
 		return nil, err
 	}
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
 		syscall.Munmap(mem)
+		if bank >= 0 {
+			syscall.Close(bank)
+		}
 		return nil, err
 	}
-	c := &Checkpoint{workers: workers, stride: stride, fd: fds[0], mem: mem}
+	c := &Checkpoint{bank: bank, retain: retain, workers: workers, stride: stride, fd: fds[0], mem: mem}
 	c.box = c.slot(0)
 	for i := range size / stride {
 		c.slot(i).limits = l
@@ -163,14 +179,21 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 			syscall.Exit(1)
 		}
 		if workers > 1 {
-			b := c.awaitBatch(fds[1])
-			execute(-1, b, fn)
+			b, fd := c.awaitBatch(fds[1])
+			if fd >= 0 {
+				worker.pool = c
+			}
+			execute(fd, b, fn)
 		} else if awaitWorker(fds[1], c.box) {
 			execute(fds[1], c.box, fn)
 		}
 		syscall.Exit(0)
 	}
 	syscall.Close(fds[1])
+	if bank >= 0 {
+		syscall.Close(bank)
+		c.bank = -1
+	}
 	if pid < 0 {
 		syscall.Close(c.fd)
 		syscall.Munmap(mem)
@@ -271,6 +294,7 @@ func awaitWorker(fd int, b *mailbox) bool {
 }
 
 var worker struct {
+	pool       *Checkpoint
 	fd         int
 	box        *mailbox
 	boundaries []int
@@ -302,16 +326,19 @@ func execute(fd int, b *mailbox, fn func()) {
 }
 
 // Boundary marks a safe checkpoint site in the simulation. It does not
-// yield. A requested promotion leaves this process waiting here, and only
-// suffix workers return to the callback. No squeeze may span the boundary.
+// yield. A promoted process waits here while its children explore.
+// It may also advance to a deeper checkpoint. No squeeze may span the boundary.
 func Boundary() {
 	if !recording {
 		return
 	}
 	b := worker.box
 	if i := len(worker.boundaries); i < len(b.boundaryCost) {
-		b.boundaryCost[i].ns = monotonic() - b.startNS
+		b.boundaryCost[i].ns = b.prefixNS + monotonic() - b.startNS
 		b.boundaryCost[i].contests = b.choices.Count
+		b.boundaryCost[i].events = len(events)
+		b.boundaryCost[i].words = b.used
+		b.boundaryCost[i].yields = b.choices.ComputeYields
 	}
 	worker.boundaries = append(worker.boundaries, b.used)
 	if b.promote != len(worker.boundaries) || b.used < 0 {
@@ -320,7 +347,15 @@ func Boundary() {
 	schedule(nil, nil, nil, 0, nil)
 	b.server = syscall.Getpid()
 	b.parked = true
-	if !sendByte(worker.fd, acknowledged) || !awaitWorker(worker.fd, b) {
+	if worker.pool != nil {
+		b.size = prefixObservations(b.data[:], events)
+		if !worker.pool.serveSuffix(worker.fd) {
+			worker.pool, worker.fd = nil, -1
+		}
+		// The bank slot now belongs to the suffix. Preserve cumulative
+		// boundary costs without charging time spent waiting for requests.
+		b.startNS = monotonic()
+	} else if !sendByte(worker.fd, acknowledged) || !awaitWorker(worker.fd, b) {
 		syscall.Exit(0)
 	}
 	schedule(b.trace[:], &b.used, b.plan[:b.n], b.position, &b.choices)
@@ -425,6 +460,11 @@ func (c *Checkpoint) prepareRun(b *mailbox, plan []Action, overrides []Override,
 	x.Used, x.Count, x.Applied, x.Invalid = 0, 0, 0, false
 	b.used, b.position, b.size, b.status, b.errno = 0, 0, 0, 0, 0
 	b.explicit, b.parked, b.promote = false, false, promote
+	if c.workers > 1 {
+		b.server = 0
+	}
+	b.suffixCount = 0
+	b.prefixNS = 0
 	b.timeout = false
 	b.concurrentKiB = 0
 	suffix := plan

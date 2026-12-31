@@ -32,7 +32,7 @@ func run() (err error) {
 	timeout := flag.Duration("timeout", time.Minute, "deadline per test")
 	var options campaignOptions
 	flag.StringVar(&options.inputs, "resume-key", "", "identity of external workload inputs for -resume")
-	flag.IntVar(&options.workers, "workers", 1, "concurrent trial processes per campaign test (root only)")
+	flag.IntVar(&options.workers, "workers", 1, "concurrent trial processes per campaign test (1 to 64)")
 	flag.IntVar(&options.jobs, "jobs", 1, "concurrent test processes for campaign (1 to 256)")
 	flag.StringVar(&options.resume, "resume", "", "campaign journal directory to create or resume")
 	flag.BoolVar(&options.fresh, "fresh", false, "run a campaign without reading or updating saved learning")
@@ -42,7 +42,7 @@ func run() (err error) {
 	flag.StringVar(&options.rotation, "rotation", "", "automatic strategy rotation with -quanta: full or short")
 	flag.IntVar(&options.fanout, "fanout", 0, "maximum candidates per trial, sampled across the trace (zero uses queue capacity)")
 	flag.StringVar(&options.policy, "policy", "", "campaign allocation: auto (default), fifo, uniform, coverage, hints, ucb, mixed or linucb")
-	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "maximum retained checkpoint private dirty KiB (zero for root only)")
+	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "maximum retained checkpoint private dirty KiB (zero uses the initial checkpoint only)")
 	flag.DurationVar(&options.wall, "wall", 0, "campaign duration checked between trials or cooperative rounds (zero uses the whole workload timeout)")
 	flag.StringVar(&options.report, "report", "", "campaign JSON report path (default "+defaultReport+")")
 	flag.BoolVar(&options.ids, "ids", false, "print campaign finding IDs as JSON on stdout and the summary on stderr")

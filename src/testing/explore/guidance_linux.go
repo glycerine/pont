@@ -84,6 +84,9 @@ type guidance struct {
 	goals     map[string]frequency
 	maxima    map[string]string
 	saturated bool
+	// Event offsets of new goals and high-water marks in this trial.
+	// Only cooperative searches that use hints request them.
+	milestones []int
 }
 
 func newGuidance() guidance {
@@ -110,10 +113,15 @@ func rarity[K comparable](counts map[K]frequency, key K, trial int, saturated *b
 // the campaign discovered results and only earns immediate credit.
 func (g *guidance) observe(events []Event, trial int) (v rewards, progress bool) {
 	var last map[string]string
-	for _, e := range events {
+	g.milestones = g.milestones[:0]
+	for i, e := range events {
 		switch e.Kind {
 		case "sometimes":
-			v.hints = max(v.hints, rarity(g.goals, e.Name, trial, &g.saturated))
+			score := rarity(g.goals, e.Name, trial, &g.saturated)
+			if score == 0.5 && g.milestones != nil {
+				g.milestones = append(g.milestones, i)
+			}
+			v.hints = max(v.hints, score)
 		case "maximize":
 			prior := g.maxima[e.Name]
 			if prior == "" && len(g.maxima) >= guidanceLimit {
@@ -123,6 +131,9 @@ func (g *guidance) observe(events []Event, trial int) (v rewards, progress bool)
 			if higher(e.Value, prior) {
 				g.maxima[e.Name] = e.Value
 				progress = true
+				if g.milestones != nil {
+					g.milestones = append(g.milestones, i)
+				}
 			}
 		case "state":
 			if !g.states[e] {

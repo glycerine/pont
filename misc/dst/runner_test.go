@@ -91,6 +91,61 @@ func TestCampaignCorpus(t *testing.T) {
 	t.Fatal("missing reduced record")
 }
 
+// The same scheduling plans must reach the same bug even if neither
+// checkpoint fits. Only the physical cost of executing those plans changes.
+func TestCooperativePromotion(t *testing.T) {
+	d := t.TempDir()
+	binary := filepath.Join(d, "demo.test")
+	if out, err := exec.Command("go", "test", "-c", "-o", binary, "./demo").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	s, err := bugs.Open(filepath.Join(d, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var id string
+	var first int
+	for _, kib := range []int64{65536, 1} {
+		opts := campaignOptions{workers: 4, checkpointKiB: kib, fresh: true, report: filepath.Join(d, "report.json")}
+		if err := opts.runWorkload(s, "campaign", binary, "^TestThreeRareEvents$", "", 42, 3001, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		var r struct {
+			Trials, PeakInFlight, FirstFailureTrial, MaxDepth                                   int
+			GuidedPromotions, CheckpointAdvances, MaxPromotedBoundary, Resumes, BudgetEvictions int
+			IDs                                                                                 []string
+		}
+		b, err := os.ReadFile(opts.report)
+		if err != nil || json.Unmarshal(b, &r) != nil || len(r.IDs) != 1 || r.Trials != 1+3*999 || r.PeakInFlight != 4 || r.MaxDepth != 3 || r.FirstFailureTrial == 0 {
+			t.Fatalf("budget %d KiB: %v %s", kib, err, b)
+		}
+		if kib == 1 {
+			if r.BudgetEvictions != 2 || r.Resumes != 0 || r.IDs[0] != id || r.FirstFailureTrial != first {
+				t.Fatalf("eviction changed the campaign: %+v", r)
+			}
+		} else {
+			if r.GuidedPromotions != 2 || r.CheckpointAdvances != 1 || r.MaxPromotedBoundary != 2 || r.Resumes < 2 {
+				t.Fatalf("missing stage: %+v", r)
+			}
+			id, first = r.IDs[0], r.FirstFailureTrial
+		}
+	}
+	record, err := s.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a explore.Archive
+	if err := a.Inspect(record.Archive); err != nil || !a.Result.Failed() || len(a.Result.Overrides) != 3 || len(a.Result.Boundaries) != 2 {
+		t.Fatalf("incomplete finding: overrides=%v boundaries=%v err=%v", a.Result.Overrides, a.Result.Boundaries, err)
+	}
+	for _, op := range []string{"replay", "reduce"} {
+		if err := (campaignOptions{}).runWorkload(s, op, binary, "", id, 42, 16, 30*time.Second); err != nil {
+			t.Fatal(op, err)
+		}
+	}
+}
+
 func TestCampaignFlags(t *testing.T) {
 	d := t.TempDir()
 	binary := filepath.Join(d, "ordering.test")
@@ -105,7 +160,7 @@ func TestCampaignFlags(t *testing.T) {
 	run := func(opts campaignOptions) error {
 		return opts.runWorkload(s, "campaign", binary, "TestOrdering", "", 42, 24, 30*time.Second)
 	}
-	for _, opts := range []campaignOptions{{workers: -1}, {workers: 65}, {jobs: 5, workers: 64}, {workers: 2, checkpointKiB: 1}, {jobs: 257}, {inputs: "key"}, {maxSqueeze: 33}, {rotation: "short"}, {rotation: "invalid", quanta: "auto"}, {policy: "mixed", rotation: "full", quanta: "auto"}, {quanta: "auto", quantum: 512}, {quanta: "1,1"}, {quantum: -1}, {quantum: 1 << 32}, {policy: "typo"}, {fanout: -1}, {fanout: 100001}, {checkpointKiB: -1}, {wall: -1}, {wall: time.Minute}} {
+	for _, opts := range []campaignOptions{{workers: -1}, {workers: 65}, {jobs: 5, workers: 64}, {jobs: 257}, {inputs: "key"}, {maxSqueeze: 33}, {rotation: "short"}, {rotation: "invalid", quanta: "auto"}, {policy: "mixed", rotation: "full", quanta: "auto"}, {quanta: "auto", quantum: 512}, {quanta: "1,1"}, {quantum: -1}, {quantum: 1 << 32}, {policy: "typo"}, {fanout: -1}, {fanout: 100001}, {checkpointKiB: -1}, {wall: -1}, {wall: time.Minute}} {
 		if run(opts) == nil {
 			t.Fatalf("accepted invalid opts %+v", opts)
 		}

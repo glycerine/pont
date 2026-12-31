@@ -47,7 +47,7 @@ func decisions(trace []uint64) int {
 // and compiler counters through copy-on-write.
 func (c *Checkpoint) promote(r Result, boundary int) error {
 	if c.workers > 1 {
-		return errors.New("explore: cannot promote a cooperative checkpoint")
+		return errors.New("explore: use campaign promotion for a cooperative checkpoint")
 	}
 	if c.box.limits.Processes < 3 {
 		return errors.New("explore: promotion exceeds process budget")

@@ -24,7 +24,7 @@ processes. The explorer is experimental and intended for trusted simulations.
 For a fresh checkout, set `GOROOT_BOOTSTRAP` to a Go 1.26 or newer
 installation and run `(cd src && ./make.bash)` from the repository root.
 
-[Quick start](#1-find-your-first-bug) · [Multiple cores](#use-several-cores-for-one-test) · [Replay](#2-replay-reduce-and-retrieve-the-evidence) · [Add a workload](#3-add-a-workload) · [Assertions](#4-place-assertions-that-guide-learning) · [Scheduling](#5-control-scheduling-compression) · [Policies](#6-choose-and-evaluate-a-learning-policy) · [Budgets](#7-set-the-time-memory-and-process-budgets) · [CI](#8-put-the-search-in-ci)
+[Quick start](#1-find-your-first-bug) · [Multiple cores](#use-several-cores-for-one-test) · [Rare events](#keep-progress-across-rare-events) · [Replay](#2-replay-reduce-and-retrieve-the-evidence) · [Add a workload](#3-add-a-workload) · [Assertions](#4-place-assertions-that-guide-learning) · [Scheduling](#5-control-scheduling-compression) · [Policies](#6-choose-and-evaluate-a-learning-policy) · [Budgets](#7-set-the-time-memory-and-process-budgets) · [CI](#8-put-the-search-in-ci)
 
 ## Explore an existing test suite
 
@@ -136,8 +136,9 @@ dst -bin tube.test -db bugs \
 Here the entire test gets **100 trials total**. The coordinator reserves
 different plans from one queue per quantum. A frozen child launches up to
 24 single-threaded trial processes at a time. When a process finishes,
-the next waiting plan can run immediately. All trials start from the same
-snapshot, even after the coordinator has learned from thousands of trials.
+the next waiting plan can run immediately. Every trial descends from
+the same initial snapshot. Learning happens in a separate process whose
+heap never becomes the starting state of a trial.
 Only the outer `dst` process writes findings and training to YogaDB.
 
 The coordinator commits results in plan order after each round. All
@@ -166,8 +167,88 @@ use one worker and the saved plan, independently of the original width.
 Each simultaneous trial can dirty its own copy of the fixture. Trials
 share a working directory and inherited file descriptions. Use simulated
 I/O and enough memory for all active workers. The product of `-jobs`
-and `-workers` must be at most 256. With several workers leave
-`-checkpoint-kib` at zero. A retained prefix requires serial execution.
+and `-workers` must be at most 256.
+
+### Keep progress across rare events
+
+Suppose a bug needs three independent events in order, each with a
+one-in-a-thousand chance. A blind run has a one-in-a-billion chance of
+reaching the bug. If each success can be saved, independent retries
+average 1,000 attempts per stage, or 3,000 **stage attempts** in total.
+This is an expectation. Pont can also enumerate alternatives without
+replacement, so the exact counts depend on the search.
+
+Try the [three-event test](misc/dst/demo/rare_test.go) from the Pont
+repository root. Each stage uses a select with 1,000 ready cases. Only
+one case opens the next gate. Rebuild both executables with this checkout.
+
+```bash
+export GOROOT="$(pwd -P)" CGO_ENABLED=0 GO111MODULE=on
+export PATH="$GOROOT/bin:$PATH"
+cd "$GOROOT/misc/dst"
+work=$(mktemp -d)
+go build -o "$work/dst" .
+go test -c -o "$work/demo.test" ./demo
+"$work/dst" -bin "$work/demo.test" -db "$work/bugs" \
+  -run '^TestThreeRareEvents$' -fresh -seed 42 -workers 24 \
+  -checkpoint-kib 65536 -trials 3001 -report "$work/stages.json" campaign
+id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["IDs"][0])' "$work/stages.json")
+"$work/dst" -bin "$work/demo.test" -db "$work/bugs" replay "$id"
+```
+
+Keep `-fanout` at zero here so the queue can hold all 999 alternatives
+per gate. With seed 42 the baseline and three groups of alternatives
+take 2,998 trials. The [measured run](DST.md#parallel-checkpoint-promotion)
+found the violation on trial 1,142. Check `GuidedPromotions` for two
+saved stages, `CheckpointAdvances` for one move from the first to the
+second in the same process, and `Resumes` for the number of trials that
+skipped earlier work. `MaxPromotedBoundary` counts from one.
+
+In your test, report a milestone when it actually happens, then mark a
+safe point before the next set of alternatives. For example, in a
+simulation that can delay a write acknowledgment and elect a new leader,
+use a pattern like this.
+
+```go
+if !ackDelayed {
+    return
+}
+explore.Sometimes("write acknowledgment delayed", true)
+explore.Boundary()
+
+runElection()
+if !newLeader {
+    return
+}
+explore.Sometimes("new leader while write pending", true)
+explore.Boundary()
+
+retryWrite()
+explore.Always("write applied at most once", applied <= 1)
+```
+
+Use distinct, stable names or call `explore.Maximize("stage", n)` with
+increasing values before each marker. Keep the real invariant in
+`Always`. A new goal or high-water mark gives the next choices priority
+under `auto`, `hints`, `mixed`, `ucb` and `linucb`. Forced `fifo`,
+`uniform` and `coverage` use cost-based retention only. Place markers
+before the decisions you want to vary. A marker with no remaining
+alternatives gives the explorer nothing to try.
+
+Set `-workers` above one and give `-checkpoint-kib` a positive budget
+to enable this search. The example allows 64 MiB of private dirty
+pages. Each test can retain one additional live checkpoint. It advances
+as the search gets deeper. Other plans still use the initial checkpoint.
+The coordinator never forks its learned state into a worker. No Linux
+administrator privileges are needed.
+
+A zero budget still lets a plan repeat the choices that reached a rare
+state. It reruns the code leading there. With promotion, workers can skip
+that code. A rejected checkpoint increments `BudgetEvictions` if it was
+too large. The queued plans still run. The saved finding includes the
+whole decision sequence and replays after the live processes are gone.
+Use only simulated state and [safe boundaries](#when-to-mark-a-boundary).
+A process snapshot cannot undo a write to a real file or network peer.
 
 ### Run a large suite and resume it
 
@@ -625,9 +706,11 @@ If the same goroutine still leads the next contest, the search can
 extend the last squeeze by one decision, up to the limit. This uses
 one of the 32 schedule slots for the whole delay. It replaces an
 equivalent pair of adjacent actions. The limit applies to each action,
-so a trial can have more than four swaps. The search adds schedule
-changes before choice overrides. The runtime applies both in the order
-the contests occur. Reduction can remove either kind and shorten a delay.
+so a trial can have more than four swaps. Normally the search adds
+schedule changes before choice overrides. A guided parallel search with
+promotion adds interventions in execution order, so a fault can open a
+new scheduling contest for a squeeze. The runtime applies both in the
+order the contests occur. Reduction can remove either kind and shorten a delay.
 
 Check `SqueezedTrials` and `SchedulerSwaps` to see how often the runtime
 actually selected a different goroutine. They count trials with a swap
@@ -992,8 +1075,8 @@ three visits. This makes a goal at an intermediate stage useful when
 several changes are needed to cause a failure.
 
 The tree can reuse a marked boundary after a squeeze if three descendant
-processes are allowed. Set `Limits.Processes` to 2 to force root-only
-execution. The command's cost model, policies and fanout apply through
+processes are allowed. Set `Limits.Processes` to 2 to use only the
+initial checkpoint. The command's cost model, policies and fanout apply through
 `Control`. Use that method to reproduce command-line comparisons.
 [Campaign scoring](src/testing/explore/policy_linux.go),
 [contextual model](src/testing/explore/linucb_linux.go) and
@@ -1047,7 +1130,7 @@ include examples where good hints helped and misleading hints hurt.
 | `-resume-key` | Empty | External input identity to check with `-resume` |
 | `-wall` | 0 | Soft campaign duration checked between trials or cooperative rounds. Trial one always runs. Positive values must be below `-timeout` |
 | `-timeout` | 1m | Hard deadline per test process, including setup and cleanup |
-| `-checkpoint-kib` | 0 | Private dirty KiB allowed for one retained prefix at admission. Zero runs from the root |
+| `-checkpoint-kib` | 0 | Private dirty KiB allowed for one retained prefix at admission. Zero uses only the initial checkpoint |
 | `-report` | `dst.out.json` | File for the full campaign report, including finding IDs |
 | `-ids` | Off | Print the campaign's JSON array of finding IDs on stdout and the table on stderr |
 | `-db` | `pont-bugs` | Local YogaDB corpus directory |
@@ -1063,10 +1146,11 @@ c, err := explore.FreezeWith(explore.Limits{
 
 Import `time` for this example. The default worker deadline is ten real
 seconds. The allowed range is 1 ms to 24 hours. The process count covers
-checkpoint descendants of the controller. Two permits a root and a worker.
-The serial default of three also permits one promoted checkpoint.
-For a cooperative search, leave `Processes` at zero to size it
-automatically or allow at least one plus the worker count. `AddressSpace`
+checkpoint descendants of the controller. Two allows an initial checkpoint
+and one worker. The serial default of three also permits one promotion.
+For a cooperative search, leave `Processes` at zero to size it automatically.
+For an explicit cap with N workers, N+1 allows the initial checkpoint
+and N+2 also allows a promoted checkpoint. `AddressSpace`
 is the absolute Linux virtual address limit in bytes for a child. The
 explicit checkpoint default allows the inherited address space plus
 1 GiB. Automatic whole-test workers allow 16 GiB of growth for setup,
@@ -1113,12 +1197,18 @@ Use `NumGC` to check when a collection actually happened.
 Place `Boundary()` after substantial repeated work, such as restoring a
 snapshot or processing a log, before a group of alternative continuations.
 The marker does not yield. A squeeze spanning the boundary cannot resume
-partway through. The runner considers the first 256 markers from the
-baseline. It measures prefix time, estimates repeated work saved over up
-to 32 queued candidates, and accounts for promotion overhead. The
-scheduler and choice changes must leave the reused prefix intact.
-Each quantum prices its own baseline. Switching quanta releases any
-parked prefix, so frequent switches can reduce the benefit of promotion.
+partway through. The runner considers the first 256 markers. For
+cost-based promotion it measures prefix time, estimates repeated work
+saved over up to 32 candidates and accounts for promotion overhead.
+Each quantum has its own plans. A trial can resume only if its quantum,
+squeezes and choices up to the marker match the checkpoint.
+
+With one worker the runner prices each quantum's baseline and releases
+the checkpoint when switching quanta. With multiple workers it can also
+promote a path discovered by changing a schedule or overriding a choice.
+[Milestones](#keep-progress-across-rare-events) take priority even when
+the prefix itself is cheap. Use a positive budget only if the extra
+process and admission cost are worthwhile for your workload.
 
 Try `-checkpoint-kib 65536` for a 64 MiB admission budget. Compare with
 zero using identical seeds and policies. Check `Promotions`, `Resumes`,
@@ -1138,7 +1228,7 @@ In the [release measurements](DST.md#whole-campaign-measurements),
 reusing a prefix that wrote 32 MiB and forced a GC cut median campaign
 time from 738 ms to 226 ms. Across 111 paired RPC campaigns, retention
 saved some page faults but left total search time roughly unchanged.
-Start root-only. Keep retention enabled when repeated measurements show
+Start with the initial checkpoint. Keep retention enabled when repeated measurements show
 a benefit on your workload and you have room for the extra process.
 
 ## 8. Put the search in CI
