@@ -575,11 +575,14 @@ func (opts *goTest) buildArgs(t *tester) (build, run, pkgs, testFlags []string, 
 	pkgs = opts.packages()
 
 	runOnHost := opts.runOnHost && (goarch != gohostarch || goos != gohostos)
-	needTestFlags := len(opts.testFlags) > 0 || runOnHost
+	// The Wasm linker tests default to linking a WASI executable even
+	// on non-Wasm hosts. Tell them which target Pont actually builds.
+	passTarget := runOnHost || opts.pkg == "cmd/internal/testwasm"
+	needTestFlags := len(opts.testFlags) > 0 || passTarget
 	if needTestFlags {
 		testFlags = append([]string{"-args"}, opts.testFlags...)
 	}
-	if runOnHost {
+	if passTarget {
 		// -target is a special flag understood by tests that can run on the host
 		testFlags = append(testFlags, "-target="+goos+"/"+goarch)
 	}
@@ -718,7 +721,7 @@ func (t *tester) registerStdTest(pkg string) {
 		var failures []error
 		start := 0
 		for i, pkg := range stdMatches {
-			if pontTestExclusions(pkg) == "" && pkg != "cmd/internal/testdir" {
+			if pontTestExclusions(pkg) == "" && pkg != "cmd/internal/testdir" && pkg != "cmd/internal/testwasm" {
 				continue
 			}
 			if i > start {

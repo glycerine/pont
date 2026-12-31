@@ -18,7 +18,13 @@ cd -P .
 # default temp directory contains a .git marker, cmd/go can pick up unrelated
 # repository metadata. Honor an explicit TMPDIR outside that tree.
 if [[ -z ${TMPDIR:-} && -e /tmp/.git ]]; then
-	ponttmp=$(mktemp -d "$(cd ../.. && pwd)/pontbuild.XXXXXXXX")
+	# Unix socket names include the full temporary directory. Prefer a
+	# short path independent of checkout depth when one is available.
+	ponttmpbase=/var/tmp
+	if [[ ! -w $ponttmpbase || -e $ponttmpbase/.git ]]; then
+		ponttmpbase=$(cd ../.. && pwd)
+	fi
+	ponttmp=$(mktemp -d "$ponttmpbase/pontbuild.XXXXXXXX")
 	readonly ponttmp
 	export TMPDIR="$ponttmp"
 	cleanup_pont_tmp() {

@@ -341,7 +341,9 @@ after rebuilding. These exceptions are listed in `pontTestExclusions`.
 The driver checks target and runtime compatibility when planning a link.
 This lets metadata queries, dry runs and standalone package compilation
 work for other targets. The WebAssembly control flow and race-detector
-assembly tests run unchanged. Explicit `GOMAXPROCS` values can request
+assembly tests run unchanged. Dist passes the actual builder target to
+`cmd/internal/testwasm` so the upstream tests skip linking WASI binaries
+on Linux. Explicit `GOMAXPROCS` values can request
 up to 32 compiler workers, all goroutines sharing the same thread.
 Dist uses up to eight package jobs, eight test slots in the Go command
 and compiler test harnesses, and four concurrent build variants.
