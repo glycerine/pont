@@ -190,7 +190,21 @@ func (b *Builder) toolID(name string) string {
 		if strings.Contains(f[2], "devel") || (strings.Contains(f[2], "-pont-") && strings.HasPrefix(f[len(f)-1], "buildID=")) {
 			// Development and Pont builds can change under a fixed version.
 			// Use only the content ID so equivalent tools share cache entries.
-			return buildObjectID(f[len(f)-1])
+			id := f[len(f)-1]
+			if id == "buildID=" {
+				// Script tests can substitute a test binary for a tool.
+				// Its generated main lacks objabi.buildID, so read the
+				// executable's own ID instead of sharing one cache key
+				// across all versions of the test tool.
+				id = b.buildID(path)
+				if id == "" {
+					id = b.fileHash(path)
+				}
+				if id == "" {
+					base.Fatalf("go: cannot identify tool %s", path)
+				}
+			}
+			return buildObjectID(id)
 		}
 		// For a release, the output is like: "compile version go1.9.1 X:framepointer".
 		// Use the whole line.
