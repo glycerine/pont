@@ -1170,97 +1170,171 @@ run on seeds 2003–2018 stopped after 350 of 384 campaigns and used a
 different runner binary. Keep it separate from the paired comparison
 and the [earlier five-policy results](#external-workload-results).
 
-### Proposed next steps
+### Follow-up experiments
 
-**1. Measure discovery on historical failures.** The current evaluator
-runs three probes with `-fresh` and 24 trials. It replays one finding
-per signature per campaign. It has no pairs of failing and fixed builds.
-The [demo](misc/dst/demo/workload_test.go) supplies planted bugs and
-the live probes exercise real protocols. We still need to measure how
-often exploration finds a historical failure that the same seed's
-unmodified schedule misses.
+The [user guide](DST_USER_GUIDE.md#run-a-large-suite-and-resume-it)
+covers running a suite, interpreting scheduler swaps and resuming work.
+The experiments below test where those controls help. The defaults
+remain one job, a one-decision squeeze limit, the full policy rotation
+and no retained prefix.
 
-* In the external `rpc_hybrid` repository, start with Brief's
-  `tube/brief_full_text_search/dst_test.go`. Revisions `72da4659` and
-  `2f76eacd` are adjacent and share `TestDST_PerDocLinearizable`.
-  The latter fixes three linearizability bugs. Brief's own seeded
-  simulation found them. First verify both builds work under Pont.
-  Pin `BRIEF_DST_SEED` and `BRIEF_DST_SECS` as well as
-  the Pont seed for each comparison and replay. The checker logs
-  `porc.Unknown` and returns normally on timeout. Record such trials as
-  inconclusive. Check that the test's failure diagnostics are isolated
-  between workers.
-* Use the existing Tube regressions as controls. The earlier 48-trial
-  mixed campaign ran only the baseline for seven of `Test1001` through
-  `Test1008` in `tube/specular_test.go`. Only `Test1007` used all 48
-  trials. It explicitly partitions both followers before requesting a
-  membership change. The test arrived with fix `2f7a76b0`, so use the
-  same test fixture on both sides of that fix. Classify failures already
-  present on the baseline separately. To measure discovery, let the
-  search vary when the partition occurs.
-* Compare the unmodified baseline, uniform, mixed and auto on held-out
-  seeds. Use both equal trial counts and equal search time in separate
-  comparisons. Keep cold and history-enabled campaigns separate.
-  Report reproducible failures missed by the baseline, time and trials
-  to first failure, unsolved seeds, skips, timeouts and replay divergence.
-  Reduce and replay against the exact failing executable. Run the same
-  workload and budgets independently on the fixed revision. A normal
-  test failure is keyed by [test name](src/testing/explore/automatic_linux.go),
-  so use distinct invariant names or confirm the underlying history
-  before counting separate bugs.
+### Historical failures
 
-**2. Make scheduler interventions measurable, then test longer squeezes.**
-The [campaign generator](src/testing/explore/controller_linux.go) already
-chooses different starts and combines actions. It always creates
-`Duration: 1`. The SDK's [Search](src/testing/explore/search_linux.go)
-and [SearchTree](src/testing/explore/tree_linux.go) already extend
-durations. The [report](misc/dst/report.go) counts compute yields,
-combined interventions and injected faults. None gives the number of
-actual scheduler swaps.
+[historical.py](misc/dst/historical.py) compares pinned revisions from
+`rpc_hybrid` using [temporary fixtures](misc/dst/fixtures.py). It
+runs one unmodified schedule per test, build and seed. Each comparison
+then starts at its own baseline. The five arms are FIFO, uniform, mixed,
+cold auto and history-enabled auto. Only the last arm reads and updates
+training, in a separate database per budget. It starts cold on the first
+seed. Under the eight-trial budget it loaded seven observations on the
+second seed. Each test and build has a separate history.
 
-* Count trials with a swap and total swaps by comparing each recorded
-  winner with the original head in the [scheduler trace](src/runtime/explore.go).
-  Cover zero contests, mixed choices and reused prefixes. The earlier
-  squeeze-only Tube measurement used temporary instrumentation.
-* Compare the current generator with bounded duration extensions using
-  the SDK's `canExtend` condition. Verify replay, reduction and retention
-  parity. Keep the current default unless the extra candidates improve
-  discovery under the same budgets.
+Run the [comparison commands](DST_USER_GUIDE.md#reproduce-the-workload-comparisons)
+with seeds 1101 and 1102. The initial comparison used atomic coverage,
+fanout six, a squeeze limit of four and two simulated seconds for Brief.
+One comparison allowed eight trials per campaign. The other gave two
+seconds of search time, checked between trials. The runner deadline
+was three minutes. This produced 132 campaigns, including 12 standalone
+baselines. The wall-clock comparisons can finish a trial past the limit.
 
-**3. Test the short-budget quantum tradeoff.** `-policy auto` selects
-strategies. `-quanta auto` opts into six dispatch budgets.
-[Quantum selection](src/testing/explore/quantum_linux.go) already tries
-each baseline and allocates later trials among live queues.
-[TestHeldOutQuanta](src/testing/explore/heldout_linux_test.go) uses four
-quanta and 16 trials. Auto solved 5 of 48 cases and mixed solved 14.
-Four baselines and seven initial strategy choices leave only five
-trials for revisiting strategies when all queues stay live. Compare
-shorter initial exploration against the current rotation on fresh seeds
-and several budgets. Check the unhinted schedule cases too, where auto
-did well. This is a hypothesis to test before changing policy defaults.
+| Workload | Before the fix | After the fix |
+|---|---|---|
+| Tube forced partition | Both baselines and all 20 search campaigns detected premature acknowledgement on the first trial | No failures |
+| Tube partition choice | Both baselines passed. FIFO found the failure on trial three for both seeds under both budgets. Mixed found it on trial eight for seed 1101 under the trial budget. The other 15 searches missed it | No failures |
+| Brief per-document linearizability | Both baselines and all 20 searches passed within these bounds | No failures |
 
-**4. Add restartable batches if campaigns need to run unattended.**
-[Training history](src/testing/explore/training_linux.go) already saves up
-to 64 observations per compatible auto or LinUCB scope. A new campaign
-rebuilds its queues, novelty sets, random stream and checkpoints.
-[Interrupted campaign tests](misc/dst/learning_test.go) cover completed
-findings and unpublished training. The runner currently writes the
-suite report after its serial loop. The evaluator requires a new output
-directory. A first extension could record completed test, seed and policy
-combinations durably, verify the manifest on restart and rerun only
-unfinished work. Test interruption during publication and compare the
-resumed ledger with an uninterrupted one. Exact mid-trial continuation
-would be a separate feature.
+For Tube, the same regression from `2f7a76b0` runs on that fix and its
+parent `c8892f52`. The original test cuts communication with both
+followers before requesting removal of a peer. The adapter names the
+failed invariant before the existing diagnostic. In the second test,
+two concurrent sends determine whether to impose the partition before
+the request or leave communication intact. This deliberately adds a
+schedule-sensitive choice to a historical regression. It measures
+control over that choice. It cannot establish how frequently a live
+cluster would encounter the problem.
 
-**5. Consider parallel controllers after measuring throughput.**
-[runSuite](misc/dst/runner.go) waits for one workload at a time.
-The [YogaDB store](misc/dst/bugs/store.go) belongs to one controller
-goroutine. If serial execution limits useful trials per hour, compare
-independent single-threaded workload processes under one coordinator.
-Keep one database writer, isolate work directories and define ordering
-for updates to the same training scope. Compare completed trials per
-hour, peak aggregate memory, replay and finding IDs against serial
-execution with the same inputs and frozen starting history.
+The five discoveries after a clean baseline all reduced to a single
+squeeze at decision zero with duration one and no overrides. FIFO took
+1.69–1.78 seconds to reach the failure and mixed took 4.57 seconds.
+Each of the 27 positive campaigns reproduced its first example per
+signature, reduced it and replayed the reduced archive against the
+original executable. The two tests expose the same underlying defect.
+No campaign was inconclusive. The results give no evidence of an
+advantage for learned selection on this example.
+
+Brief uses `72da4659` and `2f76eacd`. Both run the common in-memory
+simulation. The adapter omits three unrelated regression tests, replaces
+the unused cgo disk transport with a stub that panics if called and
+replaces shared HTML and text diagnostics with named checks on the
+original checker's result. A checker timeout, unrelated failure, skip,
+runner timeout or unsuccessful replay is inconclusive. A bounded search
+can miss a known defect. Preserve the executable, `BRIEF_DST_SEED` and
+`BRIEF_DST_SECS` for replay.
+
+### Measuring squeezes
+
+The [campaign generator](src/testing/explore/controller_linux.go) counts
+a swap when the recorded winner differs from the head of its runnable
+queue. A completed trial contributes at most one to `SqueezedTrials`
+and all its swaps to `SchedulerSwaps`. This includes any reused prefix.
+The report gives totals per quantum as well. `MaxSwaps` counts actual
+swaps in the busiest trial. `MaxSqueezeDuration` measures the longest
+requested action in a completed plan. An unreachable override contributes
+to neither swap counter.
+
+With `-max-squeeze N` (1–32), a child can extend the last action by
+one decision if the same actor still leads the next contest. The
+generator omits the equivalent adjacent one-step action. This leaves
+space in the 32-action plan and can change the depth seen by a policy.
+[Tests](src/testing/explore/squeeze_linux_test.go) check the condition,
+plan limit, replay and reduction. A three-sender example needs two swaps.
+The reduced plan represents them as one action at a limit of two or
+higher. [Retention tests](src/testing/explore/cost_linux_test.go) compare
+root runs and reused prefixes.
+
+### Short searches across quanta
+
+[TestHeldOutRotation](src/testing/explore/heldout_linux_test.go) uses
+64 seeds (13101–13164), each with absent, informative and misleading
+hints. Each trial budget includes four baselines at 512, 768, 1,024 and
+1,280 polls. The table counts solved cases out of 192 per column.
+Every solution required replay.
+
+| Trials | Full auto | Short auto | Mixed | Uniform |
+|---:|---:|---:|---:|---:|
+| 12 | 45 | 40 | 29 | 36 |
+| 16 | 47 | 46 | 61 | 42 |
+| 32 | 95 | 93 | 99 | 72 |
+
+The short rotation uses mixed, uniform and LinUCB. On scored selections
+it ranks live quanta by `(1 + 2 × mean reward) / visits`. Within a
+quantum, two of every three follow-ups prioritize untried children of
+the baseline while any remain. The third can descend. Consequently this
+experiment compares complete search strategies. It cannot isolate the
+effect of changing just the initial order.
+
+The short rotation solved 15, 14 and 28 unhinted cases, compared with
+15, 14 and 30 for full auto. At 32 trials it improved the misleading-hint
+result from 21 to 28 but lost seven informative cases. The differences
+are small and depend on the workload. Keep full auto as the default.
+The short variant requires `-policy auto` and multiple quanta. Fixed
+quantum searches retain their original selection rules.
+
+### Restartable batches
+
+[`-resume DIR`](misc/dst/batch.go) locks a journal and checks executable
+digests, database path, test discovery, runtime settings and campaign
+inputs. Use `-resume-key` to bind application-specific inputs. After
+syncing findings the coordinator writes a checksummed pending result,
+applies any training update and renames the result to its completed
+name. File and directory syncs establish the publication order. Recovery
+verifies finding IDs and finishes a pending update only if the old or
+new history matches. It refuses a conflicting replacement. Interrupted
+tests without a published record restart at their baseline.
+
+[Runner tests](misc/dst/batch_test.go) cover publication, a workload
+exiting after writing findings, changed inputs, truncated records,
+exclusive ownership and history reuse. In five additional process
+tests the coordinator was killed after the first of two tests committed.
+Resuming with two jobs preserved that first record byte for byte, returned
+the same eight IDs as the serial control and replayed all eight each time.
+
+The [Python journal](misc/dst/experiments.py) stores a manifest and a
+checksummed record per completed experiment. Both comparison scripts
+accept `--resume`, use the saved binaries and regenerate their JSONL and
+summary files from the records. The [journal tests](misc/dst/test_experiments.py)
+exercise interruption, failed publication, corruption and mismatched
+settings. There is no live checkpoint or random stream to restore after
+a process exits.
+
+### Parallel test campaigns
+
+[`-jobs N`](misc/dst/runner.go) starts up to N independent top-level
+tests. Each process has its own working directory and one OS thread.
+The coordinator alone owns YogaDB. It allows each discovered test name
+once, so simultaneous jobs have distinct training scopes. Reports and
+IDs follow discovery order even when processes finish out of order.
+
+A Linux/amd64 run of the `rpc_hybrid/tube` binary at `6ce748c4` used
+`-tags=synctest -covermode=atomic -coverpkg=.` and
+`-fresh -trials 4 -timeout 3m -max-squeeze 4` with separate journals.
+These are single measurements on a shared host. RSS was sampled every
+50 ms by summing resident pages across the runner and descendants.
+Shared memory can count more than once.
+
+| Jobs | Elapsed seconds | Trials/hour at that rate | Peak sampled RSS, KiB |
+|---:|---:|---:|---:|
+| 1 | 202.03 | 10,478 | 687,828 |
+| 4 | 53.21 | 39,779 | 1,690,124 |
+
+Both completed 379 tests, including 25 skips, and ran 588 trials.
+There were 77 swaps in 75 trials, no findings and no unreachable
+overrides. Trial counts, swaps and IDs matched per test. Seven tests
+differed in coverage counts and one in compute yields. Treat the
+throughput results as a resource tradeoff. Repeating each command
+against its journal reproduced its own entire report. The two-test
+fixture separately checks serial and parallel finding IDs on a failing
+workload.
 
 <details>
 <summary>Original acceptance criteria for the six milestones</summary>
