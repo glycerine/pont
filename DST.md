@@ -313,6 +313,7 @@ export PATH="$GOROOT/bin:$PATH"
 PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOut(Policies|Cooperative|Quanta|Guidance|Training|Rotation)$' testing/explore
 go test -run '^$' -bench '^BenchmarkCostCampaign$' -benchtime=5x -count=3 testing/explore
 PONT_CHECKPOINT_SOAK=30m go test -count=1 -v -timeout=32m -run '^TestCheckpointSoak$' testing/explore
+PONT_CHECKPOINT_SOAK=30m go test -count=1 -v -timeout=32m -run '^TestCooperativePromotionSoak$' testing/explore
 python3 misc/dst/evaluate.py --tube "$RPC25519" --output /tmp/pont-evaluation
 python3 misc/dst/evaluate.py --bounded --tube "$RPC25519" --output /tmp/pont-bounded
 python3 misc/dst/evaluate.py --paired-baseline --tube "$RPC25519" --output /tmp/pont-paired
@@ -321,10 +322,13 @@ RPC25519="$RPC25519" misc/dst/release-soak.sh 3600
 
 The soak runs the Linux matrix and builds its workloads once. It tests
 concurrent execution and serial recovery of the same batch, runs the
-held-out comparisons and starts a long-lived controller alongside the
-repeated integration tests. The controller forces a promoted checkpoint
-loss every thirteenth cycle, alternating between idle and in-flight
-losses. It checks heap growth, private dirty pages and descriptor counts.
+held-out comparisons and starts two long-lived controllers alongside the
+repeated integration tests. The serial controller forces a promoted
+checkpoint loss every thirteenth cycle, alternating between idle and
+in-flight losses. The cooperative controller repeatedly discovers the
+three-gate failure, advances a checkpoint and checks replay. Both check
+heap growth, private dirty pages and descriptor counts. The cooperative
+test also checks for descriptor leaks in the initial supervisor.
 The integration loop rotates
 the RPC campaign policy, changes workload seeds and shuffles test order.
 It checks timeouts and process loss, replays RPC, Tube isolation and
@@ -1651,6 +1655,52 @@ To measure repeated work, a local variant allocated and kept a fresh
 Median campaign time fell from 3.19 s to 1.97 s and median worker minor
 faults fell from 4,219,301 to 1,205,094. These measurements describe this
 fixture and host. Check a workload's own costs before choosing a budget.
+
+##### Reusing a Tube failover
+
+The [Tube probe](misc/dsim/tubeprobe/cluster_test.go) marks a boundary
+after a successful election, restart, write and readback. Reusing that
+state lets workers vary the second failover. On Linux/amd64 with
+`rpc25519` at `934beefd`, the first checkpoint needed 462,552 KiB of
+private dirty memory. A 64 MiB budget evicted it. A 512 MiB budget kept
+it for all 23 continuations. The commands below use the probe executable
+from the release script.
+
+```sh
+for kib in 65536 524288; do
+  ./runner -bin ./tube -db probes -run '^TestFailovers$' -seed 1009 -fresh \
+    -workers 4 -trials 24 -fanout 16 -max-squeeze 4 -timeout 210s \
+    -checkpoint-kib "$kib" -report "failovers-$kib.json" campaign
+done
+```
+
+Both runs recorded 13 scheduler swaps, 6,912 compute yields, three
+acknowledged writes and zero failures. Policy rewards matched. Search
+time fell from 32.69 s to 20.39 s and worker minor faults fell from
+5,142,999 to 2,945,991. These are single measurements on a shared host.
+The probe linked YogaDB v0.21.1. The runner used v0.27.5 for the corpus.
+
+For `rpc_hybrid` at `f338d717`, a temporary copy of the same probe
+imported `github.com/glycerine/rpc_hybrid/tube` and linked YogaDB
+v0.27.5. The settings above produced the following results.
+
+| Budget | Private dirty KiB at admission | Trials resumed | Worker minor faults | Search seconds |
+|---:|---:|---:|---:|---:|
+| 64 MiB | 125,392 | 0 | 1,662,849 | 13.79 |
+| 128 MiB | 125,008 | 23 | 1,224,785 | 8.25 |
+| 512 MiB | 125,392 | 23 | 1,224,850 | 8.32 |
+
+All three reached four workers in flight, 13 swaps, 2,520 compute
+yields, three acknowledged writes and zero failures. The 128 MiB
+budget already held the whole prefix. Increasing it further left the
+same amount of work for the workers.
+
+The 60-second release smoke test on this change completed 4,814
+cooperative campaigns on one initial checkpoint, with 4,814 advances
+and 77,024 resumptions. Both controller and supervisor descriptor counts
+stayed stable at the sampling points. The concurrent serial soak made
+23,599 promotions and injected 1,816 checkpoint losses. The integration
+loop completed three iterations in 75 seconds.
 
 #### What the worker limit changes
 

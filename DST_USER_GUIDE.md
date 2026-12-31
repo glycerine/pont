@@ -245,8 +245,15 @@ administrator privileges are needed.
 A zero budget still lets a plan repeat the choices that reached a rare
 state. It reruns the code leading there. With promotion, workers can skip
 that code. A rejected checkpoint increments `BudgetEvictions` if it was
-too large. The queued plans still run. The saved finding includes the
-whole decision sequence and replays after the live processes are gone.
+too large. The queued plans still run. Check `PeakPrivateDirtyKiB` in
+the JSON report before raising the budget. For example, the
+[Tube failover probe](DST.md#reusing-a-tube-failover) needed about
+122 MiB with `rpc_hybrid` and about 452 MiB with `rpc25519`. On the
+`rpc_hybrid` build, `-checkpoint-kib 131072` let all 23 remaining
+trials reuse the first failover. Allow extra memory for each active worker.
+
+The saved finding includes the whole decision sequence and replays after
+the live processes are gone.
 Use only simulated state and [safe boundaries](#when-to-mark-a-boundary).
 A process snapshot cannot undo a write to a real file or network peer.
 
