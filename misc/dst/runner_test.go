@@ -212,8 +212,10 @@ func TestComputeCampaign(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, err := os.ReadFile(opts.report)
-		var stats struct{ Quantum, Trials, ComputeYields, DistinctFailures int }
-		if err != nil || json.Unmarshal(data, &stats) != nil || stats.Quantum != 1024 || stats.Trials != 2 || stats.ComputeYields != 4 || stats.DistinctFailures != tc.failures {
+		// The reader can go first at either yield or after the final
+		// publication. Only the middle read sees a partially built batch.
+		var stats struct{ Quantum, Trials, ComputeYields, DistinctFailures, FirstFailureTrial int }
+		if err != nil || json.Unmarshal(data, &stats) != nil || stats.Quantum != 1024 || stats.Trials != 3 || stats.ComputeYields != 6 || stats.DistinctFailures != tc.failures || stats.FirstFailureTrial != 2*tc.failures {
 			t.Fatalf("%s stats %s: %v", tc.test, data, err)
 		}
 	}
@@ -243,6 +245,7 @@ func TestComputeCampaign(t *testing.T) {
 			data, err := os.ReadFile(opts.report)
 			var stats struct {
 				Quantum, Trials, ComputeYields, DistinctFailures int
+				IDs                                              []string
 				Policy                                           string
 				Quanta                                           []struct{ Quantum, Trials, ComputeYields, Failures int }
 			}
@@ -254,14 +257,20 @@ func TestComputeCampaign(t *testing.T) {
 			}
 			var trials, yields, failures int
 			for _, q := range stats.Quanta {
-				if q.Trials == 0 || q.Failures > 0 && q.Quantum != 1024 {
+				want := 0
+				if test == "TestBrokenBatch" {
+					// The custom grid exhausts all six reader placements
+					// at 512 polls, three of them inside publication.
+					want = map[int]int{512: 3, 1024: 1}[q.Quantum]
+				}
+				if q.Trials == 0 || q.Failures != want {
 					t.Fatal(stats)
 				}
 				trials += q.Trials
 				yields += q.ComputeYields
 				failures += q.Failures
 			}
-			if trials != stats.Trials || yields != stats.ComputeYields || failures != stats.DistinctFailures || (failures == 1) != (test == "TestBrokenBatch") {
+			if trials != stats.Trials || yields != stats.ComputeYields || failures != len(stats.IDs) || stats.DistinctFailures != min(1, failures) || (failures > 0) != (test == "TestBrokenBatch") {
 				t.Fatal(test, stats)
 			}
 		}
@@ -276,7 +285,7 @@ func TestComputeCampaign(t *testing.T) {
 			t.Fatal(err)
 		}
 		var a explore.Archive
-		if err := a.Inspect(rec.Archive); err != nil || a.Result.Quantum != 1024 || !a.Result.Failed() {
+		if err := a.Inspect(rec.Archive); err != nil || (a.Result.Quantum != 1024 && a.Result.Quantum != 512) || !a.Result.Failed() {
 			t.Fatal(a.Result, err)
 		}
 		if err := run(campaignOptions{}, "replay", id); err != nil {

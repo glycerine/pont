@@ -32,7 +32,12 @@ if [[ -n ${RPC25519:-} ]]; then
  (cd "$RPC25519" && go test -c -tags=synctest -o "$out/tube" "$GOROOT/misc/dsim/tubeprobe/cluster_test.go")
 fi
 cd "$out"
-PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Quanta|Guidance)$' -test.v -test.timeout=10m
+# Exercise a forced GC across the automatic probe and explicit replay. A
+# variable number of background scavenger yields used to change this queue.
+for op in record replay; do
+ ./runner -db corpus -bin ./rpc -run TestForkRPC -seed 1010 "$op" rpc.pont
+done
+PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Quanta|Guidance|Training)$' -test.v -test.timeout=10m
 sha256sum explore runner rpc demo > builds.sha256
 if [[ -f tube ]]; then sha256sum tube >> builds.sha256; fi
 # A single long-lived root reveals leaks across promotions that would be

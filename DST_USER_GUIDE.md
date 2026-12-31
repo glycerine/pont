@@ -534,8 +534,8 @@ is atomic, yet a reader can still observe a partial batch. The invariant allows 
 
 ```bash
 batch=(-db "$db" -bin "$work/cache.test" -run TestBrokenBatch -seed 42)
-for q in 0 1024 512; do
-  "$p" "${batch[@]}" -quantum "$q" -trials 12 \
+for q in 0 1024 512 1; do
+  "$p" "${batch[@]}" -fresh -quantum "$q" -trials 12 \
     -report "$work/batch-$q.json" -ids campaign > "$work/batch-$q.ids"
   cat "$work/batch-$q.json" "$work/batch-$q.ids"
 done
@@ -547,9 +547,10 @@ batch_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0])' 
 On the tested Linux/amd64 build, the default 65,536 polls let the producer
 finish before the reader ran. At 1,024, FIFO let the reader run during
 preparation. Delaying it for one contest moved the read into publication
-and exposed the bug on trial two. At 512, both reads happened too early.
-A smaller quantum can miss a bug. Try several sizes with the same seed
-and compare the reports.
+and exposed the bug on trial two. At 512, the search needed two delays
+and first found the bug on trial three. At one poll, 12 trials were
+insufficient to get past preparation. Try several sizes with the same
+seed and compare the reports.
 
 The corrected `TestBatch` builds a private count, then publishes the whole
 batch with one atomic store. A second assertion checks that the final
@@ -562,7 +563,7 @@ to check the fix. Replay belongs to the original workload and binary.
 cat "$work/fixed.json"
 ```
 
-On the same build both versions ran two trials with four compute yields.
+On the same build both versions ran three trials with six compute yields.
 The corrected version returned an empty list of bug IDs and reported
 `DistinctFailures` of zero.
 
@@ -588,7 +589,7 @@ commands. Try the same partial-publication bug without specifying 1,024.
 
 ```bash
 "$p" -db "$db" -bin "$work/cache.test" -run TestBrokenBatch -seed 42 \
-  -quanta auto -trials 12 -report "$work/learn.json" -ids campaign > "$work/learn.ids"
+  -fresh -quanta auto -trials 12 -report "$work/learn.json" -ids campaign > "$work/learn.ids"
 python3 - "$work/learn.json" <<'PY'
 import json, sys
 for q in json.load(open(sys.argv[1]))["Quanta"]:
@@ -601,9 +602,8 @@ PY
 The first six trials run a baseline at 65,536, 16,384, 4,096, 1,024, 256
 and 64 polls, in order. Each baseline has its own queue of possible
 squeezes, select choices and timer choices. On the tested build, the
-first three queues immediately ran out of work. The search finished in
-nine trials and found the bug with a squeeze at 1,024. The example is
-small enough to exhaust every queue.
+first three queues immediately ran out of work. The search used all
+12 trials and found the bug with a squeeze at 1,024 on trial seven.
 
 For a longer search try `-quanta 4096,2048,1024,768,512 -policy ucb -trials 64`.
 Specify 2–16 distinct positive 32-bit poll counts and allow at least
@@ -705,8 +705,45 @@ Try `-trials 64` for more room to learn.
 Once each strategy has had a turn, the controller uses UCB1 to give
 productive strategies more trials while continuing to sample less tried
 ones. Each strategy receives credit for the trials it selected. The
-controller starts fresh for each test and uses a seeded random stream
-separate from the simulation. YogaDB preserves findings across runs.
+controller uses a seeded random stream separate from the simulation.
+
+### Reuse or bypass learning between runs
+
+Run another campaign with the same `-db` and executable to reuse what
+`auto` learned. Try another seed to change the simulation. Each top-level
+test still gets a new checkpoint, baseline, queues and trial budget.
+The controller can draw on up to 64 previous intervention results to
+rank candidates. The initial strategy rotation still runs. Forced
+`-policy linucb` keeps its own history. The other forced policies start
+cold and leave the saved history alone.
+
+```bash
+# Continue the quick start with a different seed.
+"$p" "${cache[@]}" -seed 43 -trials 64 -report "$work/warm.json" campaign
+python3 - "$work/warm.json" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as f:
+    r = json.load(f)
+print("prior rows", r.get("TrainingLoaded", 0), "saved rows", r.get("TrainingSaved", 0))
+PYTHON
+
+# Repeat a search from scratch without replacing the learned history.
+"$p" "${cache[@]}" -fresh -seed 42 -trials 64 -report "$work/cold.json" campaign
+```
+
+These counts describe observations, including any older rows retained
+in the saved window. Zero counts are omitted. A baseline alone teaches
+the controller nothing about interventions. History belongs to the test,
+binary, subtest filter and policy. A change to the checkpoint setup
+identifier or runtime settings starts a new history in that slot.
+Use a separate database to keep both histories. If external inputs
+change the meaning of a test, update its setup identifier or use
+`-fresh`. Old observations can hurt when useful fault sites change.
+
+Use `-fresh` for reproducible comparisons. It bypasses both reading and
+writing history while still recording bugs. You can always replay a
+finding without the history that led to it. Replay uses the exact
+recorded choices, seed and original executable.
 
 ### See which strategies ran
 
@@ -820,7 +857,7 @@ execution. The command's cost model, policies and fanout apply through
 for policy in auto fifo uniform coverage hints ucb mixed linucb; do
   for seed in 42 43 44; do
     name="$work/$policy-$seed"
-    "$p" "${cache[@]}" -seed "$seed" -policy "$policy" -fanout 6 \
+    "$p" "${cache[@]}" -fresh -seed "$seed" -policy "$policy" -fanout 6 \
       -trials 64 -wall 10s -timeout 30s -report "$name.json" \
       -ids campaign > "$name.ids"
   done
@@ -896,9 +933,13 @@ Try `-checkpoint-kib 65536` for a 64 MiB admission budget. Compare with
 zero using identical seeds and policies. Check `Promotions`, `Resumes`,
 `PromotionNS`, estimated `ReusedPrefixNS`, `BudgetEvictions` and
 `UnprofitableEvictions`. `PeakPrivateDirtyKiB` includes rejected candidates.
-`PeakWorkerKiB` reports the largest individual worker's RSS. Neither is
-the combined memory usage of the entire campaign. Use `WallNS` for search
-time and a host timer around the command for cold start and storage costs.
+`PeakWorkerKiB` reports the largest individual worker's RSS.
+`PeakControllerKiB` is the controller's lifetime high-water mark.
+`PeakConcurrentKiB` is the largest sample of the summed RSS of the
+controller, live checkpoints and worker at a completed worker report.
+It counts shared pages once per process and can miss brief spikes. Use
+it to compare process footprints. Use `WallNS` for search time and a
+host timer around the command for cold start and storage costs.
 
 In the [release measurements](DST.md#whole-campaign-measurements),
 reusing a prefix that wrote 32 MiB and forced a GC cut median campaign
@@ -973,7 +1014,14 @@ budget.
 | Replay divergence | Inspect the first differing decision or report element. Check map inputs, external I/O, changing configuration and uncontrolled randomness |
 | Buffer exhausted | Shorten the branch, narrow compiler coverage or reduce repeated events. The mailbox permits 1,048,576 scheduler words, 1,048,576 choice words and a 256 KiB worker report |
 | Worker timeout or crash | Check the raw status, timeout marker and panic location. A crash can lose buffered events. Replay before classifying the finding |
-| Runner exits with an error | Read stderr and the retained spool path. Completed `bug-*` files contain replay archives. Ignore incomplete `.tmp` files |
+| Runner exits with an error | Read stderr and preserve the entire retained spool directory, including `trace.chunks` if present. Ignore incomplete `.tmp` files |
+
+To recover a completed finding, run `dst -db bugs save /path/to/bug-000001`
+with the actual file name. Large findings refer to chunks next to the
+file. Keep those files together until you have verified the imported ID
+with `dst -db bugs inspect ID`. Each saved Greenpack record is self-contained.
+`TraceChunks` and `ReusedChunks` count newly written and reused chunks in
+the temporary spool. They are omitted when zero.
 
 Only open trusted local artifacts. Some Linux configurations restrict
 pidfds or procfs. The runtime rejects unsupported state such as active

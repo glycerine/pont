@@ -63,6 +63,17 @@ serialized trial in 32-trial FIFO, mixed, LinUCB and automatic campaigns under
 root-only, retained and immediate eviction configurations. It includes
 selects before and after a boundary.
 
+One additional 24-trial run measured the simultaneous footprint of the
+32 MiB dirty workload. Retention changed elapsed time from 645 ms to
+155 ms and sampled aggregate RSS from 114,584 to 152,200 KiB (about 112
+to 149 MiB). The controller's lifetime peak was 39,284 KiB in both runs.
+The retained checkpoint used 33,820 KiB of private dirty pages and
+served 23 suffixes. The controller samples Linux `statm` at worker
+reports and sums the controller, root, retained process and worker RSS.
+Shared pages count once per mapping and short peaks can fall between
+samples. These numbers describe process footprints. The admission
+decision uses private dirty pages.
+
 ### Automatic policy selection
 
 The default is `-policy auto` for both fixed and variable quanta. Each
@@ -96,6 +107,46 @@ for `Cover`, `Sometimes` and `State`, and a new `Maximize` record.
 Names are assigned in trace order. Only the parent trace and proposed
 action supply features. Wall time and checkpoint reuse never enter the
 model. Physical checkpoint admission stays with the cost model.
+
+### Learning across campaigns
+
+The runner keeps [bounded training history](src/testing/explore/training_linux.go)
+for `auto` and forced `linucb` in separate [YogaDB records](misc/dst/bugs/learning.go).
+Keys under `pont/learning/1/` hash the binary digest, mode, top-level test
+and subtest filter. The workload checks its mapped executable, setup
+identifier, platform, runtime version and settings before accepting the
+rows. A different seed is allowed. A changed setup or runtime starts
+cold and replaces that slot on the next successful update. Use `-fresh`
+to bypass reads and writes. Other policies, record, replay and reduction
+never use this cache. The Greenpack finding namespace stays independent.
+
+On successful completion the runner saves up to 64 recent interventions
+with their features, strategy, direct reward and corrected target. The
+64 KiB record has a SHA-256 checksum. Feature names expire with their last
+supporting row. Names and values over 256 bytes combined and the overflow
+fault model stay local to the campaign. Each saved row has one quarter
+the weight of a new observation when fitting LinUCB. After the initial
+strategy rotation, UCB1 can use one virtual observation per strategy
+at its historical mean. Neither contributes to reported trials or
+rewards. The controller rebuilds the queues, novelty sets, random
+stream, quantum statistics and checkpoints for every campaign.
+`TrainingLoaded` and `TrainingSaved` count rows when nonzero.
+
+`TestHeldOutTraining` runs 24 trials per seed from 8101 through 8132.
+The encounter order of eight named links changes each time. A failure
+requires dropping three specific links. In one experiment their
+identities stay fixed. In the other they change with the seed. Each
+warm sequence begins cold and transfers history 31 times. The test
+replays the first failure on every solved seed.
+
+| Relevant links | Uniform / 32 | Auto cold | Auto with history | LinUCB cold | LinUCB with history |
+|---|---:|---:|---:|---:|---:|
+| Fixed | 7 | 18 | 25 | 31 | 32 |
+| Changing | 3 | 18 | 18 | 32 | 27 |
+
+Transfer helped automatic discovery on the stable task. Forced LinUCB
+lost five solves when the relevant sites changed. Keep an independent
+cold control when evaluating history on another workload.
 
 ### Held-out policy evaluation
 
@@ -224,7 +275,7 @@ replays of each distinct failure per campaign.
 ```sh
 export GOROOT="$(pwd -P)" CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
-PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOut(Policies|Quanta|Guidance)$' testing/explore
+PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOut(Policies|Quanta|Guidance|Training)$' testing/explore
 go test -run '^$' -bench '^BenchmarkCostCampaign$' -benchtime=5x -count=3 testing/explore
 PONT_CHECKPOINT_SOAK=30m go test -count=1 -v -timeout=32m -run '^TestCheckpointSoak$' testing/explore
 python3 misc/dst/evaluate.py --tube "$RPC25519" --output /tmp/pont-evaluation
@@ -240,8 +291,10 @@ loss every thirteenth cycle, alternating between idle and in-flight
 losses. It checks heap growth, private dirty pages and descriptor counts.
 The integration loop rotates
 the RPC campaign policy, changes workload seeds and shuffles test order.
-It checks timeouts and process loss, replays RPC and both Tube scenarios
-in fresh processes, reopens YogaDB and verifies exact Greenpack export.
+It checks timeouts and process loss, replays RPC, Tube isolation and
+Tube recovery in fresh processes, checks learning across YogaDB reopens
+and verifies exact Greenpack export. Every eighth iteration also runs
+two trials of the repeated leader failure probe when Tube is available.
 The output directory contains the logs, per-iteration RPC metrics,
 binary hashes, completed iterations and final result. Omitting `RPC25519`
 skips the Tube probes. Set it to the absolute path of a local rpc25519
@@ -403,8 +456,8 @@ the same trial and yield counts for both. Only the faulty control failed.
 | Quantum | Trials run | Compute yields | First failure in control |
 |---:|---:|---:|---|
 | 65,536 | 1 | 0 | None |
-| 1,024 | 2 | 4 | Trial 2 |
-| 512 | 2 | 10 | None |
+| 1,024 | 3 | 6 | Trial 2 |
+| 512 | 6 | 30 | Trial 3 |
 | 1 | 12 | 31,212 | None |
 
 The counts are build-specific. This example tests control and replay.
@@ -424,7 +477,7 @@ The same trial reward updates the quantum average and the parent arm.
 The novelty sets and trial counter are global. UCB uses visits to the
 quantum at the first level and visits to the parent at the second.
 Uniform samples queues and then children. FIFO rotates between queues.
-Learning starts over for each campaign. A quantum cannot change mid-trial.
+Quantum visits start over for each campaign. A quantum cannot change mid-trial.
 No new runtime instrumentation or archive fields are needed.
 
 An ordinal in one trace can name a different contest at another quantum.
@@ -434,9 +487,9 @@ group, accounts for its admission cost and releases the parked process.
 Promotion and suffix execution also check the original quantum. The
 controller restores the checkpoint's configured budget on return.
 
-With seed 42 and 12 trials available, `-quanta auto` and mixed exhausted
-the six queues in nine trials on the coverage build of `TestBrokenBatch`.
-The first failure came on trial nine with a squeeze at 1,024. The
+With seed 42 and 12 trials available, `-quanta auto` and mixed used all
+12 trials on the coverage build of `TestBrokenBatch`.
+The first failure came on trial eight with a squeeze at 1,024. The
 corrected batch passed. This demonstrates discovery across budgets.
 The following experiments check whether feedback changes allocation.
 
@@ -583,8 +636,16 @@ To choose a custom checkpoint, call `c.Control(seed, setup)` immediately after
 `Freeze` and performing normal parent cleanup when it reports handled.
 The campaign enumerates bounded combinations of one-decision squeezes,
 immediate select alternatives and timer ties. Completed findings go into
-individual spool files as they occur. The runner imports them when the
-workload exits, including on failure, and retains the spool on error.
+individual spool files as they occur. Small findings are complete
+archives. Large findings can share 32 KiB chunks of a common prefix
+in the append-only `trace.chunks` file. Each chunk is compressed
+independently. Coverage uses differences between sparse block IDs.
+The writer indexes up to 65,536 chunks and publishes a manifest by
+rename after closing the chunks. The reader verifies the reassembled
+digest and restores the standalone PONT2 archive before Greenpack
+encoding. The runner imports completed files when the workload exits,
+including on failure, and retains the spool on error. Preserve the
+directory together for `dst save FILE` recovery.
 Use `record FILE` and `replay FILE` for successful branches as well.
 The separate Go module keeps YogaDB and generated Greenpack code outside
 the runtime. Its store also provides Capture, Verify and Reduce for custom
@@ -598,7 +659,10 @@ Greenpack bytes hashed to their original key. A reopen test also retrieved a
 three-node Tube isolation archives. A second Tube probe wrote through a
 live client session before freezing, crashed the leader, booted it again,
 checked convergence and read the acknowledged value. Its seed-42 FIFO
-archive also replayed in a fresh process.
+archive also replayed in a fresh process. `TestFailovers` keeps one live
+client through two successive leader crashes, elections and restarts.
+It checks the commit index, convergence and every acknowledged key
+after each of three writes, and reports the leader transitions.
 
 PONT2 archives bind the executable SHA-256, Pont version, runtime settings,
 seed and setup digest. Replay checks the interleaved decisions while the
@@ -1331,8 +1395,8 @@ We should distinguish state fingerprints from complete snapshots. Two states wit
 **Implementation update.** The [automatic policy](#automatic-policy-selection)
 now includes a contextual bandit for choosing interventions. Logical
 parents compete for trials. Physical checkpoint retention uses measured
-cost. Learning starts fresh for each top-level test. Persistent learning
-and corpus-wide checkpoint selection remain research ideas.
+cost. Each test has its own [saved learning history](#learning-across-campaigns).
+Checkpoints remain local to one campaign.
 
 The [controller](src/testing/explore/policy_linux.go) gives a failure,
 new coverage, interesting state transition or reached goal discounted

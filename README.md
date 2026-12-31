@@ -1,6 +1,6 @@
 # Project Ogilvie : like free Antithesis for Gophers
 
-![image](ogilvie_tartan.png)
+![image](ogilvie_gophers_can_fork.png)
 
 Project Ogilvie is a determinator and guided fuzzer for Go, based on a custom single-threaded
 Go runtime heavily modified from the origin in order to make its execution reproducible. 
@@ -26,6 +26,10 @@ call stalls the whole process. Callbacks from foreign threads can crash
 the process. Fork exploration requires `CGO_ENABLED=0`.
 
 The golang_determinator project is derived from [Pont, our fork of Go.](https://github.com/glycerine/pont)
+
+The regular Pont readme follows.
+
+![image](ogilvie_tartan.png)
 
 * News 2026 December 27: rebased Pont onto go1.28rc1. 
 

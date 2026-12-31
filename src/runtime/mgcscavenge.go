@@ -671,6 +671,15 @@ func bgscavenge(c chan int) {
 		}
 		mheap_.pages.scav.releasedBg.Add(released)
 		if goexperiment.Onethread && simulationScheduling() {
+			if exploration.choices != nil {
+				// A fork worker can inherit different amounts of reclaimable
+				// memory after discovery and replay setup. Requeuing once per
+				// released batch changes the recorded runnable set. Finish
+				// this wake in one dispatch instead. With the sole P occupied,
+				// mutators cannot add more work before we reach the goal and
+				// park. Keep the ordinary simulation's fairness yield below.
+				continue
+			}
 			// Give runnable work a turn without arming a host timer.
 			// The next batch checks the memory goals again.
 			Gosched()
