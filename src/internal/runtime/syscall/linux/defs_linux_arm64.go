@@ -6,6 +6,8 @@ package linux
 
 const (
 	SYS_CLOSE         = 57
+	SYS_CLONE         = 220
+	SYS_GETPPID       = 173
 	SYS_EPOLL_CREATE1 = 20
 	SYS_EPOLL_CTL     = 21
 	SYS_EPOLL_PWAIT   = 22

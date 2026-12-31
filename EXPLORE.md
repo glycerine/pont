@@ -428,7 +428,8 @@ them, keep `golang.org/x/sys` aligned with `src/go.mod`, then run
 `go mod tidy` and `go mod vendor` in `misc/pontexplore`. Run
 `go test -short cmd/internal/moddeps` from `src` to check the tree.
 
-Build the runner and test executable with this branch of Pont on Linux/amd64.
+Build the runner and test executable with this branch of Pont on Linux/amd64
+or Linux/arm64.
 The runner uses the test binary's Go matcher for `-run`, including
 slash-separated subtest filters. Omit the flag to select every compiled
 top-level test. Each gets an isolated process, a fresh checkpoint and a
@@ -504,6 +505,43 @@ and controller reject unsupported thread, profiling, signal, mapping and
 poller state. Workloads still need simulated I/O and deterministic inputs.
 A worker crash can lose buffered observations.
 
+### Linux on ARM64
+
+Both targets use [the same checkpoint code](src/runtime/explore_linux.go).
+Linux arm64 has no dedicated `fork` syscall. Passing only `SIGCHLD` and
+a null child stack to `clone` gives the worker a private copy of the
+calling stack and address space. Supervision uses `ppoll` on the pidfd
+and control socket. The shared mailbox check rounds to the kernel page size.
+
+To test an arm64 build from an amd64 checkout, run these commands from
+the repository root after building Pont.
+
+```sh
+export GOROOT="$(pwd -P)" GOOS=linux GOARCH=arm64 CGO_ENABLED=0
+out=$(mktemp -d)
+echo "$out"
+"$GOROOT/bin/go" test -c -o "$out/explore.test" testing/explore
+(
+  cd misc/pontexplore
+  "$GOROOT/bin/go" build -o "$out/pontexplore" .
+  "$GOROOT/bin/go" test -c -o "$out/demo.test" ./demo
+)
+```
+
+Copy those three files to an arm64 Linux machine or a full-system
+`qemu-system-aarch64` guest with procfs mounted. Inside the guest run
+
+```sh
+./explore.test -test.v -test.timeout=10m
+./pontexplore -db bugs -bin ./demo.test -run '^TestBrokenBatch$' \
+  -quanta auto -policy mixed -trials 12 campaign
+```
+
+In a QEMU guest with 4 KiB pages, the seed-42 campaign found the batch
+bug at 1,024 polls and replayed it. The corrected workload produced no
+findings. The Tube isolation and recovery probes each recorded and
+replayed in separate processes. Replay requires the exact saved binary.
+
 The experimental release gates below track the broader runtime audit and
 supported-toolchain qualification. The runner supports FIFO-boundary
 promotion and seeded policy selection. The SDK also exposes SearchTree
@@ -516,7 +554,7 @@ virtual timers as well as runnable goroutines. A three-node Tube cluster
 survived 30 branches and 30 replays from live snapshots. A separate test
 replayed a combined failure-search schedule and choice overrides in a
 new process. See the [implementation plan](#implementation-plan) for
-the approved path to a supported Linux/amd64 explorer.
+the approved path to a supported Linux explorer.
 
 ### Tube leader isolation
 
@@ -601,7 +639,7 @@ and changed binaries can still invalidate identities.
 
 ### How much did learning help?
 
-[TestPolicyComparison](src/testing/explore/experiment_linux_amd64_test.go)
+[TestPolicyComparison](src/testing/explore/experiment_linux_test.go)
 tries all 28 hidden pairs among eight independent arrival contests.
 Exactly those two reversals trigger a failure. The first reversal is a
 useful Sometimes hint. The misleading hint points to the next site instead.
@@ -671,7 +709,7 @@ Remove `-onethread` from commands and `GOFLAGS`. The driver rejects it.
 Single-thread execution remains mandatory even with `GOEXPERIMENT=none`
 or `GOEXPERIMENT=noonethread`. Seeding simulation remains a separate choice.
 
-From the repository root on Linux/amd64, run
+From the repository root on Linux/amd64 or Linux/arm64, run
 
 ```sh
 cd src
@@ -872,8 +910,9 @@ parent. Ordinary tests can continue using `testing.T`.
 
 ## Implementation plan
 
-The explorer targets Linux only. The supported configuration is pure Go on Linux/amd64 with one
-seeded synctest bubble, simulated resources and one controller. Keep
+The explorer targets Linux only. The supported configuration is pure Go
+on amd64 or arm64 with one seeded synctest bubble, simulated resources
+and one controller. Keep
 `Freeze`, `Always`, `Sometimes`, `Cover` and `Boundary` as the application
 surface. Move search policy, budgeting and corpus persistence into the
 controller. The following milestones are approved. Keep the experimental label until the gates pass.

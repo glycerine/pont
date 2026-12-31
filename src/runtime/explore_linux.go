@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+//go:build amd64 || arm64
+
 package runtime
 
 import (
@@ -27,10 +29,11 @@ func exploreFork(worker bool) (int, uintptr) {
 			return -1, 0
 		}
 	}
-	const sysFork = 57 // linux/amd64
 	parent := getpid()
 	syscall_runtime_BeforeFork()
-	pid, _, errno := linux.Syscall6(sysFork, 0, 0, 0, 0, 0, 0)
+	// arm64 has no fork syscall. With only SIGCHLD and a null child
+	// stack, clone returns on a private copy of the calling stack.
+	pid, _, errno := linux.Syscall6(linux.SYS_CLONE, _SIGCHLD, 0, 0, 0, 0, 0)
 	if pid == 0 {
 		mp.procid = uint64(gettid())
 	}
@@ -39,11 +42,11 @@ func exploreFork(worker bool) (int, uintptr) {
 		pontParked = true
 		// A worker must not continue if its checkpoint supervisor
 		// disappears. Check the race between fork and prctl.
-		const sysPrctl, prSetPdeathsig = 157, 1
-		if _, _, e := linux.Syscall6(sysPrctl, prSetPdeathsig, _SIGKILL, 0, 0, 0, 0); e != 0 {
+		const prSetPdeathsig = 1
+		if _, _, e := linux.Syscall6(linux.SYS_PRCTL, prSetPdeathsig, _SIGKILL, 0, 0, 0, 0); e != 0 {
 			exit(125)
 		}
-		if p, _, _ := linux.Syscall6(110, 0, 0, 0, 0, 0, 0); int(p) != parent {
+		if p, _, _ := linux.Syscall6(linux.SYS_GETPPID, 0, 0, 0, 0, 0, 0); int(p) != parent {
 			exit(125)
 		}
 		if worker && netpollinited() {

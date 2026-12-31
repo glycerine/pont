@@ -6,6 +6,8 @@ package linux
 
 const (
 	SYS_CLOSE         = 3
+	SYS_CLONE         = 56
+	SYS_GETPPID       = 110
 	SYS_MPROTECT      = 10
 	SYS_FCNTL         = 72
 	SYS_PRCTL         = 157

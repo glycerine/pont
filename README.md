@@ -3,7 +3,8 @@
 On `pont_only1thread`, Pont always uses one OS thread. Rebuild with
 `(cd src && ./make.bash)` before using this branch. Remove the obsolete
 `-onethread` flag from commands and `GOFLAGS`. The [bug-finding guide](EXPLORE_USER_GUIDE.md)
-walks through schedule exploration, learning policies and replay on Linux/amd64.
+walks through schedule exploration, learning policies and replay on
+Linux/amd64 and Linux/arm64.
 See [fork exploration](EXPLORE.md) for the design and measurements.
 
 Linux builds default to pure Go. Set `CGO_ENABLED=1` explicitly for a

@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+//go:build amd64 || arm64
+
 package explore
 
 import (
@@ -85,11 +87,15 @@ type pollFD struct {
 func waitReady(fd, control int, deadline int64) (bool, syscall.Errno) {
 	f := [2]pollFD{{int32(fd), 1, 0}, {int32(control), 0, 0}}
 	for {
-		ms := int64(-1)
+		// ppoll is available on both architectures. Its raw syscall
+		// can overwrite the timeout, so rebuild it after each signal.
+		var ts syscall.Timespec
+		var timeout *syscall.Timespec
 		if deadline != 0 {
-			ms = max(0, (deadline-monotonic()+999999)/1000000)
+			ts = syscall.NsecToTimespec(max(0, deadline-monotonic()))
+			timeout = &ts
 		}
-		_, _, e := syscall.RawSyscall(syscall.SYS_POLL, uintptr(unsafe.Pointer(&f)), 2, uintptr(ms))
+		_, _, e := syscall.RawSyscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&f)), 2, uintptr(unsafe.Pointer(timeout)), 0, 0, 0)
 		if e == syscall.EINTR {
 			continue
 		}
@@ -185,6 +191,8 @@ func checkResources() error {
 	if err != nil {
 		return err
 	}
+	pageMask := uintptr(os.Getpagesize() - 1)
+	mappingSize := (unsafe.Sizeof(mailbox{}) + pageMask) &^ pageMask
 	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 || !strings.HasSuffix(fields[1], "s") || !strings.Contains(fields[1], "w") {
@@ -195,7 +203,7 @@ func checkResources() error {
 		end, _ := strconv.ParseUint(hi, 16, 64)
 		known := false
 		for _, start := range mailboxes {
-			if uint64(start) == addr && end-addr == uint64((unsafe.Sizeof(mailbox{})+4095)&^4095) {
+			if uint64(start) == addr && end-addr == uint64(mappingSize) {
 				known = true
 				break
 			}

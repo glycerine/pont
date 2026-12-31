@@ -1,6 +1,8 @@
 // Copyright 2026 The Pont Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license.
 
+//go:build amd64 || arm64
+
 package explore
 
 import (

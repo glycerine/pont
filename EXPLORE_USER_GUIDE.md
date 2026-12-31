@@ -14,7 +14,10 @@ instrumentation in your own test. The final sections cover policy selection,
 resource limits and CI.
 
 **Supported environment.** Use a built checkout of the `pont_only1thread`
-branch on Linux/amd64, with pure Go code, Linux pidfds and readable procfs.
+branch on Linux/amd64 or Linux/arm64, with pure Go code, Linux pidfds
+and readable procfs. Build the runner and workload for the target machine.
+Keep the original workload binary for replay. An amd64 recording cannot be
+replayed against a fresh arm64 build of the same source.
 The runtime uses one OS thread automatically. A campaign uses several
 processes. The explorer is experimental and intended for trusted simulations.
 For a fresh checkout, set `GOROOT_BOOTSTRAP` to a Go 1.26 or newer
@@ -637,8 +640,8 @@ The tree can reuse a marked boundary after a squeeze if three descendant
 processes are allowed. Set `Limits.Processes` to 2 to force root-only
 execution. The command's cost model, policies and fanout apply through
 `Control`. Use that method to reproduce command-line comparisons.
-[Campaign scoring](src/testing/explore/policy_linux_amd64.go) and
-[SDK scoring](src/testing/explore/search_linux_amd64.go)
+[Campaign scoring](src/testing/explore/policy_linux.go) and
+[SDK scoring](src/testing/explore/search_linux.go)
 
 ### Run a fair comparison
 
