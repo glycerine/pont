@@ -78,6 +78,16 @@ Neither probe nor admission earns policy credit. Automatic sites stay
 out of the archived manual boundary list. Replay starts from the original
 test, including when a checkpoint was advanced inside a synctest bubble.
 
+While the watch is armed, [Linux syscall wrappers](src/syscall/syscall_linux.go)
+flag common operations that could leave state outside the process, including
+directory creation, writable opens, writes to nonstandard descriptors and
+writable shared mappings. Closing a file cannot clear this flag. Read-only
+opens for data such as time zones are allowed. If a probe flags a prefix,
+the controller still prioritizes its continuations and counts an
+`ExternalSkips` event without retaining the snapshot. Admission also
+checks the flag. This is a partial check for automatic sites. Tests remain
+responsible for isolating external state, including at explicit boundaries.
+
 [End-to-end tests](misc/dst/runner_test.go) build two
 [ordinary workloads](misc/dst/test_vectors/unmarked). At seed 42 the
 uncovered three-gate test explored 2,998 plans with 1, 4 and 48 workers.
@@ -1828,12 +1838,22 @@ coverage points, zero unreachable alternatives and zero findings.
 | 4 | 4 | 7 | 34.72 | 3.64× |
 | 24 | 24 | 2 | 8.85 | 14.31× |
 
-The [adaptive example](DST_USER_GUIDE.md#use-several-cores-for-one-test)
-with `-fresh` ran twice in 20.57 and 20.75 seconds. Both reached 24 in
+The same recovery test with [adaptive scheduling](DST_USER_GUIDE.md#use-several-cores-for-one-test)
+and `-fresh` ran twice in 20.57 and 20.75 seconds. Both reached 24 in
 flight and matched on every non-cost field, including 100 trials, seven
 rounds, 84 swaps, 70 combined trials, 205,050 compute yields and zero
 findings. One worker alone peaked near 572 MiB. These measurements
 establish throughput and repeatability on this fixture.
+
+This PAR fixture explicitly sets `cfg.NoDisk = false` to exercise WAL
+damage and recovery. With automatic promotion enabled, reusing its
+temporary directory across children produced failures that did not
+replay. A four-worker check at seed 42 with 32 trials and a 300 MiB
+checkpoint budget skipped both proposed snapshots after detecting
+host I/O. The memory-only Tube tests `TestCASKeyMustNotExistCreatesOnlyIfAbsent`
+and `TestElectionAfterHigherTermPreVoteDenial` retained three and one
+snapshots respectively and resumed 17 and 10 trials. All three campaigns
+completed without findings.
 
 #### Why feedback rounds are bounded
 

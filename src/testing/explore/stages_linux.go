@@ -116,7 +116,9 @@ func (g *stages) expand(s *quantumSearch, q campaignTrial, i int, r Result, b *m
 		candidates = prices(r, b)
 	}
 	var origin *pricedBoundary
-	if milestones != nil {
+	// All discovery-guided policies must extend in execution order,
+	// including coverage when it has no explicit hint milestones.
+	if milestones != nil || g.stats.Policy == "coverage" {
 		origin = &pricedBoundary{}
 		// Try the first usable boundary after the latest new milestone.
 		// If that has no continuations, consider earlier ones. A signal

@@ -190,10 +190,10 @@ following example pins a repeatable experiment.
 
 ```bash
 dst -bin tube.test -db bugs \
-  -run '^TestPar_live_recovering_leader_crosses_partition_and_reconfiguration$' \
+  -run '^TestElectionAfterHigherTermPreVoteDenial$' \
   -workers 24 -trials 100 -max-squeeze 4 -fanout 12 \
   -quanta 65536,16384 -rotation short -timeout 6m \
-  -report reconfiguration.json campaign
+  -report election.json campaign
 ```
 
 Here the entire test gets **100 trials total**. The coordinator reserves
@@ -231,6 +231,13 @@ Each simultaneous trial can dirty its own copy of the fixture. Trials
 share a working directory and inherited file descriptions. Use simulated
 I/O and enough memory for all active workers. The product of `-jobs`
 and `-workers` must be at most 256.
+
+For Tube, choose tests that use `cfg.NoDisk = true`, as the election
+test above does. This keeps the Raft log and each node's YogaDB store
+in memory. The `synctest` build tag alone does not ensure this. Some
+recovery tests deliberately turn off `NoDisk` to damage and reopen
+real files. Use `-run` to select the memory-only tests. The runner's
+`-db` directory is separate and persists findings across runs.
 
 ### Keep progress across rare events
 
@@ -286,13 +293,21 @@ The controller tries up to one such replay per round. Several discoveries
 can compete for the same checkpoint. A failure is saved directly. A
 block reached after the last choice has no alternatives left to explore.
 If a useful snapshot is too large, the queued plans can still run from
-the initial checkpoint. The report shows what happened.
+the initial checkpoint.
+
+A fork preserves process memory. Children would share any files the
+test created before the fork. If the replay detects operations such as
+creating a directory or opening a file for writing before an automatic
+checkpoint, it keeps the new plans at the front of the queue and skips
+that snapshot. This check covers common Linux file operations. It cannot
+isolate other external effects or protect an explicit `Boundary()`.
 
 | Report field | What it tells you |
 |---|---|
 | `CheckpointProbes` | Checked replays to locate an automatic checkpoint |
 | `AutomaticPromotions` | Snapshots retained at automatically selected locations |
 | `CoveragePromotions` | Automatic promotions triggered by compiler blocks |
+| `ExternalSkips` | Automatic snapshots skipped after detecting host I/O |
 | `CheckpointAdvances` | Times a retained process moved to a later checkpoint |
 | `Resumes` | Trials that actually skipped a saved prefix |
 | `BudgetEvictions` | Snapshots dropped because of their memory cost |

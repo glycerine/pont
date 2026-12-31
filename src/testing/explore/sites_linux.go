@@ -22,7 +22,7 @@ type checkpointWatch struct {
 
 func (w *checkpointWatch) matches(v checkpointWatch) bool {
 	a, b := w.sample, v.sample
-	return w.site == v.site && w.manual == v.manual && a.words == b.words &&
+	return !v.target.External && w.site == v.site && w.manual == v.manual && a.words == b.words &&
 		a.contests == b.contests && a.events == b.events && a.yields == b.yields
 }
 
@@ -136,8 +136,15 @@ func (d *discovery) locate(c *Checkpoint, g *stages) error {
 		return nil
 	}
 	p := pricedBoundary{-1, w.site.Position, w.sample.contests, w.sample.ns}
-	if p.after(d.trial) {
-		g.focusAfter(d.search, d.trial, d.index, d.result, b, d.limit, p)
+	if !p.after(d.trial) || !g.focusAfter(d.search, d.trial, d.index, d.result, b, d.limit, p) {
+		return nil
+	}
+	if w.target.External {
+		// Keep the priority of the new continuations, but run them from
+		// the initial checkpoint. Files created in the prefix would be
+		// shared by all of the children of a retained process.
+		g.stats.ExternalSkips++
+		g.candidate = nil
 	}
 	return nil
 }

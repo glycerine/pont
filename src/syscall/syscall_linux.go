@@ -12,6 +12,7 @@
 package syscall
 
 import (
+	"internal/runtime/branch"
 	"internal/runtime/syscall/linux"
 	"internal/strconv"
 	"runtime"
@@ -61,6 +62,29 @@ func RawSyscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err Errno) {
 //go:norace
 //go:linkname RawSyscall6
 func RawSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err Errno) {
+	// A fork cannot snapshot a temporary directory or a database on
+	// disk. Remember changes even if the file has already been closed.
+	// Loading immutable data such as a time zone is common during
+	// setup. Keep this path free of calls and allocations.
+	if w := branch.Watch; w != nil {
+		switch trap {
+		case SYS_OPENAT:
+			if a3&(O_CREAT|O_TRUNC|O_WRONLY|O_RDWR) != 0 {
+				w.External = true
+			}
+		case SYS_MKDIRAT, SYS_UNLINKAT, SYS_LINKAT, SYS_SYMLINKAT, SYS_MKNODAT,
+			SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FLOCK, SYS_PIPE2:
+			w.External = true
+		case SYS_WRITE, SYS_WRITEV, SYS_PWRITE64:
+			if a1 > 2 {
+				w.External = true
+			}
+		case SYS_MMAP:
+			if a4&MAP_SHARED != 0 && a3&PROT_WRITE != 0 {
+				w.External = true
+			}
+		}
+	}
 	var errno uintptr
 	r1, r2, errno = linux.Syscall6(trap, a1, a2, a3, a4, a5, a6)
 	err = Errno(errno)
@@ -312,6 +336,9 @@ func Readlink(path string, buf []byte) (n int, err error) {
 }
 
 func Rename(oldpath string, newpath string) (err error) {
+	if w := branch.Watch; w != nil {
+		w.External = true
+	}
 	return Renameat(_AT_FDCWD, oldpath, _AT_FDCWD, newpath)
 }
 

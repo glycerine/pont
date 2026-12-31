@@ -38,6 +38,19 @@ func TestCampaignSummary(t *testing.T) {
 	}
 }
 
+func TestCheckpointSummary(t *testing.T) {
+	out, err := campaignSummary([]testResult{
+		{Stats: json.RawMessage(`{"Trials":6,"CheckpointProbes":2,"AutomaticPromotions":1,"ExternalSkips":1}`)},
+		{Stats: json.RawMessage(`{"Trials":8,"CheckpointProbes":3,"ExternalSkips":2}`)},
+	})
+	compact := strings.Join(strings.Fields(out), " ")
+	if err != nil || !strings.Contains(compact, "Checkpoint probes 5") ||
+		!strings.Contains(compact, "Automatic promotions 1") ||
+		!strings.Contains(compact, "Checkpoints skipped for host I/O 3") {
+		t.Fatal(out, err)
+	}
+}
+
 func TestPolicySummary(t *testing.T) {
 	summary, err := campaignSummary([]testResult{
 		{Stats: json.RawMessage(`{"Trials":4,"Policies":[{"Name":"linucb","Trials":2},{"Name":"fifo","Trials":1}]}`)},

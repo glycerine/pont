@@ -116,6 +116,7 @@ func (r *Replay) Check(kind int, record []uint64) bool {
 type Target struct {
 	Position, Choices int
 	Events            int
+	External          bool // observed host I/O before this checkpoint
 	Blocks            [64]uint64
 	Count             int
 }
