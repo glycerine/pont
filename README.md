@@ -28,7 +28,9 @@ The [bug-finding guide](DST_USER_GUIDE.md) shows how to use `dst`
 for schedule exploration, learning policies and replay on
 Linux/amd64 and Linux/arm64.
 
-See [fork exploration](DST.md) for the design and measurements.
+See [fork exploration](DST.md) for the design and tactics used to 
+get reproducbility. The garbage collection strategy in particular needed
+less dependence on the physical state of the heap.
 
 Linux builds default to pure Go. Set `CGO_ENABLED=1` explicitly for a
 native library that calls back only on the original thread. A blocking C
