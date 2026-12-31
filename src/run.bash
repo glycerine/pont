@@ -32,6 +32,13 @@ if [ ! -f ../bin/go ]; then
 fi
 
 export GOENV=off
+# The go command fills in CGO_ENABLED before starting dist. Preserve
+# whether the caller opted out of testing native callbacks.
+if [[ -z ${CGO_ENABLED:-} ]]; then
+	export GO_TEST_PONT_CGO=1
+else
+	unset GO_TEST_PONT_CGO
+fi
 eval $(../bin/go tool dist env)
 
 unset CDPATH	# in case user has it set

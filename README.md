@@ -6,6 +6,11 @@ On `pont_only1thread`, Pont always uses one OS thread. Rebuild with
 walks through schedule exploration, learning policies and replay on Linux/amd64.
 See [fork exploration](EXPLORE.md) for the design and measurements.
 
+Linux builds default to pure Go. Set `CGO_ENABLED=1` explicitly for a
+native library that calls back only on the original thread. A blocking C
+call stalls the whole process. Callbacks from foreign threads can crash
+the process. Fork exploration requires `CGO_ENABLED=0`.
+
 * News 2026 December 27: rebased Pont onto go1.28rc1. 
 
 We updated the version described in the docs below to go1.28rc1

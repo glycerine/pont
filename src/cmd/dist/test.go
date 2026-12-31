@@ -1040,6 +1040,21 @@ func (t *tester) registerTests() {
 			})
 	}
 
+	// Also exercise the supported native calls in a default Linux
+	// build. Honor an explicit CGO_ENABLED=0 and avoid cross-compiling.
+	if !t.cgoEnabled && os.Getenv("GO_TEST_PONT_CGO") == "1" && goos == "linux" && goos == gohostos && goarch == gohostarch {
+		// go tool supplies CC even when this build defaults to pure Go.
+		cc, _, _ := strings.Cut(os.Getenv("CC"), " ")
+		if _, err := exec.LookPath(cc); err == nil {
+			t.registerTest("Pont same-thread cgo calls and callbacks", &goTest{
+				variant:  "onethread_cgo",
+				env:      []string{"CGO_ENABLED=1"},
+				pkg:      "runtime",
+				runTests: "^TestOnethread(CgoMalloc|CallbackPanic|LockIsolation)$",
+			})
+		}
+	}
+
 	// Stub out following test on alpine until 54354 resolved.
 	builderName := os.Getenv("GO_BUILDER_NAME")
 	disablePIE := strings.HasSuffix(builderName, "-alpine")

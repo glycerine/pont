@@ -67,7 +67,14 @@ func mkbuildcfg(file string) {
 	fmt.Fprintf(&buf, "const defaultGOOS = runtime.GOOS\n")
 	fmt.Fprintf(&buf, "const defaultGOARCH = runtime.GOARCH\n")
 	fmt.Fprintf(&buf, "const DefaultGOFIPS140 = `%s`\n", gofips140)
-	fmt.Fprintf(&buf, "const DefaultCGO_ENABLED = %s\n", quote(os.Getenv("CGO_ENABLED")))
+	// The presence of a C compiler does not make foreign threads safe
+	// for Pont. Default to pure Go on Linux and leave cgo opt-in for
+	// libraries that only call back on the original thread.
+	cgo := os.Getenv("CGO_ENABLED")
+	if goos == "linux" && cgo == "" {
+		cgo = "0"
+	}
+	fmt.Fprintf(&buf, "const DefaultCGO_ENABLED = %s\n", quote(cgo))
 
 	writefile(buf.String(), file, writeSkipSame)
 }

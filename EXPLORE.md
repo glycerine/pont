@@ -305,6 +305,18 @@ It cannot establish a preferred policy or universal quantum.
 
 ### Broader runtime qualification
 
+Run `(cd src && ./all.bash)` on Linux with `CGO_ENABLED` unset to test
+the default pure Go toolchain. When a host C compiler is available, dist
+also runs `runtime:onethread_cgo` for native allocation, same-thread panic
+recovery and thread-lock isolation. Setting `CGO_ENABLED=0` explicitly
+omits this additional check.
+
+The full upstream `CGO_ENABLED=1` suite is incompatible with this runtime.
+For example, `TestTraceCgoCallback` calls Go from a newly created pthread
+and the cgo test package starts a foreign callback during initialization.
+The terminal reads in `TestCopyFromTTY` and `TestSpliceFile` can also block
+the only thread while a writer is waiting to run.
+
 The unchanged cancellation race in `context` and the upstream preemption,
 GC fairness, post-syscall and stop-the-world tests now pass. The compute
 squeeze and buffered receive tests each passed 100 repetitions and 10
