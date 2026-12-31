@@ -1,7 +1,8 @@
 # Project Ogilvie : like free Antithesis for Gophers
 
 ![image](ogilvie_gophers_can_fork.png)
-caption: "The Gopher in Ogilvie tartan at a fork in the road. Some take the high road, some take the low". The Go Gopher was originated by [Renee French][rf], and is licensed under the [Creative Commons 4.0 Attribution license][cc4-by].*
+The Gopher in Ogilvie tartan at a fork in the road. Some take the high road, some take the low road.
+One will be in Scotland afore ye.
 
 Project Ogilvie is a determinator and guided fuzzer for Go, based on a custom single-threaded
 Go runtime heavily modified from the original in order to make its execution deterministic 
