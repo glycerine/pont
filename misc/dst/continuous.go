@@ -15,7 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Pont reports one CPU to the single-threaded runtime. The runner can
+// Ogilvie reports one CPU to the single-threaded runtime. The runner can
 // use every CPU in its Linux affinity mask by launching separate processes.
 func availableWorkers(jobs int) int {
 	set := unix.NewCPUSet(65536)

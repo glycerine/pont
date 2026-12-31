@@ -4,7 +4,7 @@
 
 //go:build amd64 || arm64
 
-// Package explore branches a seeded Pont simulation at an explicit checkpoint.
+// Package explore branches a seeded Ogilvie simulation at an explicit checkpoint.
 // Experimental, Linux/amd64 and Linux/arm64 only. Use pure Go, simulated I/O, no signal
 // handlers, profiling, shared mappings or other external side effects.
 // The caller must join all branch work before returning from the callback.

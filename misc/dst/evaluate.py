@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the held-out workload matrix with a local Pont build and Tube checkout."""
+"""Run the held-out workload matrix with a local Ogilvie build and Tube checkout."""
 import argparse
 import json
 import os

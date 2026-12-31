@@ -66,7 +66,7 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 		return errors.New("-jobs, -workers and -resume apply to campaigns only")
 	}
 	if binary == "" {
-		return errors.New("supply -bin with a Pont test executable")
+		return errors.New("supply -bin with a test executable built with Ogilvie")
 	}
 	if budget < 1 || budget > 100000 {
 		return errors.New("-trials must be between 1 and 100000")
@@ -371,7 +371,7 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 		return runErr
 	}
 	if _, err = os.Stat(dir + "/done"); err != nil {
-		return errors.New("test did not complete exploration: rebuild the test binary with the current Pont go test -c")
+		return errors.New("test did not complete exploration: rebuild the test binary with Ogilvie's go test -c")
 	}
 	if op == "record" {
 		b, err := os.ReadFile(dir + "/record")
@@ -408,7 +408,7 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 		if quanta, _ := explore.ParseQuanta(options.quanta); len(quanta) > 0 {
 			var report struct{ Quanta []struct{ Quantum uint32 } }
 			if json.Unmarshal(stats, &report) != nil || len(report.Quanta) != len(quanta) {
-				return errors.New("missing quantum statistics: rebuild the workload with this version of Pont")
+				return errors.New("missing quantum statistics: rebuild the workload with this version of Ogilvie")
 			}
 			for i, q := range quanta {
 				if report.Quanta[i].Quantum != q {
@@ -422,7 +422,7 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 				Rotation   string
 			}
 			if json.Unmarshal(stats, &applied) != nil || applied.MaxSqueeze != options.maxSqueeze || options.rotation != "" && applied.Rotation != options.rotation {
-				return errors.New("workload did not apply scheduling options: rebuild the test executable with current Pont")
+				return errors.New("workload did not apply scheduling options: rebuild the test executable with Ogilvie")
 			}
 		}
 		result.Stats = stats
@@ -461,13 +461,13 @@ func (options *campaignOptions) listTests(binary, pattern string, seed uint64, t
 	_, body, found := strings.Cut(string(out), "PONT_TESTS_V1\n")
 	body, trailer, done := strings.Cut(body, "PONT_TESTS_END\n")
 	if !found || !done {
-		return nil, errors.New("test binary lacks automatic exploration: rebuild it with the current Pont go test -c")
+		return nil, errors.New("test binary lacks automatic exploration: rebuild it with Ogilvie's go test -c")
 	}
 	if body == "" {
 		return nil, fmt.Errorf("no top-level tests match -run %q", pattern)
 	}
 	if (options.policy == "auto" || options.policy == "linucb") && !strings.HasPrefix(trailer, "PONT_AUTO_POLICY_V1\n") {
-		return nil, fmt.Errorf("test binary lacks -policy %s: rebuild it with the current Pont go test -c", options.policy)
+		return nil, fmt.Errorf("test binary lacks -policy %s: rebuild it with Ogilvie's go test -c", options.policy)
 	}
 	names := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
 	options.jobs = min(options.jobs, len(names))
@@ -480,10 +480,10 @@ func (options *campaignOptions) listTests(binary, pattern string, seed uint64, t
 		}
 	}
 	if options.workers > 1 && !strings.Contains(trailer, "\nPONT_WORKERS_V1\n") {
-		return nil, errors.New("test binary lacks -workers: rebuild it with the current Pont go test -c")
+		return nil, errors.New("test binary lacks -workers: rebuild it with Ogilvie's go test -c")
 	}
 	if options.workers > 1 && (options.autoCheckpoints || options.checkpointKiB > 0) && !strings.Contains(trailer, "\nPONT_POOL_PROMOTION_V1\n") {
-		return nil, errors.New("test binary lacks parallel promotion: rebuild it with the current Pont go test -c")
+		return nil, errors.New("test binary lacks parallel promotion: rebuild it with Ogilvie's go test -c")
 	}
 	for _, name := range names {
 		if !validTest.MatchString(name) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare historical protocol failures with their adjacent fixes on Linux Pont."""
+"""Compare historical protocol failures with their adjacent fixes on Ogilvie on Linux."""
 
 import argparse
 import json

@@ -1,7 +1,7 @@
 # Copyright 2026 The Pont Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license.
 
-"""Run the compiled Pont runtime test binary across 256 startup seeds."""
+"""Run the compiled Ogilvie runtime test binary across 256 startup seeds."""
 
 import os
 import subprocess

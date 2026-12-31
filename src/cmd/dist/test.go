@@ -530,7 +530,7 @@ func (opts *goTest) buildArgs(t *tester) (build, run, pkgs, testFlags []string, 
 	skip := opts.skip
 	if !t.compileOnly && !opts.compileOnly() {
 		if excluded := pontTestExclusions(opts.pkg); excluded != "" {
-			errprintf("Pont single-thread exclusions for %s: %s\n", opts.pkg, excluded)
+			errprintf("Ogilvie single-thread exclusions for %s: %s\n", opts.pkg, excluded)
 			if skip != "" {
 				skip += "|"
 			}
@@ -576,7 +576,7 @@ func (opts *goTest) buildArgs(t *tester) (build, run, pkgs, testFlags []string, 
 
 	runOnHost := opts.runOnHost && (goarch != gohostarch || goos != gohostos)
 	// The Wasm linker tests default to linking a WASI executable even
-	// on non-Wasm hosts. Tell them which target Pont actually builds.
+	// on non-Wasm hosts. Tell them which target Ogilvie actually builds.
 	passTarget := runOnHost || opts.pkg == "cmd/internal/testwasm"
 	needTestFlags := len(opts.testFlags) > 0 || passTarget
 	if needTestFlags {
@@ -659,7 +659,7 @@ func pontTestExclusions(pkg string) string {
 	case "runtime":
 		// Multiple real threads, replacement after locked exit, concurrent
 		// nonpreemptible readers, or a profiler reader in a blocking
-		// syscall (Pont parks that reader cooperatively).
+		// syscall (Ogilvie parks that reader cooperatively).
 		return "^Test(CrashDumpsAllThreads|LockOSThreadExit|LockOSThreadAvoidsStatePropagation|ProfBufWakeup|ParallelRWMutexReaders)$"
 	case "os":
 		// A goroutine must run while another blocks the thread in a
@@ -714,7 +714,7 @@ func (t *tester) registerStdTest(pkg string) {
 		}
 		// Dist can build and run independent test binaries concurrently.
 		// Each child still runs on one OS thread. Bound the number of
-		// processes independently of Pont's fixed GOMAXPROCS.
+		// processes independently of Ogilvie's fixed GOMAXPROCS.
 		gt.parallel = 8
 		// A shared -skip could mask unrelated tests in another package.
 		// Split out packages with their own flags, keeping the rest batched.
@@ -1049,7 +1049,7 @@ func (t *tester) registerTests() {
 		// go tool supplies CC even when this build defaults to pure Go.
 		cc, _, _ := strings.Cut(os.Getenv("CC"), " ")
 		if _, err := exec.LookPath(cc); err == nil {
-			t.registerTest("Pont same-thread cgo calls and callbacks", &goTest{
+			t.registerTest("Ogilvie same-thread cgo calls and callbacks", &goTest{
 				variant:  "onethread_cgo",
 				env:      []string{"CGO_ENABLED=1"},
 				pkg:      "runtime",
@@ -1770,7 +1770,7 @@ func (t *tester) runPending(nextTest *distTest) {
 // internal/testenv.HasParallelism, which can't be used here
 // because cmd/dist can not import internal packages during bootstrap.
 func (t *tester) hasParallelism() bool {
-	return false // Pont has exactly one P and one OS thread.
+	return false // Ogilvie has exactly one P and one OS thread.
 }
 
 func (t *tester) raceDetectorSupported() bool {

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"cmd/internal/archive"
 	"fmt"
+	"internal/buildcfg"
 	"io"
 	"os"
 	"os/exec"
@@ -187,8 +188,7 @@ func (b *Builder) toolID(name string) string {
 		if len(f) < 3 || f[0] != name && path != VetTool || f[1] != "version" || strings.Contains(f[2], "devel") && !strings.HasPrefix(f[len(f)-1], "buildID=") {
 			base.Fatalf("go: parsing buildID from %s -V=full: unexpected output:\n\t%s", desc, line)
 		}
-		if strings.Contains(f[2], "devel") || (strings.Contains(f[2], "-pont-") && strings.HasPrefix(f[len(f)-1], "buildID=")) {
-			// Development and Pont builds can change under a fixed version.
+		if buildcfg.ToolVersionNeedsBuildID(f[2]) && strings.HasPrefix(f[len(f)-1], "buildID=") {
 			// Use only the content ID so equivalent tools share cache entries.
 			id := f[len(f)-1]
 			if id == "buildID=" {

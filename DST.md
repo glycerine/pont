@@ -13,7 +13,7 @@ The experiment results and original design discussion provide background.
 Run `dst -bin package.test campaign` to explore all the tests until
 Ctrl-C or SIGTERM. [The user guide](DST_USER_GUIDE.md#run-continuously-or-set-a-stopping-point)
 explains finite runs and replay. The [runner](misc/dst/continuous.go)
-uses Linux CPU affinity because the Pont runtime reports one CPU.
+uses Linux CPU affinity because the Ogilvie runtime reports one CPU.
 Automatic width divides available CPUs among simultaneous test jobs,
 subject to 64 workers per test and 256 overall. The default is one job.
 
@@ -512,7 +512,7 @@ Run standard-library tests from the physical `$GOROOT/src` directory so
 that their module defaults match this toolchain. The release script
 checks the single-thread and simulation runtime tests, signals, processor
 and scheduler metrics, subprocess behavior, dependency boundaries, PIE
-builds, synctest, explorer tests and the external runner module. Pont's
+builds, synctest, explorer tests and the external runner module. Ogilvie's
 test environment reports that multiple OS threads are unavailable.
 The thread exhaustion helper checks completion on one thread. The direct
 thread creation test requires the single-thread runtime to reject the
@@ -521,7 +521,7 @@ need a second running thread and periodic GC that requires sysmon are
 outside this configuration.
 
 The broader test run exposed a lock count left on the single shared M
-after a goroutine yielded or exited. Pont now saves both logical nesting
+after a goroutine yielded or exited. Ogilvie now saves both logical nesting
 counts with each suspended goroutine and clears them on recycling.
 Direct coroutine transfers keep the donated counts. Isolation, nesting
 and iterator tests passed 1,000 repetitions each. This adds eight bytes
@@ -759,7 +759,7 @@ them, keep `golang.org/x/sys` aligned with `src/go.mod`, then run
 `go mod tidy` and `go mod vendor` in `misc/dst`. Run
 `go test -short cmd/internal/moddeps` from `src` to check the tree.
 
-Build the runner and test executable with this branch of Pont on Linux/amd64
+Build the runner and test executable with Ogilvie on Linux/amd64
 or Linux/arm64.
 The runner uses the test binary's Go matcher for `-run`, including
 slash-separated subtest filters. Omit the flag to select every compiled
@@ -784,7 +784,7 @@ executable digest, failure signature and optional original finding ID.
 Export returns the bytes stored in YogaDB. Archive extraction preserves
 the original compressed bytes too. Keep the workload executable for replay.
 
-From the Pont root, the following runs the planted three-decision failure.
+From the Ogilvie root, the following runs the planted three-decision failure.
 
 ```sh
 export GOROOT="$(pwd -P)" CGO_ENABLED=0
@@ -839,7 +839,7 @@ after each of three writes, and reports the leader transitions.
 The two-failover worker has a 30-second deadline to allow for ARM64
 system emulation. The default worker deadline remains ten seconds.
 
-PONT2 archives bind the executable SHA-256, Pont version, runtime settings,
+PONT2 archives bind the executable SHA-256, Ogilvie version, runtime settings,
 seed and setup digest. Replay checks the interleaved decisions while the
 worker runs and reports the first mismatch. Linux pidfd supervision enforces
 a wall-clock deadline and records timeouts, wait status, panic location,
@@ -859,7 +859,7 @@ calling stack and address space. Supervision uses `ppoll` on the pidfd
 and control socket. The shared mailbox check rounds to the kernel page size.
 
 To test an arm64 build from an amd64 checkout, run these commands from
-the repository root after building Pont.
+the repository root after building Ogilvie.
 
 ```sh
 out=$(mktemp -d)
@@ -928,7 +928,7 @@ after healing. This tests election and replication progress. It does
 not establish safety between observations or cover client writes,
 crashes, durable recovery or arbitrary partitions.
 
-From the Pont root, set RPC25519 to a local checkout and run
+From the Ogilvie root, set RPC25519 to a local checkout and run
 
 ```sh
 export GOROOT="$PWD" CGO_ENABLED=0
@@ -1171,7 +1171,7 @@ and non-atomic counters are excluded. The regular Go test coverage report
 only sees the controller. The probe checks worker coverage separately.
 
 Run the optional [Tube probe](misc/dsim/tubeprobe/tube_test.go) from the
-Pont root with a local rpc25519 checkout. Set RPC25519 to its directory.
+Ogilvie root with a local rpc25519 checkout. Set RPC25519 to its directory.
 
 ```sh
 export GOROOT="$PWD" CGO_ENABLED=0
@@ -1789,7 +1789,7 @@ The four-worker run under full-system Linux/arm64 emulation also resumed
 
 Blind independent sampling would average one billion complete runs.
 Saving each success would average 3,000 individual stage attempts with
-replacement. Pont can already repeat a known plan and enumerate siblings.
+replacement. Ogilvie can already repeat a known plan and enumerate siblings.
 The change in first failure trial here came from prioritizing continuations.
 The live snapshot saves repeated execution. With cheap gates, the 24-worker
 search took about 0.74 s with retention and 0.72 s with immediate eviction.
@@ -1944,7 +1944,7 @@ bugs that serial execution found. Across all 768 campaigns, the serial
 run took 24.61 seconds and the bounded run took 12.17 seconds. Doubling
 the budget to 48 trials took 22.25 seconds and found more bugs of both
 depths than the serial run. These are single timings for the synthetic
-fixture. To reproduce the current comparison, run from the Pont checkout
+fixture. To reproduce the current comparison, run from the Ogilvie checkout
 with the built toolchain.
 
 ```bash

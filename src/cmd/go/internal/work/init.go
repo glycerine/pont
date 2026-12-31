@@ -180,18 +180,18 @@ func checkPontLink() {
 	case "linux/amd64", "linux/arm64", "linux/riscv64",
 		"darwin/amd64", "darwin/arm64":
 	default:
-		base.Fatalf("go: Pont single-thread mode is not supported on %s/%s", cfg.Goos, cfg.Goarch)
+		base.Fatalf("go: Ogilvie single-thread mode is not supported on %s/%s", cfg.Goos, cfg.Goarch)
 	}
 	if cfg.BuildRace || cfg.BuildMSan || cfg.BuildASan {
-		base.Fatalf("go: Pont single-thread mode is incompatible with -race, -msan, and -asan")
+		base.Fatalf("go: Ogilvie single-thread mode is incompatible with -race, -msan, and -asan")
 	}
 	if cfg.BuildLinkshared {
-		base.Fatalf("go: Pont single-thread mode is incompatible with -linkshared")
+		base.Fatalf("go: Ogilvie single-thread mode is incompatible with -linkshared")
 	}
 	switch cfg.BuildBuildmode {
 	case "default", "exe", "pie", "archive":
 	default:
-		base.Fatalf("go: Pont single-thread mode is incompatible with -buildmode=%s", cfg.BuildBuildmode)
+		base.Fatalf("go: Ogilvie single-thread mode is incompatible with -buildmode=%s", cfg.BuildBuildmode)
 	}
 }
 

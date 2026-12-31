@@ -14,7 +14,7 @@ import (
 var probing bool
 var errExplicit = errors.New("explore: test supplies its own checkpoint")
 
-// ControlTest is the entry point for the Pont test harness. The callback
+// ControlTest is the entry point for the Ogilvie test harness. The callback
 // runs the complete testing lifecycle for one top-level test, including
 // subtests, parallel barriers and cleanups. It returns false on test failure.
 // Explicit workloads retain their own setup, assertions and checkpoints.

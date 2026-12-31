@@ -1,7 +1,7 @@
 // Copyright 2026 The Pont Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license.
 
-// Command dst explores Pont test schedules and manages the local bug corpus.
+// Command dst explores Ogilvie test schedules and manages the local bug corpus.
 package main
 
 import (

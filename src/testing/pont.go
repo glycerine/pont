@@ -11,7 +11,7 @@ import (
 )
 
 // The implementation lives in testdeps to avoid importing the explorer
-// into testing. Non-Pont test drivers need not implement this interface.
+// into testing. Other test drivers need not implement this interface.
 type pontTestDeps interface {
 	ExploreTest(string, func() (ok, skipped bool)) (bool, error)
 }

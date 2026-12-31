@@ -1,6 +1,6 @@
-# Finding concurrency bugs with Pont and `dst`
+# Finding concurrency bugs with Ogilvie and `dst`
 
-Pont’s `dst` command uses an Antithesis-style testing loop with schedule exploration,
+Ogilvie’s `dst` command uses an Antithesis-style testing loop with schedule exploration,
 property checks and reinforcement learning. It can run the same
 simulation thousands of times from a live checkpoint.
 It changes the order of runnable goroutines, ready select cases and tied
@@ -28,7 +28,7 @@ installation and run `(cd src && ./make.bash)` from the repository root.
 
 ## Explore an existing test suite
 
-If you already have a current Pont test executable, start with
+If you already have a current Ogilvie test executable, start with
 
 ```bash
 dst -bin tube.test campaign
@@ -45,12 +45,12 @@ coverage flags. Use atomic coverage for a deeper search. It
 can reveal a rare branch even when that branch makes exactly the same
 number of scheduling decisions as the common path.
 
-Build the runner and the test executable with the same current Pont
+Build the runner and the test executable with the same current Ogilvie
 checkout. Rebuild both when upgrading. The test executable contains the
 learning and checkpoint code. Rebuild an older test executable to
 enable automatic parallelism and promotion. Keep the old executable if
 you still need it for replay.
-For example, from the Pont repository root, using the Tube package's
+For example, from the Ogilvie repository root, using the Tube package's
 `synctest` build tag for its simulated environment, run
 
 ```bash
@@ -244,13 +244,13 @@ Suppose a bug needs three independent events in order, each with a
 one-in-a-thousand chance. A blind run has a one-in-a-billion chance of
 reaching the bug. If each success can be saved, independent retries
 average 1,000 attempts per stage, or 3,000 **stage attempts** in total.
-This is an expectation. Pont can also enumerate alternatives without
+This is an expectation. Ogilvie can also enumerate alternatives without
 replacement, so the exact counts depend on the search.
 
 Start with the [ordinary three-gate test](misc/dst/test_vectors/unmarked/gates_test.go).
 Each stage uses a select with 1,000 ready cases. Only one case opens
 the next gate. The test has no SDK calls. It fails with `t.Error` after
-all three gates open. From the Pont checkout, run
+all three gates open. From the Ogilvie checkout, run
 
 ```bash
 export GOROOT="$(pwd -P)" CGO_ENABLED=0 GO111MODULE=on
@@ -436,7 +436,7 @@ settings, so use a new journal when increasing it.
 
 ## 1. Find your first bug
 
-Start in the Pont repository root. Use Bash and Python 3. The runner is a
+Start in the Ogilvie repository root. Use Bash and Python 3. The runner is a
 separate module with vendored Greenpack and YogaDB dependencies, so this
 example builds offline. Keep the working directory and executable until
 you have finished replaying your findings.
@@ -567,7 +567,7 @@ reports and archives. When it returns `handled=true`, finish parent
 cleanup and return. In a normal `go test` run it returns `false, nil`,
 leaving you free to run your ordinary checks.
 
-Put the test in a package you can build with Pont. The runner starts the
+Put the test in a package you can build with Ogilvie. The runner starts the
 compiled test in a new temporary directory with `GO_DSIM_SEED` set.
 Read that seed and initialize the simulation before constructing state.
 Use one `synctest` bubble and a stable setup identifier. The following
@@ -717,7 +717,7 @@ consumes the event buffer and weakens the signal. Repeated calls also
 occupy trace space. Only the first occurrence of a coverage name or
 compiler block in a test visit contributes novelty.
 
-For compiler coverage, build with the current Pont toolchain. From the
+For compiler coverage, build with the current Ogilvie toolchain. From the
 package directory, a typical command is
 
 ```bash
@@ -1322,12 +1322,12 @@ Include existing mappings when setting a limit yourself.
 
 `Freeze` forces garbage collection before the checkpoint fork, including
 when replaying. Two fresh processes can still have different live objects
-in the test harness. Inside a forked worker, Pont therefore schedules
+in the test harness. Inside a forked worker, Ogilvie therefore schedules
 automatic collections by the amount of allocation work since the
 checkpoint. The normal Go heap growth percentage continues to apply
 outside exploration.
 
-Within each dispatch of an application goroutine, Pont rounds the sum
+Within each dispatch of an application goroutine, Ogilvie rounds the sum
 of requested bytes up to 4 KiB units. With `GOGC=100` the interval starts
 at 32 MiB of charges. For large buffers it grows to eight times the
 largest individual request, rounded in those units, up to 256 MiB.
@@ -1446,8 +1446,8 @@ budget.
 
 ### Reproduce the workload comparisons
 
-The optional experiments use Python 3.12 or newer, a built Pont checkout,
-the external repositories and their Go dependencies. Run from Pont's
+The optional experiments use Python 3.12 or newer, a built Ogilvie checkout,
+the external repositories and their Go dependencies. Run from Ogilvie's
 root. Set the repository paths to your local checkouts.
 
 ```bash
@@ -1520,7 +1520,7 @@ PY
 | Only one trial | Check for an eligible runnable pair, an immediately contested select, a tied virtual deadline or a `Buggify` call after `Freeze` |
 | Few reuses | Check the memory and process budgets, prefix cost and whether the candidate changes anything before the boundary |
 | More IDs than signatures | Different paths can violate the same property. Reduce and compare signatures and events |
-| Replay rejected before execution | Restore the exact test executable, seed, setup, Pont version, `GODEBUG`, `GOGC`, `GOMEMLIMIT`, `GOMAXPROCS` and other deterministic inputs |
+| Replay rejected before execution | Restore the exact test executable, seed, setup, Ogilvie version, `GODEBUG`, `GOGC`, `GOMEMLIMIT`, `GOMAXPROCS` and other deterministic inputs |
 | Replay divergence | Inspect the first differing decision or report element. Check map inputs, external I/O, changing configuration and uncontrolled randomness |
 | Buffer exhausted | Shorten the branch, narrow compiler coverage or reduce repeated events. The mailbox permits 1,048,576 scheduler words, 1,048,576 choice words and a 256 KiB worker report |
 | Worker timeout or crash | Check the raw status, timeout marker and panic location. A crash can lose buffered events. Replay before classifying the finding |

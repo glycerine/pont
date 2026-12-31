@@ -47,6 +47,14 @@ var (
 	Version = version
 )
 
+// ToolVersionNeedsBuildID reports whether a tool can change without a
+// version bump. Keep -V=full and cmd/go's cache key in agreement, including
+// when a wrapper selects an older Pont tool.
+func ToolVersionNeedsBuildID(v string) bool {
+	return strings.Contains(v, "devel") || strings.HasSuffix(v, "-ogilvie") ||
+		strings.Contains(v, "-ogilvie-") || strings.Contains(v, "-pont-")
+}
+
 // Error is one of the errors found (if any) in the build configuration.
 var Error error
 
