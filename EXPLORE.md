@@ -446,11 +446,11 @@ cd misc/pontexplore
 go build -o /tmp/pontexplore .
 go test -c -o /tmp/ordering.test ./demo
 p=/tmp/pontexplore
-"$p" -db ./bugs.db -bin /tmp/ordering.test -test TestOrdering -trials 128 campaign
+"$p" -db ./bugs.db -bin /tmp/ordering.test -run TestOrdering -trials 128 campaign
 "$p" -db ./bugs.db list
 # Set id to an ID in the JSON output.
-"$p" -db ./bugs.db -bin /tmp/ordering.test -test TestOrdering replay "$id"
-"$p" -db ./bugs.db -bin /tmp/ordering.test -test TestOrdering reduce "$id"
+"$p" -db ./bugs.db -bin /tmp/ordering.test -run TestOrdering replay "$id"
+"$p" -db ./bugs.db -bin /tmp/ordering.test -run TestOrdering reduce "$id"
 "$p" -db ./bugs.db inspect "$id"
 "$p" -db ./bugs.db export "$id" finding.greenpack
 sha256sum finding.greenpack

@@ -80,7 +80,7 @@ def main():
                 # Rotate execution order to distribute host load across policies.
                 shift = seed % len(policies)
                 for mode in policies[shift:] + policies[:shift]:
-                    command = runner + ["-bin", output / binary, "-test", test,
+                    command = runner + ["-bin", output / binary, "-run", test,
                                         "-timeout", "60s", "-seed", str(seed)]
                     log = output / f"{test}-{seed}-{mode}.log"
                     report = log.with_suffix(".json")

@@ -30,7 +30,7 @@ func (c *Checkpoint) Control(seed uint64, setup string) (handled bool, err error
 		return true, errors.New("explore: invalid trial budget")
 	}
 	write := func(name string, r Result) error {
-		b, err := (Archive{Seed: seed, Setup: setup, Result: r}).MarshalBinary()
+		b, err := (Archive{Seed: seed, Setup: setup, Test: os.Getenv("PONT_TEST"), Run: os.Getenv("PONT_RUN"), Result: r}).MarshalBinary()
 		if err != nil {
 			return err
 		}
@@ -72,6 +72,9 @@ func (c *Checkpoint) Control(seed uint64, setup string) (handled bool, err error
 		}
 		if err = a.UnmarshalBinary(b); err != nil {
 			return true, err
+		}
+		if a.Test != "" && (a.Test != os.Getenv("PONT_TEST") || a.Run != os.Getenv("PONT_RUN")) {
+			return true, errors.New("explore: archive belongs to another test")
 		}
 		if err = a.Validate(seed, setup); err != nil {
 			return true, err
@@ -208,6 +211,9 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 			p.overhead = max(1, elapsed-(c.box.finishNS-c.box.startNS))
 			stats.RootOverheadNS += p.overhead
 		}
+		if i != 0 && err == errExplicit {
+			return costStats{}, errors.New("explore: test switched to an explicit checkpoint after the baseline")
+		}
 		if err == errChoice {
 			stats.Unreachable++
 			current.stats.Unreachable++
@@ -227,6 +233,9 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		stats.ComputeYields += r.ComputeYields
 		stats.MinorFaults += r.MinorFaults
 		stats.PeakWorkerKiB = max(stats.PeakWorkerKiB, r.PeakKiB)
+		if slices.ContainsFunc(r.Events, func(e Event) bool { return e.Kind == "skip" }) {
+			stats.Skipped++
+		}
 		if r.Failed() {
 			current.stats.Failures++
 			if stats.FirstFailureTrial == 0 {

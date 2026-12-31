@@ -7,6 +7,13 @@
 package branch
 
 const (
+	// Long whole-test simulations can include minutes of virtual time.
+	// These arrays live in a demand-paged shared mapping. Each scheduler
+	// record has at least four words and needs one extra replay tag.
+	TraceWords  = 1 << 20
+	ChoiceWords = 1 << 20
+	ReplayWords = TraceWords + TraceWords/4 + ChoiceWords
+
 	DefaultQuantum = 65536 // compiler polls per scheduler dispatch
 	Select         = 1
 	Timer          = 2
@@ -24,7 +31,7 @@ type Buffer struct {
 	ComputeYields        uint64
 	PanicSite            uint64
 	Replay               Replay
-	Words                [65536]uint64
+	Words                [ChoiceWords]uint64
 	Used, Count, Applied int
 	Overrides            [32]Override
 	N                    int
@@ -68,7 +75,7 @@ const Schedule = 3
 // Replay is prepared by the controller. The hooks check the same stream
 // in chronological order, including the ordering of unlike decision kinds.
 type Replay struct {
-	Words               [2*65536 + 16384]uint64
+	Words               [ReplayWords]uint64
 	Size, Offset, Index int
 	Enabled, Diverged   bool
 }

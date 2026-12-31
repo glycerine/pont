@@ -41,7 +41,7 @@ go test -c -covermode=atomic -coverpkg=./demo -o "$work/cache.test" ./demo
 
 p="$work/pontexplore"
 db="$work/bugs"
-cache=(-db "$db" -bin "$work/cache.test" -test TestCacheRefresh)
+cache=(-db "$db" -bin "$work/cache.test" -run TestCacheRefresh)
 
 "$p" "${cache[@]}" -seed 42 -policy mixed -trials 64 \
   -report "$work/stats.json" campaign > "$work/ids.json"
@@ -321,7 +321,7 @@ binary. It needs a particular goroutine order, a select outcome and a
 timer outcome.
 
 ```bash
-"$p" -db "$db" -bin "$work/cache.test" -test TestOrdering \
+"$p" -db "$db" -bin "$work/cache.test" -run TestOrdering \
   -seed 42 -policy fifo -trials 128 -report "$work/ordering.json" campaign
 cat "$work/ordering.json"
 ```
@@ -351,7 +351,7 @@ is atomic, yet a reader can still observe a partial batch. The invariant allows 
 1,300. Neither loop calls the scheduler explicitly.
 
 ```bash
-batch=(-db "$db" -bin "$work/cache.test" -test TestBrokenBatch -seed 42)
+batch=(-db "$db" -bin "$work/cache.test" -run TestBrokenBatch -seed 42)
 for q in 0 1024 512; do
   "$p" "${batch[@]}" -quantum "$q" -policy mixed -trials 12 \
     -report "$work/batch-$q.json" campaign > "$work/batch-$q.ids"
@@ -375,7 +375,7 @@ count really reaches 1,300. Run a fresh campaign with the same settings
 to check the fix. Replay belongs to the original workload and binary.
 
 ```bash
-"$p" -db "$db" -bin "$work/cache.test" -test TestBatch -seed 42 \
+"$p" -db "$db" -bin "$work/cache.test" -run TestBatch -seed 42 \
   -quantum 1024 -policy mixed -trials 12 -report "$work/fixed.json" campaign
 cat "$work/fixed.json"
 ```
@@ -405,7 +405,7 @@ takes. Rebuild both the runner and the workload using the quick-start
 commands. Try the same partial-publication bug without specifying 1,024.
 
 ```bash
-"$p" -db "$db" -bin "$work/cache.test" -test TestBrokenBatch -seed 42 \
+"$p" -db "$db" -bin "$work/cache.test" -run TestBrokenBatch -seed 42 \
   -quanta auto -trials 12 -report "$work/learn.json" campaign > "$work/learn.ids"
 python3 - "$work/learn.json" <<'PY'
 import json, sys
@@ -684,7 +684,7 @@ sed '/cached = snapshot/i\        if snapshot != version { return }' \
   ./demo/cache.go > "$work/fixed/cache.go"
 go test -c -covermode=atomic -o "$work/fixed.test" \
   "$work/fixed/cache.go" "$work/fixed/workload_test.go"
-"$p" -db "$db" -bin "$work/fixed.test" -test TestCacheRefresh \
+"$p" -db "$db" -bin "$work/fixed.test" -run TestCacheRefresh \
   -seed 42 -policy mixed -fanout 6 -trials 64 -wall 15s -timeout 30s \
   -report "$work/fixed.json" campaign > "$work/fixed.ids"
 python3 - "$work/fixed.ids" "$work/fixed.json" <<'PY'

@@ -25,10 +25,10 @@ func main() {
 func run() (err error) {
 	db := flag.String("db", "pont-bugs", "YogaDB corpus directory")
 	binary := flag.String("bin", "", "workload test executable")
-	test := flag.String("test", "", "exact workload test name")
+	runPattern := flag.String("run", "", "go test -run regexp (default all for campaign and record, archived test for replay and reduce)")
 	seed := flag.Uint64("seed", 42, "workload seed")
-	budget := flag.Int("trials", 64, "trial budget")
-	timeout := flag.Duration("timeout", time.Minute, "whole workload deadline")
+	budget := flag.Int("trials", 64, "trial budget per test")
+	timeout := flag.Duration("timeout", time.Minute, "deadline per test")
 	var options campaignOptions
 	flag.IntVar(&options.quantum, "quantum", 0, "compiler polls per worker dispatch for record or campaign (zero uses workload default)")
 	flag.StringVar(&options.quanta, "quanta", "", "campaign dispatch budgets: auto or 2 to 16 comma-separated poll counts")
@@ -49,9 +49,9 @@ func run() (err error) {
 	defer func() { err = errors.Join(err, s.Close()) }()
 	switch {
 	case args[0] == "campaign" && len(args) == 1:
-		return options.runWorkload(s, args[0], *binary, *test, "", *seed, *budget, *timeout)
+		return options.runWorkload(s, args[0], *binary, *runPattern, "", *seed, *budget, *timeout)
 	case (args[0] == "record" || args[0] == "replay" || args[0] == "reduce") && len(args) == 2:
-		return options.runWorkload(s, args[0], *binary, *test, args[1], *seed, *budget, *timeout)
+		return options.runWorkload(s, args[0], *binary, *runPattern, args[1], *seed, *budget, *timeout)
 	case args[0] == "list" && len(args) == 1:
 		ids, err := s.IDs()
 		if err != nil {

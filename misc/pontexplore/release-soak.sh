@@ -56,17 +56,17 @@ while (( SECONDS-start < seconds )); do
  policies=(uniform coverage hints ucb mixed)
  mode=${policies[iteration % 5]}
  ./explore -test.shuffle="$seed" -test.timeout=90s
- ./runner -db corpus -bin ./demo -test TestOrdering -seed 42 -trials 128 campaign > ids.json
+ ./runner -db corpus -bin ./demo -run TestOrdering -seed 42 -trials 128 campaign > ids.json
  id=$(python3 -c 'import json; print(json.load(open("ids.json"))[0])')
- ./runner -db corpus -bin ./demo -test TestOrdering replay "$id"
- ./runner -db corpus -bin ./demo -test TestBrokenBatch -seed 42 -quanta auto -policy "$mode" -trials 12 campaign > batch-ids.json
+ ./runner -db corpus -bin ./demo -run TestOrdering replay "$id"
+ ./runner -db corpus -bin ./demo -run TestBrokenBatch -seed 42 -quanta auto -policy "$mode" -trials 12 campaign > batch-ids.json
  batch_id=$(python3 -c 'import json; print(json.load(open("batch-ids.json"))[0])')
- ./runner -db corpus -bin ./demo -test TestBrokenBatch replay "$batch_id"
- ./runner -db corpus -bin ./demo -test TestBatch -seed 42 -quanta auto -policy "$mode" -trials 12 campaign > fixed-batch-ids.json
+ ./runner -db corpus -bin ./demo -run TestBrokenBatch replay "$batch_id"
+ ./runner -db corpus -bin ./demo -run TestBatch -seed 42 -quanta auto -policy "$mode" -trials 12 campaign > fixed-batch-ids.json
  python3 -c 'import json, sys; sys.exit(json.load(open("fixed-batch-ids.json")) != [])'
  ./runner -db corpus export "$id" result.greenpack
  echo "$id  result.greenpack" | sha256sum --check
- ./runner -db corpus -bin ./rpc -test TestForkRPC -seed "$seed" -policy "$mode" -checkpoint-kib 65536 -trials 48 -fanout 6 -report rpc-stats.json campaign > rpc-ids.json
+ ./runner -db corpus -bin ./rpc -run TestForkRPC -seed "$seed" -policy "$mode" -checkpoint-kib 65536 -trials 48 -fanout 6 -report rpc-stats.json campaign > rpc-ids.json
  python3 - "$seed" "$mode" <<'PYTHON'
 import json, sys
 with open("rpc-stats.json") as report, open("rpc-ids.json") as ids:
@@ -79,12 +79,12 @@ with open("rpc.jsonl", "a") as ledger:
     print(json.dumps(stats), file=ledger)
 PYTHON
  for op in record replay; do
- ./runner -db corpus -bin ./rpc -test TestForkRPC -seed "$seed" "$op" rpc.pont
+ ./runner -db corpus -bin ./rpc -run TestForkRPC -seed "$seed" "$op" rpc.pont
  done
  if [[ -f tube ]]; then
  for name in TestCluster TestRecovery; do
  for op in record replay; do
- ./runner -db corpus -bin ./tube -test "$name" -seed "$seed" "$op" tube.pont
+ ./runner -db corpus -bin ./tube -run "$name" -seed "$seed" "$op" tube.pont
  done
  done
  fi

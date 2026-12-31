@@ -29,7 +29,7 @@ func encodeStream(r Result, dst []uint64) ([]uint64, error) {
 		return nil, fmt.Errorf("explore: malformed decision at stream word %d", len(dst))
 	}
 	t, q := r.Trace, r.Choices
-	if len(t) > 65536 || len(q) > 65536/(branch.Header+2) {
+	if len(t) > branch.TraceWords || len(q) > branch.ChoiceWords/(branch.Header+2) {
 		return bad()
 	}
 	cw := 0
@@ -38,7 +38,7 @@ func encodeStream(r Result, dst []uint64) ([]uint64, error) {
 			d := q[0]
 			n := len(d.Candidates)
 			cw += branch.Header + n
-			if cw > 65536 || n < 2 || d.Pick < 0 || d.Pick >= n || d.Kind != Select && d.Kind != Timer {
+			if cw > branch.ChoiceWords || n < 2 || d.Pick < 0 || d.Pick >= n || d.Kind != Select && d.Kind != Timer {
 				return bad()
 			}
 			dst = append(dst, uint64(d.Kind), uint64(pos), d.Site, d.Actor, uint64(d.Pick), uint64(n))

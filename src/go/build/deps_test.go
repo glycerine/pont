@@ -919,7 +919,7 @@ var depsRules = `
 	FMT, compress/gzip, crypto/sha256, encoding/json, math/rand/v2, internal/coverage/cfile
 	< testing/explore;
 
-	internal/coverage/cfile, internal/fuzz, internal/testlog, runtime/pprof, regexp
+	internal/coverage/cfile, internal/fuzz, internal/testlog, runtime/pprof, regexp, testing/explore
 	< testing/internal/testdeps;
 
 	# Test-only packages can have anything they want

@@ -25,6 +25,8 @@ type Archive struct {
 	Executable, SetupHash, Settings string
 	Seed                            uint64
 	Setup                           string
+	Test                            string `json:",omitempty"` // selected top-level Go test, if known
+	Run                             string `json:",omitempty"` // subtest filter, if any
 	Result                          Result
 }
 
@@ -134,7 +136,14 @@ func settings() string {
 	return s
 }
 func (a Archive) digest() string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d:%s", a.Seed, a.Setup))))
+	input := fmt.Sprintf("%d:%s", a.Seed, a.Setup)
+	if a.Test != "" {
+		input = fmt.Sprintf("test:%q:%s", a.Test, input)
+	}
+	if a.Run != "" {
+		input = fmt.Sprintf("run:%q:%s", a.Run, input)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
 }
 
 // Validate checks the caller's actual seed and canonical setup inputs

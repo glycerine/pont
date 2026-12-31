@@ -217,12 +217,12 @@ func TestOverflowRecovery(t *testing.T) {
 				}
 				switch kind {
 				case "trace":
-					for range 17000 {
+					for range len(worker.box.trace)/4 + 1 {
 						reordered()
 					}
 				case "choices":
 					a, b := make(chan int, 1), make(chan int, 1)
-					for range 8200 {
+					for range len(worker.box.choices.Words)/8 + 1 {
 						select {
 						case a <- 1:
 							<-a
@@ -231,14 +231,15 @@ func TestOverflowRecovery(t *testing.T) {
 						}
 					}
 				case "events":
-					Cover(string(make([]byte, 65536)))
+					Cover(string(make([]byte, len(worker.box.data))))
 				}
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			if _, err = c.Run(Action{0, 1}); err == nil || err.Error() != "explore: trace or event buffer exhausted" {
+			want := map[string]string{"trace": "scheduler trace", "choices": "select/timer choice", "events": "worker report"}
+			if _, err = c.Run(Action{0, 1}); err == nil || err.Error() != "explore: "+want[kind]+" buffer exhausted" {
 				t.Fatalf("overflow result: %v", err)
 			}
 			r, err := c.RunPlan(nil)

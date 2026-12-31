@@ -12,7 +12,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"testing/explore"
 	"time"
 
@@ -28,9 +30,15 @@ type campaignOptions struct {
 	wall           time.Duration
 }
 
-func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, input string, seed uint64, budget int, timeout time.Duration) error {
-	if binary == "" || test == "" || budget < 1 || budget > 100000 || timeout <= 0 {
-		return errors.New("supply -bin, -test, positive -timeout and -trials (1 to 100000)")
+func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, input string, seed uint64, budget int, timeout time.Duration) error {
+	if binary == "" {
+		return errors.New("supply -bin with a Pont test executable")
+	}
+	if budget < 1 || budget > 100000 {
+		return errors.New("-trials must be between 1 and 100000")
+	}
+	if timeout <= 0 {
+		return errors.New("-timeout must be positive")
 	}
 	if options.quantum < 0 || uint64(options.quantum) > 1<<32-1 {
 		return errors.New("-quantum must be between 0 and 4294967295")
@@ -68,6 +76,43 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 	if err != nil {
 		return err
 	}
+	result := testResult{IDs: []string{}, pattern: pattern}
+	if op == "campaign" || op == "record" {
+		names, err := listTests(binary, pattern, seed, timeout)
+		if err != nil {
+			return err
+		}
+		if len(names) != 1 {
+			return options.runSuite(s, op, binary, input, seed, budget, timeout, names, pattern)
+		}
+		result.Test = names[0]
+	}
+	if err := options.runTest(s, op, binary, input, seed, budget, timeout, &result); err != nil {
+		return err
+	}
+	if op == "campaign" {
+		if options.report != "" {
+			if err := writeOutput(options.report, append(result.Stats, '\n')); err != nil {
+				return err
+			}
+		} else {
+			fmt.Fprintln(os.Stderr, string(result.Stats))
+		}
+	}
+	return json.NewEncoder(os.Stdout).Encode(result.IDs)
+}
+
+type testResult struct {
+	pattern string
+	Test    string
+	IDs     []string
+	Stats   json.RawMessage `json:",omitempty"`
+	Error   string          `json:",omitempty"`
+}
+
+func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, seed uint64, budget int, timeout time.Duration, result *testResult) error {
+	test := result.Test
+	pattern := result.pattern
 	dir, err := os.MkdirTemp("", "pont-campaign-*")
 	if err != nil {
 		return err
@@ -82,6 +127,7 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 		}
 	}()
 	parent := ""
+	explicit := ""
 	if op == "replay" || op == "reduce" {
 		var b []byte
 		if len(input) == 64 {
@@ -105,6 +151,27 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 		if err = a.Inspect(b); err != nil {
 			return err
 		}
+		test = a.Test
+		if test == "" {
+			// Legacy archives were written by explicit workloads and do
+			// not identify their parent. Require one literal test name.
+			test = strings.TrimSuffix(strings.TrimPrefix(pattern, "^"), "$")
+			if !validTest.MatchString(test) {
+				return errors.New("archive predates test discovery, supply -run with its test name")
+			}
+		} else if pattern != "" {
+			names, err := listTests(binary, pattern, a.Seed, timeout)
+			if err != nil {
+				return err
+			}
+			if !slices.Contains(names, test) || strings.Contains(pattern, "/") && pattern != a.Run {
+				return fmt.Errorf("-run %q conflicts with archive for %s", pattern, test)
+			}
+		}
+		pattern = a.Run
+		if a.Setup != "go-test-v1/"+test {
+			explicit = "1"
+		}
 		seed = a.Seed
 		if err = os.WriteFile(dir+"/input", b, 0600); err != nil {
 			return err
@@ -112,13 +179,23 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binary, "-test.run=^"+regexp.QuoteMeta(test)+"$", "-test.timeout="+timeout.String())
+	// Top-level selection is already resolved. Keep a slash-separated
+	// pattern intact for testing's own subtest matcher and for replay.
+	if !strings.Contains(pattern, "/") {
+		pattern = ""
+	}
+	filter := pattern
+	if filter == "" {
+		filter = "^" + regexp.QuoteMeta(test) + "$"
+	}
+	cmd := exec.CommandContext(ctx, binary, "-test.run="+filter, "-test.timeout="+timeout.String())
 	cmd.Dir = dir
 	wall := ""
 	if options.wall > 0 {
 		wall = options.wall.String()
 	}
 	cmd.Env = append(os.Environ(),
+		"PONT_TEST="+test, "PONT_RUN="+pattern, "PONT_EXPLICIT="+explicit, "PONT_LIST_TESTS=0",
 		"PONT_CONTROL_DIR="+dir, "PONT_TRIALS="+strconv.Itoa(budget),
 		"PONT_OPERATION="+op, "GO_DSIM_SEED="+strconv.FormatUint(seed, 10),
 		"PONT_FANOUT="+strconv.Itoa(options.fanout), "PONT_POLICY="+options.policy, "PONT_CHECKPOINT_KIB="+strconv.FormatInt(options.checkpointKiB, 10),
@@ -130,7 +207,6 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 	if err != nil {
 		return err
 	}
-	ids := []string{}
 	for _, path := range files {
 		if filepath.Ext(path) == ".tmp" {
 			continue
@@ -143,13 +219,13 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 		if err != nil {
 			return err
 		}
-		ids = append(ids, id)
+		result.IDs = append(result.IDs, id)
 	}
 	if runErr != nil {
 		return errors.Join(ctx.Err(), runErr)
 	}
 	if _, err = os.Stat(dir + "/done"); err != nil {
-		return errors.New("workload did not complete a Control request")
+		return errors.New("test did not complete exploration: rebuild the test binary with the current Pont go test -c")
 	}
 	if op == "record" {
 		b, err := os.ReadFile(dir + "/record")
@@ -169,7 +245,7 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 			return errors.New("invalid campaign report")
 		}
 		// An older workload would silently ignore PONT_QUANTA.
-		if len(quanta) > 0 {
+		if quanta, _ := explore.ParseQuanta(options.quanta); len(quanta) > 0 {
 			var report struct{ Quanta []struct{ Quantum uint32 } }
 			if json.Unmarshal(stats, &report) != nil || len(report.Quanta) != len(quanta) {
 				return errors.New("missing quantum statistics: rebuild the workload with this version of Pont")
@@ -180,16 +256,82 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 				}
 			}
 		}
+		result.Stats = stats
+	}
+	success = true
+	return nil
+}
+
+var validTest = regexp.MustCompile(`^Test[\p{L}\p{Nd}_]*$`)
+
+func listTests(binary, pattern string, seed uint64, timeout time.Duration) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "-test.list=^Test", "-test.run="+pattern)
+	cmd.Env = append(os.Environ(), "PONT_LIST_TESTS=1", "PONT_CONTROL_DIR=", "GO_DSIM_SEED="+strconv.FormatUint(seed, 10))
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, errors.Join(ctx.Err(), err)
+	}
+	_, body, found := strings.Cut(string(out), "PONT_TESTS_V1\n")
+	body, _, done := strings.Cut(body, "PONT_TESTS_END\n")
+	if !found || !done {
+		return nil, errors.New("test binary lacks automatic exploration: rebuild it with the current Pont go test -c")
+	}
+	if body == "" {
+		return nil, fmt.Errorf("no top-level tests match -run %q", pattern)
+	}
+	names := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+	for _, name := range names {
+		if !validTest.MatchString(name) {
+			return nil, fmt.Errorf("unexpected test name %q", name)
+		}
+	}
+	return names, nil
+}
+
+// Each test has a fresh process, checkpoint, spool and independent budget.
+// Keep going after a harness error and return a nonzero status at the end.
+func (options campaignOptions) runSuite(s *bugs.Store, op, binary, input string, seed uint64, budget int, timeout time.Duration, names []string, pattern string) error {
+	if op == "record" {
+		if err := os.Mkdir(input, 0700); err != nil {
+			return fmt.Errorf("recording all tests requires a new directory: %w", err)
+		}
+	}
+	var results []testResult
+	ids := []string{}
+	var failures []error
+	for i, name := range names {
+		fmt.Fprintf(os.Stderr, "[%d/%d] %s\n", i+1, len(names), name)
+		path := input
+		if op == "record" {
+			path = filepath.Join(input, name+".pont")
+		}
+		r := testResult{Test: name, IDs: []string{}, pattern: pattern}
+		if err := options.runTest(s, op, binary, path, seed, budget, timeout, &r); err != nil {
+			r.Error = err.Error()
+			fmt.Fprintln(os.Stderr, err)
+			failures = append(failures, fmt.Errorf("%s: %w", name, err))
+		}
+		ids = append(ids, r.IDs...)
+		results = append(results, r)
+	}
+	if op == "campaign" {
+		data, err := json.Marshal(results)
+		if err != nil {
+			return err
+		}
 		if options.report != "" {
-			if err = writeOutput(options.report, append(stats, '\n')); err != nil {
+			if err := writeOutput(options.report, append(data, '\n')); err != nil {
 				return err
 			}
 		} else {
-			fmt.Fprintln(os.Stderr, string(stats))
+			fmt.Fprintln(os.Stderr, string(data))
 		}
 	}
-	success = true
-	return json.NewEncoder(os.Stdout).Encode(ids)
+	fmt.Fprintf(os.Stderr, "%d tests, %d findings, %d runner errors\n", len(names), len(ids), len(failures))
+	return errors.Join(json.NewEncoder(os.Stdout).Encode(ids), errors.Join(failures...))
 }
 
 // Publish the complete artifact atomically. A failed write must leave the

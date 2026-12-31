@@ -54,6 +54,7 @@ type Result struct {
 // Shared only for transport. The socket transfers exclusive ownership.
 // No Go pointers may be stored here.
 type mailbox struct {
+	explicit          bool
 	startNS, finishNS int64
 	boundaryCost      [256]struct {
 		ns       int64
@@ -72,8 +73,8 @@ type mailbox struct {
 	status      int32
 	errno       uintptr
 	used, size  int
-	trace       [65536]uint64
-	data        [65536]byte
+	trace       [branch.TraceWords]uint64
+	data        [256 << 10]byte
 }
 
 // Checkpoint is a frozen process. Use serially and always call Close.
@@ -92,10 +93,21 @@ func Freeze(fn func()) (*Checkpoint, error) { return FreezeWith(Limits{}, fn) }
 
 // FreezeWith takes a snapshot under explicit controller limits.
 func FreezeWith(l Limits, fn func()) (*Checkpoint, error) {
+	return freeze(l, 1<<30, fn)
+}
+
+func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
+	// An explicit workload owns its checkpoint. Abort the automatic
+	// probe before attempting a nested fork and return to the untouched
+	// test process to run its own setup and Control protocol.
+	if recording && probing {
+		worker.box.explicit = true
+		syscall.Exit(0)
+	}
 	if recording || fn == nil || !runtime.InSimulationMode() {
 		return nil, errors.New("explore: need a simulation and callback")
 	}
-	if err := l.check(); err != nil {
+	if err := l.check(growth); err != nil {
 		return nil, err
 	}
 	if err := checkResources(); err != nil {
@@ -395,8 +407,16 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 		}
 		return r, err
 	}
-	if b.used < 0 || b.size < 0 || x.Used < 0 {
-		return r, errors.New("explore: trace or event buffer exhausted")
+	if b.explicit {
+		return r, errExplicit
+	}
+	switch {
+	case b.used < 0:
+		return r, errors.New("explore: scheduler trace buffer exhausted")
+	case x.Used < 0:
+		return r, errors.New("explore: select/timer choice buffer exhausted")
+	case b.size < 0:
+		return r, errors.New("explore: worker report buffer exhausted")
 	}
 	if promote > 0 && !b.parked {
 		return r, errors.New("explore: promotion boundary not reached")

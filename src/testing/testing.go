@@ -2593,6 +2593,9 @@ func (m *M) Run() (code int) {
 	}
 
 	if *matchList != "" {
+		if m.pontList() {
+			return
+		}
 		listTests(m.deps.MatchString, m.tests, m.benchmarks, m.fuzzTargets, m.examples)
 		m.exitCode = 0
 		return
@@ -2626,6 +2629,9 @@ func (m *M) Run() (code int) {
 	// Workers start after this is done by their parent process, and they should
 	// not repeat this work.
 	if !*isFuzzWorker {
+		if m.pontTest() {
+			return
+		}
 		deadline := m.startAlarm()
 		haveExamples = len(m.examples) > 0
 		testRan, testOk := runTests(m.deps.ModulePath(), m.deps.ImportPath(), m.deps.MatchString, m.tests, deadline)

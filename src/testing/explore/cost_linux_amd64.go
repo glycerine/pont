@@ -20,6 +20,7 @@ type campaignTrial struct {
 }
 
 type costStats struct {
+	Skipped                                            int            `json:",omitempty"`
 	Quanta                                             []quantumStats `json:",omitempty"`
 	Quantum                                            uint32
 	ComputeYields                                      uint64

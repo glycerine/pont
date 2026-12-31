@@ -37,7 +37,7 @@ func pidfd(pid int) (int, syscall.Errno) {
 	return int(fd), e
 }
 
-func (l *Limits) check() error {
+func (l *Limits) check(growth uint64) error {
 	if l.Timeout == 0 {
 		l.Timeout = 10 * time.Second
 	}
@@ -62,7 +62,7 @@ func (l *Limits) check() error {
 	}
 	used := pages * uint64(os.Getpagesize())
 	if l.AddressSpace == 0 {
-		l.AddressSpace = used + (1 << 30)
+		l.AddressSpace = used + growth
 	}
 	var old syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_AS, &old); err != nil {
