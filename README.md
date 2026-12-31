@@ -13,7 +13,9 @@ test programs. [Gosimnet](https://github.com/glycerine/gosimnet) or an equivalen
 should be used to mock networking entirely in memory in a single process.
 Disk I/O should be simulated in memory. My RAFT implementation, [rpc_hybrid/tube, demonstrates how to write such tests](https://github.com/glycerine/rpc_hybrid/tree/master/tube).
 
-Similar to the RR debugger and the commercial [Antithesis](https://antithesis.com) DST offering, Ogilvie
+Similar to the [RR](https://rr-project.org/) debugger's 
+[Chaos Mode](https://robert.ocallahan.org/2016/02/introducing-rr-chaos-mode.html)
+ and the commercial [Antithesis](https://antithesis.com) DST offering, Ogilvie
 lets the user test Go projects under "squeeze" scheduling, to
 hunt for bugs that depend on rare goroutine schedules.
 
