@@ -20,6 +20,7 @@ import (
 )
 
 type campaignOptions struct {
+	fanout         int
 	policy, report string
 	checkpointKiB  int64
 	wall           time.Duration
@@ -29,11 +30,14 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 	if binary == "" || test == "" || budget < 1 || budget > 100000 || timeout <= 0 {
 		return errors.New("supply -bin, -test, positive -timeout and -trials (1 to 100000)")
 	}
+	if options.fanout < 0 || options.fanout > 100000 {
+		return errors.New("-fanout must be between 0 and 100000")
+	}
 	if options.checkpointKiB < 0 || options.wall < 0 || options.wall >= timeout {
 		return errors.New("checkpoint budget and wall duration must be nonnegative, with -wall below -timeout")
 	}
-	if op != "campaign" && (options.report != "" || options.wall != 0 || options.checkpointKiB != 0 || options.policy != "" && options.policy != "fifo") {
-		return errors.New("-policy, -checkpoint-kib, -wall and -report apply to campaigns only")
+	if op != "campaign" && (options.fanout != 0 || options.report != "" || options.wall != 0 || options.checkpointKiB != 0 || options.policy != "" && options.policy != "fifo") {
+		return errors.New("-fanout, -policy, -checkpoint-kib, -wall and -report apply to campaigns only")
 	}
 	switch options.policy {
 	case "", "fifo", "uniform", "coverage", "hints", "ucb", "mixed":
@@ -97,7 +101,7 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 	cmd.Env = append(os.Environ(),
 		"PONT_CONTROL_DIR="+dir, "PONT_TRIALS="+strconv.Itoa(budget),
 		"PONT_OPERATION="+op, "GO_DSIM_SEED="+strconv.FormatUint(seed, 10),
-		"PONT_POLICY="+options.policy, "PONT_CHECKPOINT_KIB="+strconv.FormatInt(options.checkpointKiB, 10),
+		"PONT_FANOUT="+strconv.Itoa(options.fanout), "PONT_POLICY="+options.policy, "PONT_CHECKPOINT_KIB="+strconv.FormatInt(options.checkpointKiB, 10),
 		"PONT_CAMPAIGN_WALL="+wall)
 	cmd.Stderr = os.Stderr
 	cmd.Stdout = os.Stderr

@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # Soak a fixed build. Save logs and a completed-iteration ledger on failure.
 set -euo pipefail
+# Parse the whole run before building. An edit to this file during a long
+# test must not change which checks Bash reads after the loop.
+{
 GOROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 export GOROOT CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
+# Only the dedicated invocations below should run the opt-in experiments.
+unset PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED
 seconds=${1:-3600}
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || exit 2
 out=$(mktemp -d "${TMPDIR:-/tmp}/pont-soak.XXXXXXXX")
 echo "$out"
 exec >"$out/log" 2>&1
 cd "$GOROOT/src"
-go test -count=1 -timeout=2m -run '^Test(Dsim|Onethread|SelectFairness|SelfSelect|ThreadExhaustion|SignalDuringExec|SignalM)' runtime
+go test -count=1 -timeout=2m -run '^Test(Dsim|Onethread|LockOSThreadNesting|CoroLockOSThread|Sizeof|SelectFairness|SelfSelect|ThreadExhaustion|SignalDuringExec|SignalM|ReadMetricsSched|SchedPauseMetrics|NewOSProc0|PanicNil|EntersyscallSTW|TimerFairness)' runtime
 go test -count=1 -tags=synctest -timeout=2m -run '^TestDsim' runtime
 go test -count=1 -run '^TestDependencies$' go/build
 go test -count=1 -buildmode=pie -timeout=2m testing/explore
@@ -30,9 +35,23 @@ cd "$out"
 PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOutPolicies$' -test.v -test.timeout=10m
 sha256sum explore runner rpc demo > builds.sha256
 if [[ -f tube ]]; then sha256sum tube >> builds.sha256; fi
+# A single long-lived root reveals leaks across promotions that would be
+# hidden by a new workload executable on each iteration.
+PONT_CHECKPOINT_SOAK="${seconds}s" ./explore -test.run='^TestCheckpointSoak$' -test.v \
+ -test.timeout="$((seconds+120))s" > checkpoint.log 2>&1 &
+checkpoint_pid=$!
+stop_checkpoint_soak() {
+ if jobs -pr | grep -Fxq "$checkpoint_pid"; then
+   kill "$checkpoint_pid" 2>/dev/null || true
+ fi
+}
+trap stop_checkpoint_soak EXIT
 start=$SECONDS
 iteration=0
 while (( SECONDS-start < seconds )); do
+ if ! kill -0 "$checkpoint_pid" 2>/dev/null; then
+   break
+ fi
  seed=$((1009 + iteration))
  policies=(uniform coverage hints ucb mixed)
  mode=${policies[iteration % 5]}
@@ -42,12 +61,13 @@ while (( SECONDS-start < seconds )); do
  ./runner -db corpus -bin ./demo -test TestOrdering replay "$id"
  ./runner -db corpus export "$id" result.greenpack
  echo "$id  result.greenpack" | sha256sum --check
- ./runner -db corpus -bin ./rpc -test TestForkRPC -seed "$seed" -policy "$mode" -checkpoint-kib 65536 -trials 48 -report rpc-stats.json campaign > rpc-ids.json
+ ./runner -db corpus -bin ./rpc -test TestForkRPC -seed "$seed" -policy "$mode" -checkpoint-kib 65536 -trials 48 -fanout 6 -report rpc-stats.json campaign > rpc-ids.json
  python3 - "$seed" "$mode" <<'PYTHON'
 import json, sys
 with open("rpc-stats.json") as report, open("rpc-ids.json") as ids:
     stats = json.load(report)
-    if (stats["Trials"] != 48 or stats["DistinctFailures"] or json.load(ids)
+    if (stats["Trials"] != 48 or stats["Fanout"] != 6 or stats["CombinedTrials"] < 1
+            or stats["DistinctFailures"] or json.load(ids) != [] or stats["WallLimitReached"]
             or stats["Seed"] != int(sys.argv[1]) or stats["Policy"] != sys.argv[2]):
         raise SystemExit(f"unexpected RPC campaign result {stats}")
 with open("rpc.jsonl", "a") as ledger:
@@ -66,5 +86,11 @@ PYTHON
  iteration=$((iteration+1))
  echo "$iteration $seed $((SECONDS-start))" >> iterations
 done
+wait "$checkpoint_pid"
+trap - EXIT
+(( iteration > 0 && SECONDS-start >= seconds ))
+grep -q '^--- PASS: TestCheckpointSoak ' checkpoint.log
 sha256sum --check builds.sha256
 echo "PASS $iteration iterations in $((SECONDS-start)) seconds" > result
+exit 0
+}

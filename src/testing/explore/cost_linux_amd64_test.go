@@ -210,3 +210,49 @@ func TestCostCampaignParity(t *testing.T) {
 		}
 	}
 }
+
+func TestFanout(t *testing.T) {
+	var r Result
+	for range 120 {
+		r.Trace = append(r.Trace, 2, 1, 1, 2)
+	}
+	r.Choices = []Choice{
+		{Kind: Select, Candidates: []uint64{4, 7, 8, 9}},
+		{Kind: Timer, Candidates: []uint64{1, 2}},
+		{Kind: Select, Candidates: []uint64{0, 1, 2}},
+	}
+	q := campaignTrial{parent: -1}
+	children := q.extend(nil, 0, r, 100, 6)
+	if len(children) != 6 {
+		t.Fatal(children)
+	}
+	for i, want := range []Override{{Index: 0, Kind: Select, Pick: 1}, {Index: 0, Kind: Select, Pick: 3}, {Index: 2, Kind: Select, Pick: 1}} {
+		if got := children[2*i].overrides[0]; got != want {
+			t.Fatal(got, want)
+		}
+		if got := children[2*i+1].plan[0]; got != (Action{40 * i, 1}) {
+			t.Fatal(got)
+		}
+	}
+	if n := len(q.extend(nil, 0, r, 2, 6)); n != 2 {
+		t.Fatal(n)
+	}
+	if n := len(q.extend(nil, 0, r, 200, 0)); n != 126 {
+		t.Fatal(n)
+	}
+	// Even with no explicit fanout, a many-way choice must not fill
+	// a short queue before the first scheduler mutation gets a turn.
+	short := q.extend(nil, 0, r, 4, 0)
+	for i := range 2 {
+		if !slices.Equal(short[2*i].overrides, []Override{{Index: 0, Kind: Select, Pick: i + 1}}) ||
+			!slices.Equal(short[2*i+1].plan, []Action{{Start: i, Duration: 1}}) {
+			t.Fatal(short)
+		}
+	}
+	// No subsequent scheduler mutation should invalidate a prior choice.
+	for _, q := range children[0].extend(nil, 1, r, 100, 6) {
+		if len(q.plan) != 0 || q.overrides[1].Index <= q.overrides[0].Index {
+			t.Fatal(q)
+		}
+	}
+}

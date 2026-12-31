@@ -3538,6 +3538,9 @@ func execute(gp *g, inheritTime bool) {
 	// Assign gp.m before entering _Grunning so running Gs have an M.
 	mp.curg = gp
 	gp.m = mp
+	if goexperiment.Onethread {
+		mp.lockedExt, mp.lockedInt = gp.savedLockedExt, gp.savedLockedInt
+	}
 	gp.syncSafePoint = false // Clear the flag, which may have been set by morestack.
 	casgstatus(gp, _Grunnable, _Grunning)
 	gp.waitsince = 0
@@ -4487,6 +4490,13 @@ top:
 func dropg() {
 	gp := getg()
 
+	if goexperiment.Onethread {
+		// A different G may run on this M even while the caller is
+		// locked. Keep the current counts on the M until execute so a
+		// direct coroutine transfer can still donate its lock state.
+		mp := gp.m
+		mp.curg.savedLockedExt, mp.curg.savedLockedInt = mp.lockedExt, mp.lockedInt
+	}
 	setMNoWB(&gp.m.curg.m, nil)
 	setGNoWB(&gp.m.curg, nil)
 }
@@ -4795,6 +4805,9 @@ func gdestroy(gp *g) {
 
 	dropg()
 
+	if goexperiment.Onethread {
+		gp.savedLockedExt, gp.savedLockedInt = 0, 0
+	}
 	if GOARCH == "wasm" || GOARCH == "wasm32" { // no threads yet on WebAssembly
 		gfput(pp, gp)
 		return
@@ -5928,6 +5941,11 @@ func dolockOSThread() {
 }
 
 // LockOSThread wires the calling goroutine to its current operating system thread.
+// On Pont's single-thread runtime, all goroutines share that thread.
+// Nesting is tracked per goroutine, but other goroutines can still run
+// on the same thread and the thread survives a locked goroutine's exit.
+//
+// On runtimes supporting multiple threads, the following rules apply.
 // The calling goroutine will always execute in that thread,
 // and no other goroutine will execute in it,
 // until the calling goroutine has made as many calls to

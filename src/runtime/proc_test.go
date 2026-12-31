@@ -1010,7 +1010,9 @@ func TestLockOSThreadNesting(t *testing.T) {
 		t.Skip("no threads on wasm yet")
 	}
 
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		e, i := runtime.LockOSCounts()
 		if e != 0 || i != 0 {
 			t.Errorf("want locked counts 0, 0; got %d, %d", e, i)
@@ -1031,6 +1033,7 @@ func TestLockOSThreadNesting(t *testing.T) {
 			return
 		}
 	}()
+	<-done
 }
 
 func TestLockOSThreadExit(t *testing.T) {

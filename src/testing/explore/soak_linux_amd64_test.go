@@ -35,6 +35,11 @@ func TestCheckpointSoak(t *testing.T) {
 		reordered()
 		Boundary()
 		readyPair()
+		// Replaying the baseline from the promotion injects an
+		// in-flight loss. The root retry must complete normally.
+		if worker.box.server != 0 && worker.box.choices.N == 0 {
+			killWorkerSupervisor()
+		}
 		Always("second actor first", reordered())
 	})
 	if err != nil {
@@ -68,11 +73,19 @@ func TestCheckpointSoak(t *testing.T) {
 			if pid <= 1 {
 				t.Fatal("missing promoted process")
 			}
-			if err = syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			if kills%2 == 0 {
+				if err = syscall.Kill(pid, syscall.SIGKILL); err != nil {
+					t.Fatal(err)
+				}
+				err = c.Replay(reference)
+			} else {
+				err = c.Replay(root)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err = c.Replay(reference); err != nil {
-				t.Fatal(err)
+			if c.cache != nil || c.box.server != 0 {
+				t.Fatal("dead promotion survived retry")
 			}
 			kills++
 		}

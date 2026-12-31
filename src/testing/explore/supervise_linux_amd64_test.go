@@ -248,3 +248,58 @@ func TestOverflowRecovery(t *testing.T) {
 		})
 	}
 }
+
+// Force both messages to be in flight before the controller consumes
+// retirement. Losing the supervisor must leave the completed reply intact.
+// A stale suffix request sent after death must never execute as a root trial.
+func TestRetirementOrdering(t *testing.T) {
+	runtime.ResetDsimSeed(42)
+	c, err := Freeze(func() { reordered(); Boundary(); Cover("done") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	want, err := c.RunPlan(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.promote(want, 0); err != nil {
+		t.Fatal(err)
+	}
+	pid := c.box.server
+	if pid <= 1 {
+		t.Fatal("missing promotion")
+	}
+	waitMessage := func() {
+		t.Helper()
+		if ok, e := waitReady(c.fd, -1, monotonic()+int64(2*time.Second)); !ok || e != 0 {
+			t.Fatalf("missing control message: %v", e)
+		}
+	}
+	// Delay the acknowledgment read until the suffix worker has exited.
+	c.box.promote, c.box.parked = 0, false
+	if !sendByte(c.fd, runSuffix) {
+		t.Fatal("could not request suffix")
+	}
+	waitMessage()
+	if err = syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if receiveByte(c.fd) != acknowledged {
+		t.Fatal("lost worker acknowledgment")
+	}
+	waitMessage()
+	if c.box.status != 0 || c.box.size <= 0 {
+		t.Fatal("worker report overwritten during retirement")
+	}
+	// The queued retirement notification is deliberately left unread.
+	if err = c.Replay(want); err != nil {
+		t.Fatal(err)
+	}
+	if c.cache != nil {
+		t.Fatal("still serving a dead promotion")
+	}
+	if err = c.Replay(want); err != nil {
+		t.Fatal(err)
+	}
+}

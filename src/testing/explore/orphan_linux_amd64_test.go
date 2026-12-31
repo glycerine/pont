@@ -30,7 +30,7 @@ func TestControllerDeath(t *testing.T) {
 		c, err := FreezeWith(Limits{Timeout: 30 * time.Second}, func() {
 			reordered()
 			Boundary()
-			if worker.box.suffix {
+			if worker.box.server != 0 {
 				announce(syscall.Getpid())
 				for {
 				}
@@ -54,17 +54,7 @@ func TestControllerDeath(t *testing.T) {
 		t.Fatalf("worker returned before controller death: %v", err)
 	}
 
-	const setSubreaper, getSubreaper = 36, 37
-	var previous int32
-	_, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, getSubreaper, uintptr(unsafe.Pointer(&previous)), 0, 0, 0, 0)
-	if errno != 0 {
-		t.Fatal(errno)
-	}
-	_, _, errno = syscall.RawSyscall6(syscall.SYS_PRCTL, setSubreaper, 1, 0, 0, 0, 0)
-	if errno != 0 {
-		t.Fatal(errno)
-	}
-	defer syscall.RawSyscall6(syscall.SYS_PRCTL, setSubreaper, uintptr(previous), 0, 0, 0, 0)
+	adoptOrphans(t)
 	read, write, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -128,5 +118,87 @@ func TestControllerDeath(t *testing.T) {
 		if status != 0 && status.Signal() != syscall.SIGKILL {
 			t.Fatalf("descendant %d: %v", pid, status)
 		}
+	}
+}
+
+func adoptOrphans(t *testing.T) {
+	t.Helper()
+	const setSubreaper, getSubreaper = 36, 37
+	var previous int32
+	_, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, getSubreaper, uintptr(unsafe.Pointer(&previous)), 0, 0, 0, 0)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	_, _, errno = syscall.RawSyscall6(syscall.SYS_PRCTL, setSubreaper, 1, 0, 0, 0, 0)
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	t.Cleanup(func() {
+		syscall.RawSyscall6(syscall.SYS_PRCTL, setSubreaper, uintptr(previous), 0, 0, 0, 0)
+	})
+}
+
+// Call only from the suffix worker. Check the parent against the mailbox
+// before sending the signal, then let the kernel deliver the death signal.
+func killWorkerSupervisor() {
+	parent := syscall.Getppid()
+	if parent <= 1 || parent != worker.box.server || syscall.Kill(parent, syscall.SIGKILL) != nil {
+		syscall.Exit(98)
+	}
+	for {
+	}
+}
+
+// A dying supervisor can leave a live suffix worker sharing the mailbox.
+// The root must reap it before acknowledging retirement and retrying.
+func TestLostPromotionDuringWorker(t *testing.T) {
+	adoptOrphans(t)
+	runtime.ResetDsimSeed(42)
+	var pipe [2]int
+	if err := syscall.Pipe2(pipe[:], syscall.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(pipe[0])
+	defer syscall.Close(pipe[1])
+	c, err := Freeze(func() {
+		reordered()
+		Boundary()
+		if worker.box.server != 0 {
+			var raw [4]byte
+			binary.LittleEndian.PutUint32(raw[:], uint32(syscall.Getpid()))
+			if _, err := syscall.Write(pipe[1], raw[:]); err != nil {
+				syscall.Exit(97)
+			}
+			killWorkerSupervisor()
+		}
+		Cover("completed from root")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	r, err := c.RunPlan(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.promote(r, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Replay(r); err != nil {
+		t.Fatal(err)
+	}
+	if c.cache != nil {
+		t.Fatal("still serving a dead promotion")
+	}
+	if ok, e := waitReady(pipe[0], -1, monotonic()+int64(time.Second)); !ok || e != 0 {
+		t.Fatalf("missing suffix pid: %v", e)
+	}
+	var raw [4]byte
+	if n, err := syscall.Read(pipe[0], raw[:]); err != nil || n != len(raw) {
+		t.Fatalf("reading suffix pid: %d bytes, %v", n, err)
+	}
+	pid := int(binary.LittleEndian.Uint32(raw[:]))
+	if _, err := syscall.Wait4(pid, nil, 0, nil); err != syscall.ECHILD {
+		t.Fatalf("root left suffix worker %d for the controller to reap: %v", pid, err)
 	}
 }

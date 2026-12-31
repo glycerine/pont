@@ -30,6 +30,8 @@ def summarize(output):
                                             if solved else None),
                             firstFailureNSMean=(sum(r["FirstFailureNS"] for r in solved) / len(solved)
                                                 if solved else None),
+                            combinedTrials=sum(r["CombinedTrials"] for r in rows),
+                            maxDepth=max(r["MaxDepth"] for r in rows),
                             wallNS=elapsed, coverPoints=states,
                             nsPerCoveragePoint=elapsed / states if states else None))
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -39,7 +41,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tube", type=Path, required=True, help="rpc25519 checkout")
     parser.add_argument("--output", type=Path, required=True, help="new report directory")
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--paired-baseline", action="store_true",
+                         help="run the default queue on the same seeds as --bounded")
+    variant.add_argument("--bounded", action="store_true",
+                        help="run the six-child comparison on fresh seeds 3001 to 3004")
     args = parser.parse_args()
+    seeds = range(3001, 3005) if args.bounded or args.paired_baseline else range(2003, 2019)
+    fanout = 6 if args.bounded else 0
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     root = Path(__file__).resolve().parents[2]
@@ -66,7 +75,7 @@ def main():
     policies = ["uniform", "coverage", "hints", "ucb", "mixed"]
     targets = [("rpc", "TestForkRPC"), ("tube", "TestCluster"), ("tube", "TestRecovery")]
     with (output / "trials.jsonl").open("x", buffering=1) as ledger:
-        for seed in range(2003, 2019):
+        for seed in seeds:
             for binary, test in targets:
                 # Rotate execution order to distribute host load across policies.
                 shift = seed % len(policies)
@@ -78,12 +87,13 @@ def main():
                     start = time.monotonic_ns()
                     with log.open("w") as stream:
                         run = subprocess.run(command + ["-policy", mode, "-trials", "24",
-                                                        "-report", report, "campaign"],
+                                                        "-fanout", str(fanout), "-report", report, "campaign"],
                                              cwd=output, env=env, stderr=stream,
                                              stdout=subprocess.PIPE, check=True)
                     elapsed = time.monotonic_ns() - start
                     stats = json.loads(report.read_text())
-                    if stats["Seed"] != seed or stats["Policy"] != mode or stats["Trials"] != 24:
+                    if (stats["Seed"] != seed or stats["Policy"] != mode
+                            or stats["Trials"] != 24 or stats["Fanout"] != fanout):
                         raise RuntimeError(f"unexpected campaign budget or identity in {report}")
                     findings = {}
                     for bug in json.loads(run.stdout):

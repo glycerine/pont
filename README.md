@@ -2,8 +2,9 @@
 
 On `pont_only1thread`, Pont always uses one OS thread. Rebuild with
 `(cd src && ./make.bash)` before using this branch. The old `-onethread`
-flag is accepted for compatibility. See [fork exploration](EXPLORE.md)
-for the experimental Linux/amd64 SDK and measurements.
+flag is accepted for compatibility. The [bug-finding guide](EXPLORE_USER_GUIDE.md)
+walks through schedule exploration, learning policies and replay on Linux/amd64.
+See [fork exploration](EXPLORE.md) for the design and measurements.
 
 * News 2026 December 27: rebased Pont onto go1.28rc1. 
 

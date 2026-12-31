@@ -1,0 +1,606 @@
+# Finding concurrency bugs with Pont
+
+Pont uses an Antithesis-style testing loop with schedule exploration,
+property checks and reinforcement learning. It can run the same
+simulation thousands of times from a live checkpoint.
+It changes the order of runnable goroutines, ready select cases and tied
+virtual timers. You tell it which states are interesting and which outcomes
+are wrong. It saves failing executions so you can reproduce them in a new
+process.
+
+This guide starts with a cache bug. You will find a stale value, replay the
+failure, remove unnecessary scheduling changes, and then put the same
+instrumentation in your own test. The final sections cover policy selection,
+resource limits and CI.
+
+**Supported environment.** Use a built checkout of the `pont_only1thread`
+branch on Linux/amd64, with pure Go code, Linux pidfds and readable procfs.
+The runtime uses one OS thread automatically. A campaign uses several
+processes. The explorer is experimental and intended for trusted simulations.
+For a fresh checkout, set `GOROOT_BOOTSTRAP` to a Go 1.26 or newer
+installation and run `(cd src && ./make.bash)` from the repository root.
+
+[Quick start](#1-find-your-first-bug) · [Replay](#2-replay-reduce-and-retrieve-the-evidence) · [Add a workload](#3-add-a-workload) · [Assertions](#4-place-assertions-that-guide-learning) · [Scheduling](#5-control-scheduling-compression) · [Policies](#6-choose-and-evaluate-a-learning-policy) · [Budgets](#7-set-the-time-memory-and-process-budgets) · [CI](#8-put-the-search-in-ci)
+
+## 1. Find your first bug
+
+Start in the Pont repository root. Use Bash and Python 3. The runner is a
+separate module with pinned Greenpack and YogaDB dependencies. The first
+build may need module downloads. Keep the working directory and executable
+until you have finished replaying your findings.
+
+```bash
+export GOROOT="$(pwd -P)"
+export PATH="$GOROOT/bin:$PATH" CGO_ENABLED=0
+go version
+work=$(mktemp -d)
+echo "Run directory $work"
+cd "$GOROOT/misc/pontexplore"
+go build -o "$work/pontexplore" .
+go test -c -covermode=atomic -coverpkg=./demo -o "$work/cache.test" ./demo
+
+p="$work/pontexplore"
+db="$work/bugs"
+cache=(-db "$db" -bin "$work/cache.test" -test TestCacheRefresh)
+
+"$p" "${cache[@]}" -seed 42 -policy mixed -trials 64 \
+  -report "$work/stats.json" campaign > "$work/ids.json"
+cat "$work/ids.json"
+python3 -m json.tool "$work/stats.json"
+```
+
+Put flags **before** the command name. Standard output contains a JSON
+array of finding IDs. Workload logs go to standard error. The report
+contains search statistics. A successful campaign can find bugs and exit
+with status zero. Check the array in CI.
+
+In the seed-42 example, the queue ran out of candidates after eight trials.
+Two executions failed the same invariant. Look for `DistinctFailures: 1`
+and `MaxDepth` of at least two. The test binary may print 0% coverage
+because only its forked workers ran the cache code. Their coverage feeds
+`CoverPoints` in the campaign report.
+
+### What failed?
+
+A refresh reads a version while a writer advances the backing store.
+Then two operations compete to publish the refresh or invalidate the
+cache. Each operation runs on a single consumer, avoiding data races.
+The defect is a missing version check before publishing.
+
+| Step | Ordinary run | Failing run |
+|---|---|---|
+| Start | Store has version 1 | Store has version 1 |
+| First pair | Store advances to 2, refresh reads 2 | Refresh reads 1, store advances to 2 |
+| Second pair | Publish 2, invalidate | Invalidate, publish 1 |
+| Final state | Empty cache, allowed | Cache exposes 1 while store holds 2 |
+
+Reversing either pair in isolation leaves the cache empty or up to date.
+The search must combine both reversals. The first reversal is a useful
+hint because it creates a stale refresh that could still be discarded.
+[Read the cache implementation](misc/pontexplore/demo/cache.go) and
+[its test harness](misc/pontexplore/demo/workload_test.go).
+
+## 2. Replay, reduce and retrieve the evidence
+
+Use the same shell as above. Pick one ID, inspect its metadata, then run
+the exact workload again.
+
+```bash
+"$p" -db "$db" list
+id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[-1])' "$work/ids.json")
+"$p" -db "$db" inspect "$id"
+"$p" "${cache[@]}" replay "$id"
+"$p" "${cache[@]}" -trials 64 reduce "$id" > "$work/reduced.json"
+small=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0])' "$work/reduced.json")
+"$p" -db "$db" inspect "$small"
+"$p" "${cache[@]}" replay "$small"
+```
+
+A successful replay of a bug means the failure **recurred as recorded**.
+The runner can print `PASS` and `[]` because replay verified the finding
+and added no new records. Reduction checks the input, tries removing
+overrides and squeezes and shortening durations, and checks the result.
+It preserves the failure signature. This is a greedy search within the
+trial budget. The reduced record's `Parent` points to the original.
+
+### Export the exact Greenpack record or extract the replay archive
+
+```bash
+"$p" -db "$db" export "$small" "$work/bug.greenpack"
+echo "$small  $work/bug.greenpack" | sha256sum --check
+"$p" -db "$db" archive "$small" "$work/bug.pont"
+"$p" "${cache[@]}" replay "$work/bug.pont"
+```
+
+The ID is the SHA-256 of the complete Greenpack value in YogaDB.
+`export` copies those bytes directly. The record includes the original
+compressed archive. The `archive` command extracts those embedded bytes for
+file-based replay. `inspect` omits that large payload. To index a failing
+archive in a separate corpus, run `"$p" -db "$work/second-db" save "$work/bug.pont"`.
+Use the original Greenpack file to retain all metadata including parentage.
+[Greenpack schema](misc/pontexplore/bugs/record.go)
+
+For a quick look inside a trusted PONT2 archive, print just the scheduling
+changes, choice overrides and events.
+
+```bash
+python3 - "$work/bug.pont" <<'PY'
+import gzip, json, sys
+with open(sys.argv[1], "rb") as stream:
+    assert stream.readline() == b"PONT2\n"
+    result = json.loads(gzip.decompress(stream.read()))["Result"]
+for field in ("Action", "Then", "Overrides", "Events"):
+    print(field, result[field])
+PY
+```
+
+In the reduced cache example, look for one-decision squeezes at starts
+0 and 1. The event sequence includes the older-version hint, invalidation,
+publication, visibility and the failed invariant.
+
+For a regression test after fixing the bug, run the reduced interventions
+on a fresh snapshot of the fixed program, check the actual state and
+rerun the campaign. Exact replay intentionally binds to the old executable
+and its observations. Keep that binary for diagnosis. [Section 8](#8-put-the-search-in-ci)
+builds a corrected copy and checks it with the same search.
+
+## 3. Add a workload
+
+Put the test in a package you can build with Pont. The runner starts the
+compiled test in a new temporary directory with `GO_DSIM_SEED` set.
+Read that seed and initialize the simulation before constructing state.
+Use one `synctest` bubble and a stable setup identifier. The following
+test fits beside `CacheRefresh` in the demo package.
+
+```go
+package demo
+
+import (
+    "os"
+    "runtime"
+    "strconv"
+    "testing"
+    "testing/explore"
+    "testing/synctest"
+)
+
+func TestMyCache(t *testing.T) {
+    seed := uint64(42)
+    if value := os.Getenv("GO_DSIM_SEED"); value != "" {
+        n, err := strconv.ParseUint(value, 10, 64)
+        if err != nil { t.Fatal(err) }
+        seed = n
+    }
+    runtime.ResetDsimSeed(seed)
+    synctest.Test(t, func(t *testing.T) {
+        // Initialize the simulated store and clients here.
+        c, err := explore.Freeze(CacheRefresh)
+        if err != nil { t.Fatal(err) }
+        defer func() {
+            if err := c.Close(); err != nil { t.Error(err) }
+        }()
+
+        handled, err := c.Control(seed, "cache-refresh-v1")
+        if err != nil { t.Fatal(err) }
+        if handled { return }
+
+        // Ordinary go test exercises the unmodified schedule.
+        r, err := c.RunPlan(nil)
+        if err != nil { t.Fatal(err) }
+        if r.Failed() { t.Fatal(r.Signature()) }
+    })
+}
+```
+
+Replace `CacheRefresh` with a closure over your initialized model. Freeze
+after the expensive deterministic setup and before the first decision
+you want the search to change. A decision taken before the snapshot is
+fixed for every branch in that campaign.
+
+- Include configuration, fixture version, fault schedule and model inputs
+  in the setup identifier, or use a canonical digest. Pass the same actual
+  inputs on replay. The runner stores the identifier and seed.
+- Keep I/O simulated. Use channels, virtual timers, in-memory transports
+  and a deterministic model of storage and faults. Fork copies memory.
+  File offsets, pipes, sockets and external services can still share state.
+- Finish the work you want to check before the callback returns. Drain
+  outstanding operations and close resources in the parent independently.
+  A worker's channel receives and cleanup occur in its private copy.
+- Use `explore.Always` in workers. Keep `t.Fatal`, `t.Error` and controller
+  operations in the parent. Use the checkpoint serially and always close it.
+- Bound each scenario. Model timeouts using the bubble clock. Reserve host
+  timeouts for hung workers and campaign teardown.
+- Make progress through channel operations, timers and explicit yields.
+  A busy loop waiting for another goroutine can occupy the only thread
+  until the supervisor kills the worker. Avoid thread-local state and
+  code that relies on `LockOSThread` isolating an OS thread.
+
+The [RPC example](misc/dsim/explore_test.go) freezes live connections and
+drains replies in the parent. The [Tube examples](misc/dsim/tubeprobe/cluster_test.go)
+show leader isolation and recovery with a simulated network and storage.
+
+## 4. Place assertions that guide learning
+
+The SDK records events only inside a branch. Every argument is
+evaluated normally, so keep predicates free of side effects. Use stable
+names that identify the property or state across seeds.
+
+| Call | What the worker records | Good placement |
+|---|---|---|
+| `Always(name, ok)` | A failure each time `ok` is false | After the operation that establishes the property, or at a defined observation point |
+| `Sometimes(name, ok)` | A goal each time `ok` is true | Immediately after a rare precursor becomes observable |
+| `Cover(name)` | A named observation every time | At transitions whose first occurrence deserves exploration |
+| `Boundary()` | A possible reusable snapshot | After a costly common prefix and before several alternative continuations |
+
+### Start with the property
+
+Write down what would justify filing a bug. For the cache, an empty
+cache is legal. A visible entry must agree with the current version.
+
+```go
+explore.Always("visible version is current", cached == 0 || cached == version)
+```
+
+Check invariants at every point where the system promises them. For a log
+that promises monotonic commits, compare adjacent observations and update
+the remembered value in worker-local state. For eventual convergence,
+first model a recovery period, then make the check at the agreed deadline.
+A check after healing only covers that observation. Add checks at each
+commit if your claim covers intermediate states.
+
+An `Always` call that never executes records nothing. If a branch must
+reach a step, assert a completion flag at the end too. A false assertion
+records an event and execution continues. Guard unsafe follow-up accesses
+so a secondary panic cannot obscure the first failure. The signature of a
+normal exit uses the ordered list of failed names, including repetitions.
+
+### Reward the condition that makes a bug possible
+
+```go
+explore.Sometimes("refresh read an older version", snapshot < version)
+```
+
+Place this after the read and version advance, while publication and
+invalidation can still go either way. A branch with the stale snapshot can
+earn credit even when invalidation saves it. The controller can then try
+more interventions descended from that branch.
+
+Pick a condition that varies across runs. A goal that is always true gives
+every branch the same bonus. One that requires the bug itself offers no
+early signal. If hints pull the search toward harmless branches, compare
+with `uniform` and `coverage` using the same seeds and limits.
+
+The command scores a whole completed trial. One true goal and ten true
+goals earn the same hint bonus. Different names help explain the trace.
+To prioritize a deeper milestone, narrow the predicate, for example
+`oldSnapshot && invalidationQueued`. For graded progress, use a few
+distinct coverage points for the stages and a single goal at the stage
+you most want to revisit.
+
+### Make coverage meaningful
+
+```go
+if cached != 0 {
+    explore.Cover("entry visible")
+}
+```
+
+Prefer bounded categories such as "retry after leader change" or "queue
+full". A unique request ID or timestamp makes nearly every run look new,
+consumes the event buffer and weakens the signal. Repeated calls also
+occupy trace space. Only the first occurrence of a coverage name or
+compiler block in the campaign contributes novelty.
+
+For compiler coverage, build the workload with `-covermode=atomic` and
+`-coverpkg` targeting the packages under test. Narrow that list if the
+report grows too large. Named coverage works without compiler counters.
+
+## 5. Control scheduling compression
+
+Imagine runnable goroutines A, B and C in that order. At an eligible
+dequeue, a **squeeze** delays A by letting B go first. A longer squeeze
+can let C pass too, if A is still at the head. This can bring two
+operations closer together or expose an intervening operation. The
+scheduler keeps goroutines runnable and preserves virtual deadlines.
+
+The search counts eligible scheduling decisions from zero, starting at
+the root snapshot. A local queue with two application goroutines at
+the front qualifies. A squeeze duration counts contested decisions.
+Elapsed time, source lines and goroutine creation counts use different
+units. The exact set of later decisions depends on earlier choices.
+
+The engine also explores two other kinds of decisions.
+
+- A **select override** chooses another immediately ready case.
+- A **timer override** changes the winner among timers with the same
+  virtual deadline.
+
+To try all three kinds together, use the second example in the same
+binary. It needs a particular goroutine order, a select outcome and a
+timer outcome.
+
+```bash
+"$p" -db "$db" -bin "$work/cache.test" -test TestOrdering \
+  -seed 42 -policy fifo -trials 128 -report "$work/ordering.json" campaign
+cat "$work/ordering.json"
+```
+
+The command generates combinations of one-decision squeezes and overrides.
+It adds schedule changes before choice overrides in the search tree.
+During execution, the runtime applies them in the order the contests
+occur. Reduction can delete either kind and shorten multi-decision
+squeezes created through the SDK.
+
+### Choose breadth and depth
+
+The unmodified schedule is trial one. Each trial proposes children
+that extend its interventions. On long traces the first trial may
+generate enough alternatives to fill the entire queue. Check
+`CombinedTrials` and `MaxDepth`. If the maximum depth is one and the combined count is zero, try
+`-fanout 6` to reserve room for deeper combinations.
+
+A positive fanout caps children per trial. Slots are split between
+scheduler and choice alternatives, with unused slots available to the
+other group. Each group samples across the remaining range. Low values
+can miss a specific site. A fanout of one follows a single path and gives
+the policy very little to choose among. Zero uses the full remaining
+queue capacity. With either setting, generation alternates one choice
+alternative and one squeeze while both are available. In a paired RPC
+experiment, six children per trial reached depth 11 but covered fewer
+distinct reply observations. Try both settings if you need breadth as
+well as depth. The FIFO queue can hold the trial budget. Other policies
+can queue up to four times that budget, capped at 100,000 entries.
+
+### Set a precise schedule from Go
+
+Use the SDK directly when you already know which transition matters.
+Inside the parent test, after `Freeze`, the cache example can be reproduced
+with two one-decision squeezes.
+
+```go
+r, err := c.RunPlan([]explore.Action{
+    {Start: 0, Duration: 1},
+    {Start: 1, Duration: 1},
+})
+if err != nil { t.Fatal(err) }
+t.Log(r.Signature(), r.Events)
+if err := c.Replay(r); err != nil { t.Fatal(err) }
+```
+
+| Method | When to use it |
+|---|---|
+| `c.Run(explore.Action{Start: 2, Duration: 3})` | Delay the head starting at the third eligible decision for three contests |
+| `c.RunPlan(plan)` | Combine up to 32 ordered, nonoverlapping squeezes. Use `nil` for the baseline |
+| `c.RunChoices(plan, overrides)` | Combine a plan with up to 32 ordered select or timer overrides |
+| `c.SearchChoices(plan, budget)` | Observe the plan and try individual select and timer alternatives |
+| `c.Search(budget)` | Use UCB to allocate progressively longer single squeezes |
+| `c.SearchTree(budget, depth)` | Explore schedule prefixes up to a specified number of squeezes, from 1 to 32 |
+| `c.Minimize(r, budget)` | Greedily reduce a failing result and check root replay |
+| `c.Control(seed, setup)` | Use the command's combined search, replay and reduction protocol |
+
+For a choice override, first inspect `r.Choices` for the **same plan**.
+`Index` counts selects and timer ties together, starting at zero.
+`Pick` indexes that contest's ordered `Candidates`. Zero keeps the
+seeded winner. For the first alternate at contest `i`, use
+`explore.Override{Index: i, Kind: r.Choices[i].Kind, Pick: 1}`.
+A candidate index can differ from the case number in the source.
+An earlier change can remove a later contest. The SDK returns an error
+for an invalid override. Campaigns count those attempts as `Unreachable`.
+
+## 6. Choose and evaluate a learning policy
+
+The runner uses an online bandit. Each completed trial is a parent whose
+possible extensions compete for future trials. The parent starts with its
+own reward as one observation. Each evaluated child contributes another
+observation to that parent. The policy uses those averages to decide which
+branch to extend next. All learning is local to that campaign. YogaDB
+persists bugs. Starting a new campaign starts fresh statistics.
+
+| `-policy` | Selection rule | Useful starting point |
+|---|---|---|
+| `fifo` | Visit candidates in generation order | Default. Small searches and reproducible baseline runs |
+| `uniform` | Sample the pending queue with a seeded PRNG | Measure how much guidance helps |
+| `coverage` | Favor parents with higher average novelty or failure reward | No reliable domain hints yet |
+| `hints` | Favor parents that reach goals or failures | A known rare precursor |
+| `ucb` | Combine average reward with a bonus for less sampled parents | Exploration when several prefixes look promising |
+| `mixed` | Alternate greedy and UCB choices, using both feedback sources | First guided run with coverage and useful hints |
+
+**How a trial earns credit.** New compiler blocks or new `Cover` names
+contribute 0.5 once per trial. Any true `Sometimes` contributes 0.5 once
+per trial, even if the same goal was reached earlier. The coverage policy
+ignores the goal bonus. The hints policy ignores the novelty bonus. A
+failed trial receives 1, including abnormal exits. FIFO and uniform
+selection are independent of rewards.
+
+Every fourth selection after the baseline is uniformly sampled for all
+adaptive policies. On other selections the controller starts at a seeded
+random queue position and compares up to 32 consecutive candidates,
+wrapping around. UCB adds
+`sqrt(2 * ln(step + 1) / visits)` to each parent's average. Mixed uses the
+greedy average on odd steps and UCB on the remaining adaptive steps.
+These weights and sampling rules are fixed. The controller's random
+stream is separate from the simulated program's stream.
+
+For example, suppose a parent reached a goal and discovered a new block.
+Its initial reward under `mixed` is 1. Its first child reaches the same
+goal with no new coverage, earning 0.5. The parent's average is now
+0.75. A second child with neither signal brings it down to 0.5. That
+parent can still be chosen when the controller explores. No assertion
+forces a particular next schedule.
+
+### Using the schedule-only SDK searches
+
+`Search` and `SearchTree` have their own scoring rules. Each new pair
+of consecutive scheduled actors earns 0.05, each new event earns 0.25,
+and each new compiler block earns 0.1. Any reached goal adds 0.5. A
+failure earns 1, the cap for each trial.
+
+`Search` allocates work to the starting positions of individual squeezes.
+`SearchTree` gives the immediate parent full credit, the grandparent half
+and earlier ancestors half again at each step. A goal absent from the
+parent gives the new prefix a selection bonus of 1 while it has at most
+three visits. This makes a goal at an intermediate stage useful when
+several changes are needed to cause a failure.
+
+The tree can reuse a marked boundary after a squeeze if three descendant
+processes are allowed. Set `Limits.Processes` to 2 to force root-only
+execution. The command's cost model, policies and fanout apply through
+`Control`. Use that method to reproduce command-line comparisons.
+[Campaign scoring](src/testing/explore/policy_linux_amd64.go) and
+[SDK scoring](src/testing/explore/search_linux_amd64.go)
+
+### Run a fair comparison
+
+```bash
+for policy in uniform coverage hints ucb mixed; do
+  for seed in 42 43 44; do
+    name="$work/$policy-$seed"
+    "$p" "${cache[@]}" -seed "$seed" -policy "$policy" -fanout 6 \
+      -trials 64 -wall 10s -timeout 30s -report "$name.json" \
+      campaign > "$name.ids"
+  done
+done
+```
+
+Start with the same binary, seeds, fanout and budgets. Count seeds with
+a replayable failure and distinct failure signatures. Compare
+`FirstFailureTrial` and `FirstFailureNS` on successful searches, and also
+report how many searches missed. A zero first-failure value means no
+failure was found. Check coverage on unhinted workloads. Hold back fresh
+seeds and a different workload before tuning goals. The cache scenario is
+small enough for all policies to exhaust the queue.
+
+If every policy looks identical, first check whether there were enough
+distinct parents to choose among. Reduce fanout, increase trials, or move
+the snapshot closer to the interesting contest. If hints win only when
+the answer is nearly encoded in the goal, try a weaker precursor and
+deliberately misleading hints. The [release experiments](EXPLORE.md)
+include examples where good hints helped and misleading hints hurt.
+
+## 7. Set the time, memory and process budgets
+
+| Control | Default | Effect |
+|---|---|---|
+| `-seed` | 42 | Simulation seed and input to the controller's separate PRNG. Replay reads the archive seed |
+| `-trials` | 64 | Maximum campaign attempts including the baseline, or reduction attempts. Range 1–100,000 |
+| `-fanout` | 0 | Children per parent, 0–100,000. Zero uses remaining queue space |
+| `-wall` | 0 | Soft campaign duration checked between trials. Trial one always runs. Positive values must be below `-timeout` |
+| `-timeout` | 1m | Hard deadline for the whole workload process, including setup and cleanup |
+| `-checkpoint-kib` | 0 | Private dirty KiB allowed for one retained prefix at admission. Zero runs from the root |
+| `-report` | stderr | Write the campaign statistics to a JSON file instead |
+| `-db` | `pont-bugs` | Local YogaDB corpus directory |
+
+Inside the test, use `FreezeWith` to set worker limits.
+
+```go
+c, err := explore.FreezeWith(explore.Limits{
+    Timeout: 5 * time.Second,
+    Processes: 3,
+}, CacheRefresh)
+```
+
+Import `time` for this example. The default worker deadline is ten real
+seconds. The allowed range is 1 ms to 24 hours. The process count covers
+checkpoint descendants of the controller. Two permits a root and a worker.
+Three, the default, also permits one promoted checkpoint. `AddressSpace`
+is the absolute Linux virtual address limit in bytes for a child. The
+default allows the inherited address space plus 1 GiB, subject to the
+host limit. Include existing mappings when setting a limit yourself.
+
+### When to mark a boundary
+
+Place `Boundary()` after substantial repeated work, such as restoring a
+snapshot or processing a log, before a group of alternative continuations.
+The marker does not yield. A squeeze spanning the boundary cannot resume
+partway through. The runner considers the first 256 markers from the
+baseline. It measures prefix time, estimates repeated work saved over up
+to 32 queued candidates, and accounts for promotion overhead. The
+scheduler and choice changes must leave the reused prefix intact.
+
+Try `-checkpoint-kib 65536` for a 64 MiB admission budget. Compare with
+zero using identical seeds and policies. Check `Promotions`, `Resumes`,
+`PromotionNS`, estimated `ReusedPrefixNS`, `BudgetEvictions` and
+`UnprofitableEvictions`. `PeakPrivateDirtyKiB` includes rejected candidates.
+`PeakWorkerKiB` reports the largest individual worker's RSS. Neither is
+the combined memory usage of the entire campaign. Use `WallNS` for search
+time and a host timer around the command for cold start and storage costs.
+
+In the [release measurements](EXPLORE.md#whole-campaign-measurements),
+reusing a prefix that wrote 32 MiB and forced a GC cut median campaign
+time from 738 ms to 226 ms. Across 111 paired RPC campaigns, retention
+saved some page faults but left total search time roughly unchanged.
+Start root-only. Keep retention enabled when repeated measurements show
+a benefit on your workload and you have room for the extra process.
+
+## 8. Put the search in CI
+
+This small example runs the intentionally broken demo and verifies that
+the first recorded failure reproduces. For real code, make the job fail
+on a nonempty finding list after preserving the evidence.
+
+```bash
+set -euo pipefail
+"$p" "${cache[@]}" -seed 42 -policy mixed -fanout 6 -trials 64 \
+  -wall 15s -timeout 30s -report "$work/ci.json" campaign > "$work/ci.ids"
+first=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0])' "$work/ci.ids")
+"$p" "${cache[@]}" replay "$first"
+"$p" -db "$db" export "$first" "$work/$first.greenpack"
+"$p" -db "$db" archive "$first" "$work/$first.pont"
+```
+
+Now fix the bug in a temporary copy. Reject a refresh if the store has
+advanced since the read. The example uses the same harness through
+`Control`. Its ordinary `go test` path expects the planted defect, so a
+permanent fix also needs a regression test that expects the invariant
+to hold.
+
+```bash
+mkdir -p "$work/fixed"
+cp ./demo/workload_test.go "$work/fixed/"
+sed '/cached = snapshot/i\        if snapshot != version { return }' \
+  ./demo/cache.go > "$work/fixed/cache.go"
+go test -c -covermode=atomic -o "$work/fixed.test" \
+  "$work/fixed/cache.go" "$work/fixed/workload_test.go"
+"$p" -db "$db" -bin "$work/fixed.test" -test TestCacheRefresh \
+  -seed 42 -policy mixed -fanout 6 -trials 64 -wall 15s -timeout 30s \
+  -report "$work/fixed.json" campaign > "$work/fixed.ids"
+python3 - "$work/fixed.ids" "$work/fixed.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as ids, open(sys.argv[2]) as report:
+    findings, stats = json.load(ids), json.load(report)
+if findings != [] or stats["DistinctFailures"]:
+    raise SystemExit(f"Replay the saved findings {findings}")
+if stats["CombinedTrials"] == 0:
+    raise SystemExit("The search never combined decisions")
+print("No failures in", stats["Trials"], "trials")
+PY
+```
+
+The last check guards against a vacuous pass on this particular workload.
+Set a progress check suited to your own simulation. Passing a bounded
+search leaves open the possibility of a bug on another schedule.
+
+Retain the executable, setup inputs, source revision, environment,
+report and artifacts together. A plain schedule can also be recorded with
+`"$p" "${cache[@]}" record "$work/baseline.pont"`. Replay that file
+after restarting the process to check determinism before increasing the
+budget.
+
+### Diagnose a surprising run
+
+| Symptom | Check |
+|---|---|
+| No findings | Confirm the assertion executed. Check progress with a bounded `Cover` point. Try another seed, smaller fanout or an earlier snapshot |
+| Only one trial | Check for an eligible runnable pair, an immediately contested select or a tied virtual deadline after `Freeze` |
+| Few reuses | Check the memory and process budgets, prefix cost and whether the candidate changes anything before the boundary |
+| More IDs than signatures | Different paths can violate the same property. Reduce and compare signatures and events |
+| Replay rejected before execution | Restore the exact test executable, seed, setup, Pont version, `GODEBUG`, `GOGC`, `GOMEMLIMIT`, `GOMAXPROCS` and other deterministic inputs |
+| Replay divergence | Inspect the first differing decision or report element. Check map inputs, external I/O, changing configuration and uncontrolled randomness |
+| Buffer exhausted | Shorten the branch, narrow compiler coverage or reduce repeated events. The mailbox permits 65,536 scheduler words, 65,536 choice words and a 64 KiB worker report |
+| Worker timeout or crash | Check the raw status, timeout marker and panic location. A crash can lose buffered events. Replay before classifying the finding |
+| Runner exits with an error | Read stderr and the retained spool path. Completed `bug-*` files contain replay archives. Ignore incomplete `.tmp` files |
+
+Only open trusted local artifacts. Some Linux configurations restrict
+pidfds or procfs. The runtime rejects unsupported state such as active
+profiling, signal subscriptions, writable shared mappings, sockets and
+poll waiters. Keep the simulation isolated from real services.

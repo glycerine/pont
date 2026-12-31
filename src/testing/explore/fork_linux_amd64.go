@@ -58,20 +58,20 @@ type mailbox struct {
 		contests int
 	}
 
-	limits                   Limits
-	server                   int
-	suffix, serving, timeout bool
-	faults, rss              int64
-	choices                  branch.Buffer
-	plan                     [32][2]int
-	n, position              int
-	promote                  int // one-based boundary requested, zero for normal execution
-	parked, release          bool
-	status                   int32
-	errno                    uintptr
-	used, size               int
-	trace                    [65536]uint64
-	data                     [65536]byte
+	limits      Limits
+	server      int
+	timeout     bool
+	faults, rss int64
+	choices     branch.Buffer
+	plan        [32][2]int
+	n, position int
+	promote     int // one-based boundary requested, zero for normal execution
+	parked      bool
+	status      int32
+	errno       uintptr
+	used, size  int
+	trace       [65536]uint64
+	data        [65536]byte
 }
 
 // Checkpoint is a frozen process. Use serially and always call Close.
@@ -114,7 +114,7 @@ func FreezeWith(l Limits, fn func()) (*Checkpoint, error) {
 	if pid == 0 {
 		syscall.Close(fds[0])
 		c.box.errno = uintptr(limitChild(l.AddressSpace))
-		if !signalByte(fds[1], syscall.SYS_WRITE) || c.box.errno != 0 {
+		if !sendByte(fds[1], acknowledged) || c.box.errno != 0 {
 			syscall.Exit(1)
 		}
 		serve(fds[1], c.box, fn)
@@ -131,7 +131,7 @@ func FreezeWith(l Limits, fn func()) (*Checkpoint, error) {
 	}
 	c.pid = pid
 	ready, pollErr := waitReady(c.fd, -1, monotonic()+int64(l.Timeout))
-	if pollErr != 0 || !ready || !signalByte(c.fd, syscall.SYS_READ) || c.box.errno != 0 {
+	if pollErr != 0 || !ready || receiveByte(c.fd) != acknowledged || c.box.errno != 0 {
 		err := c.box.errno
 		c.Close()
 		return nil, fmt.Errorf("explore: checkpoint initialization failed (%d)", err)
@@ -142,32 +142,50 @@ func FreezeWith(l Limits, fn func()) (*Checkpoint, error) {
 
 // Keep the checkpoint out of the scheduler between forks. Even a scheduler
 // yield here could consume runnable work belonging to the simulation.
-func signalByte(fd int, op uintptr) bool {
-	var b byte
+const (
+	runRoot = iota
+	runSuffix
+	releaseSuffix
+	acknowledged
+	retired
+)
+
+func sendByte(fd int, value byte) bool {
+	return transferByte(fd, syscall.SYS_WRITE, &value)
+}
+func receiveByte(fd int) int {
+	var value byte
+	if !transferByte(fd, syscall.SYS_READ, &value) {
+		return -1
+	}
+	return int(value)
+}
+func transferByte(fd int, op uintptr, value *byte) bool {
 	for {
-		n, _, e := syscall.RawSyscall(op, uintptr(fd), uintptr(unsafe.Pointer(&b)), 1)
+		n, _, e := syscall.RawSyscall(op, uintptr(fd), uintptr(unsafe.Pointer(value)), 1)
 		if e != syscall.EINTR {
 			return n == 1 && e == 0
 		}
 	}
 }
 
-// Both the root and a promoted worker serve the same socket. While the
-// latter owns it, the root is blocked in wait4. Only a new child returns
-// true. On EOF releasing a promoted process also wakes its parent.
+// The root and the promoted process take turns reading the socket. While a
+// promotion is alive, the root waits for it in supervise. A request carries
+// its destination in the byte itself: the root may have to discard a queued
+// suffix request after the controller has already reset the shared mailbox.
 func awaitWorker(fd int, b *mailbox) bool {
 	isSuffix := b.server != 0
-	for signalByte(fd, syscall.SYS_READ) {
-		if isSuffix != b.suffix {
-			b.errno = uintptr(syscall.ESTALE)
-			if !signalByte(fd, syscall.SYS_WRITE) {
+	for {
+		request := receiveByte(fd)
+		if request < 0 {
+			return false
+		}
+		if isSuffix {
+			if request != runSuffix {
 				return false
 			}
+		} else if request != runRoot {
 			continue
-		}
-		b.serving = isSuffix
-		if b.release {
-			return false
 		}
 		pid, errno := fork(true)
 		if pid == 0 {
@@ -179,20 +197,23 @@ func awaitWorker(fd int, b *mailbox) bool {
 		if pid > 0 {
 			errno = uintptr(supervise(pid, fd, b))
 			if b.server == pid {
+				// The dedicated root has no other children. Wait for the
+				// one possible orphan before handing the mailbox back.
+				if e := reap(-1, nil, nil); e != 0 && e != syscall.ECHILD {
+					return false
+				}
 				b.server = 0
-				// The controller has no pending request if the
-				// promoted checkpoint died between runs.
-				if !b.serving {
-					continue
+				// Exactly one retirement notification, whether the promotion
+				// died before reading a request, during execution, after posting
+				// a response, or on release. Never overwrite an unread response.
+				if !sendByte(fd, retired) {
+					return false
 				}
-				if !b.release {
-					errno = uintptr(syscall.ESTALE)
-				}
+				continue
 			}
 		}
-		b.serving = false
 		b.errno = errno
-		if !signalByte(fd, syscall.SYS_WRITE) {
+		if !sendByte(fd, acknowledged) {
 			break
 		}
 	}
@@ -247,26 +268,32 @@ func Boundary() {
 	schedule(nil, nil, nil, 0, nil)
 	b.server = syscall.Getpid()
 	b.parked = true
-	if !signalByte(worker.fd, syscall.SYS_WRITE) || !awaitWorker(worker.fd, b) {
+	if !sendByte(worker.fd, acknowledged) || !awaitWorker(worker.fd, b) {
 		syscall.Exit(0)
 	}
 	schedule(b.trace[:], &b.used, b.plan[:b.n], b.position, &b.choices)
 }
 
-func (c *Checkpoint) exchange() error {
-	c.box.suffix = c.cache != nil
-	if !signalByte(c.fd, syscall.SYS_WRITE) {
+func (c *Checkpoint) exchange(request byte) error {
+	if !sendByte(c.fd, request) {
 		c.Close()
 		return errors.New("explore: lost checkpoint")
 	}
 	ready, e := waitReady(c.fd, -1, monotonic()+int64(c.box.limits.Timeout)+1000000000)
-	if e != 0 || !ready || !signalByte(c.fd, syscall.SYS_READ) {
+	reply := -1
+	if e == 0 && ready {
+		reply = receiveByte(c.fd)
+	}
+	if reply == retired {
+		c.cache = nil
+		if request == releaseSuffix {
+			return nil
+		}
+		return errLost
+	}
+	if reply != acknowledged || request == releaseSuffix {
 		c.Close()
 		return errors.New("explore: lost checkpoint")
-	}
-	if c.box.errno == uintptr(syscall.ESTALE) {
-		c.cache = nil
-		return errLost
 	}
 	if c.box.errno != 0 {
 		return syscall.Errno(c.box.errno)
@@ -347,7 +374,11 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 	for i, a := range suffix {
 		b.plan[i] = [2]int{a.Start, a.Duration}
 	}
-	if err := c.exchange(); err != nil {
+	request := byte(runRoot)
+	if c.cache != nil {
+		request = runSuffix
+	}
+	if err := c.exchange(request); err != nil {
 		if err == errLost && promote == 0 {
 			return c.run(plan, overrides, 0)
 		}

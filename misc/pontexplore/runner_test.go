@@ -104,10 +104,26 @@ func TestCampaignFlags(t *testing.T) {
 	run := func(opts campaignOptions) error {
 		return opts.runWorkload(s, "campaign", binary, "TestOrdering", "", 42, 24, 30*time.Second)
 	}
-	for _, opts := range []campaignOptions{{policy: "typo"}, {checkpointKiB: -1}, {wall: -1}, {wall: time.Minute}} {
+	for _, opts := range []campaignOptions{{policy: "typo"}, {fanout: -1}, {fanout: 100001}, {checkpointKiB: -1}, {wall: -1}, {wall: time.Minute}} {
 		if run(opts) == nil {
 			t.Fatalf("accepted invalid opts %+v", opts)
 		}
+	}
+	t.Setenv("PONT_FANOUT", "invalid")
+	single := filepath.Join(d, "one-child.json")
+	if err := run(campaignOptions{policy: "mixed", fanout: 1, report: single}); err != nil {
+		t.Fatal(err)
+	}
+	var narrow struct{ Fanout, Trials, MaxDepth, CombinedTrials int }
+	raw, err := os.ReadFile(single)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(raw, &narrow); err != nil {
+		t.Fatal(err)
+	}
+	if narrow.Fanout != 1 || narrow.Trials != narrow.MaxDepth+1 || narrow.CombinedTrials < 1 {
+		t.Fatalf("unexpected single-child search %+v", narrow)
 	}
 	t.Setenv("PONT_CHECKPOINT_KIB", "-1")
 	t.Setenv("PONT_POLICY", "typo")

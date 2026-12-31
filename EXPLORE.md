@@ -1,5 +1,9 @@
 # Fork exploration on pont_only1thread
 
+Start with the [user guide](EXPLORE_USER_GUIDE.md) to run the cache
+example, instrument a simulation, choose a search policy and reproduce a
+finding. This document records design decisions and release experiments.
+
 ## Cost-based promotion and policy qualification
 
 Campaigns accept `-checkpoint-kib N` and `-policy fifo|uniform|coverage|hints|ucb|mixed`.
@@ -16,9 +20,17 @@ measures the parked process's Linux `smaps_rollup` private dirty KiB,
 evicts it when it exceeds the retention budget, and releases it when
 the next trial requires a different prefix. The budget applies at
 admission. The existing address-space and process limits apply throughout.
+When a group ends early, the controller compares the observed number of
+reuses times the baseline prefix cost against measured admission time. It
+retires an unprofitable boundary for the rest of that campaign. A rejected
+large boundary leaves smaller candidates eligible. A failed memory reading
+or resource-limited fork disables further promotion. Prefix divergence
+is an error.
 
 The command emits campaign metrics on stderr and finding IDs as JSON on
-stdout. Metrics include trials, promotions, actual reuses, evictions,
+stdout. Use `-report FILE` for a dedicated JSON report. The `-wall` flag
+limits elapsed search time between trials. The `-timeout` flag covers the
+whole workload process. Metrics include trials, promotions, actual reuses, evictions,
 peak retained private dirty KiB, worker minor faults, peak worker RSS,
 distinct failure signatures, first-failure trial and elapsed time, and
 distinct observed compiler blocks plus named coverage points.
@@ -32,16 +44,20 @@ writes to every resident heap page and forces a GC before its boundary.
 
 | Resident heap | Prefix | Root only | 64 MiB retention budget | Reuses per campaign |
 |---|---|---:|---:|---:|
-| 1 MiB | Clean | 23.8 | 23.6 | 0 |
-| 1 MiB | Write and GC | 55.2 | 29.4 | 23 |
-| 32 MiB | Clean | 163.6 | 165.4 | 0 |
-| 32 MiB | Write and GC | 691.3 | 246.4 | 23 |
+| 1 MiB | Clean | 23.0 | 24.6 | 0 |
+| 1 MiB | Write and GC | 62.6 | 31.5 | 23 |
+| 32 MiB | Clean | 160.9 | 159.2 | 0 |
+| 32 MiB | Write and GC | 737.9 | 225.5 | 23 |
 
-The 32 MiB dirty case used at most 33,856 KiB of retained private dirty
-pages. Median worker minor faults fell from 204,816 to 11,756 per
-campaign. The parity test compares every serialized trial in 32-trial
-FIFO and mixed-policy campaigns under root-only, retained and immediate
-eviction configurations. It includes selects before and after a boundary.
+The 32 MiB dirty case used at most 33,872 KiB of retained private dirty
+pages. Median worker minor faults fell from 205,123 to 11,765 per
+campaign. Earlier builds measured 691.3 and 709.0 ms root-only and
+246.4 and 209.1 ms with retention for that case. Clean runs never
+promoted a checkpoint, so differences in their timings reflect host
+variability and measurement overhead. The parity test compares every
+serialized trial in 32-trial FIFO and mixed-policy campaigns under
+root-only, retained and immediate eviction configurations. It includes
+selects before and after a boundary.
 
 ### Held-out policy evaluation
 
@@ -68,29 +84,201 @@ solved seeds out of 16.
 | 3 | Informative | 3 | 4 | 12 | 9 | 7 |
 | 3 | Misleading | 3 | 4 | 2 | 9 | 5 |
 
-The held-out test also reports total search time, first-failure time and
-trial sums over solved seeds, and coverage reached. Use the log to
-calculate time per coverage point or mean first-failure cost. These are
-two related synthetic workloads. For external validation, seeds 2003
-through 2018 were reserved for RPC, Tube isolation and Tube recovery.
+Across the 480 campaigns, 247 found and reproduced the planted failure.
+After the supervision changes, all 30 rows matched the earlier results
+for solved seeds, trial counts, first-failure trial sums and coverage.
+For three reversals with informative hints, the following means describe
+the release run. First-failure measurements use only solved seeds. The
+last column includes all 16 searches and divides total search time by
+the sum of per-campaign coverage counts.
+
+| Policy | Solved | Trial of first failure | First failure (ms) | Coverage points | ms per point |
+|---|---:|---:|---:|---:|---:|
+| Uniform | 3 | 18.7 | 14.5 | 109 | 2.80 |
+| Coverage | 4 | 11.5 | 8.8 | 111 | 2.78 |
+| Hints | 12 | 15.6 | 12.7 | 110 | 3.15 |
+| UCB | 9 | 13.3 | 10.6 | 97 | 3.36 |
+| Mixed | 7 | 12.6 | 9.4 | 107 | 3.02 |
+
+The coverage selector found a failure quickly on the four seeds it
+solved and missed twelve. Changing the hint to a misleading one dropped
+the hints policy from twelve solves to two. These related synthetic
+workloads give limited evidence for selecting a general default.
+
+For external validation, seeds 2003 through 2018 were reserved for RPC,
+Tube isolation and Tube recovery.
 The protocol assigns each selector 24 trials and a 60-second process
-deadline. Its JSON Lines ledger records observed states and fresh-process
+deadline. For a separate bounded-fanout experiment, reserve seeds 3001
+through 3004 on the same three workloads with six children per trial,
+the same trial and time budgets and unchanged selector weights. Its JSON
+Lines ledger records observed states and fresh-process
 replays of each distinct failure per campaign.
 
 ```sh
-export GOROOT="$PWD" CGO_ENABLED=0 PATH="$PWD/bin:$PATH"
+export GOROOT="$(pwd -P)" CGO_ENABLED=0
+export PATH="$GOROOT/bin:$PATH"
 PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOutPolicies$' testing/explore
 go test -run '^$' -bench '^BenchmarkCostCampaign$' -benchtime=5x -count=3 testing/explore
+PONT_CHECKPOINT_SOAK=30m go test -count=1 -v -timeout=32m -run '^TestCheckpointSoak$' testing/explore
 python3 misc/pontexplore/evaluate.py --tube "$RPC25519" --output /tmp/pont-evaluation
+python3 misc/pontexplore/evaluate.py --bounded --tube "$RPC25519" --output /tmp/pont-bounded
+python3 misc/pontexplore/evaluate.py --paired-baseline --tube "$RPC25519" --output /tmp/pont-paired
 RPC25519="$RPC25519" misc/pontexplore/release-soak.sh 3600
 ```
 
-The soak builds its binaries once, runs the held-out test, then rotates
+The soak runs the Linux matrix and builds its workloads once. It runs
+the held-out test and starts a long-lived controller alongside the
+repeated integration tests. The controller forces a promoted checkpoint
+loss every thirteenth cycle, alternating between idle and in-flight
+losses. It checks heap growth, private dirty pages and descriptor counts.
+The integration loop rotates
 the RPC campaign policy, changes workload seeds and shuffles test order.
 It checks timeouts and process loss, replays RPC and both Tube scenarios
 in fresh processes, reopens YogaDB and verifies exact Greenpack export.
-The output directory contains the logs, completed iterations and final
-result. Omitting RPC25519 selects the RPC and SDK tests alone.
+The output directory contains the logs, per-iteration RPC metrics,
+binary hashes, completed iterations and final result. Omitting `RPC25519`
+skips the Tube probes. Set it to the absolute path of a local rpc25519
+checkout to run all probes. The three Python evaluations require it.
+
+### External workload results
+
+All 240 campaigns on seeds 2003 through 2018 finished the assigned
+24 trials. Each of the five policies reached the same summed count of
+distinct per-campaign named coverage points. RPC reached 7,087, Tube
+isolation 96 and Tube recovery 48. The 5,760 trials yielded no failures.
+A previous implementation queued all alternatives at a choice site
+before inserting one scheduler mutation. It reached 7,489 RPC points.
+The current queue alternates individual alternatives with squeezes, even
+with zero fanout, to keep a many-way choice from filling a small budget.
+This cost some RPC coverage. For seed 2003, all three builds produced
+identical baseline decisions and observations before any mutation.
+
+A controller with only one parent to choose from cannot usefully allocate
+work among prefixes. This led to the optional `-fanout` control and a
+paired test on fresh seeds.
+
+For each workload below the paired comparison used all five policies,
+four fresh seeds and 24 trials, for 480 trials per row per configuration.
+The default queue spent all 480 trials on the baseline or a single change.
+A cap of six children per parent distributed candidates across the trace.
+No campaign exhausted its budget early or recorded an unreachable override.
+
+| Workload | Combined trials with cap | Deepest plan | Coverage points, default | Coverage points, cap 6 |
+|---|---:|---:|---:|---:|
+| RPC | 395 | 11 | 8,900 | 6,036 |
+| Tube isolation | 362 | 7 | 120 | 120 |
+| Tube recovery | 380 | 10 | 60 | 60 |
+
+The capped campaigns explored 1,137 combinations. On RPC, the cap yielded
+1,125 points each for uniform and hints, 1,316 for coverage, 1,185 for
+UCB and 1,285 for mixed. Each selector reached 1,780 without the cap.
+Coverage points count distinct logged names within each campaign and
+are summed across campaigns. Keep the fanout limit opt-in and compare
+both settings for a new workload.
+
+All three evaluation manifests matched the runner, RPC and Tube binaries
+from the final release soak. Across 360 external campaigns and 8,640
+trials, there were no failures or unreachable overrides. The external
+runs therefore measure exploration behavior and provide no evidence
+that any policy discovers more real bugs.
+
+### Runtime compatibility
+
+Run standard-library tests from the physical `$GOROOT/src` directory so
+that their module defaults match this toolchain. The release script
+checks the single-thread and simulation runtime tests, signals, processor
+and scheduler metrics, subprocess behavior, dependency boundaries, PIE
+builds, synctest, explorer tests and the external runner module. Pont's
+test environment reports that multiple OS threads are unavailable.
+The thread exhaustion helper checks completion on one thread. The direct
+thread creation test requires the single-thread runtime to reject the
+request. The signal helpers use pollable pipes. Debugger tests that
+need a second running thread and periodic GC that requires sysmon are
+outside this configuration.
+
+The broader test run exposed a lock count left on the single shared M
+after a goroutine yielded or exited. Pont now saves both logical nesting
+counts with each suspended goroutine and clears them on recycling.
+Direct coroutine transfers keep the donated counts. Isolation, nesting
+and iterator tests passed 1,000 repetitions each. This adds eight bytes
+to the goroutine descriptor on amd64. The OS thread remains shared,
+including any per-thread state set by application code.
+
+A long-lived controller stress run exposed a lost acknowledgment when
+a promoted checkpoint was killed as it accepted a request. The new
+socket protocol tags each request with its destination. The root sends
+one retirement notification when it reaps the promotion and discards
+stale suffix commands. A completed worker reply remains readable even
+when the promotion exits before the controller reads it. The controller
+retries lost work from the root. A further test killed the promotion
+while its worker was running. The orphaned worker initially fell to the
+controller to reap. The dedicated root now acts as a Linux child
+subreaper and waits for the worker before returning the shared mailbox.
+Five regression cases passed 1,000 repetitions each, including controller
+death, interrupted release, idle and in-flight losses and retirement with
+an unread reply. Separate tests overflow all three capture buffers and
+then reuse the same root.
+
+### Long-duration release results
+
+The first failure occurred 86 seconds into a checkpoint soak. Several
+early integration runs also read an edited shell script at teardown and
+failed their final checks. The script now parses the entire run before
+building, checks for early controller exit and verifies executable hashes.
+The table counts only completed runs with those checks and with
+alternating idle and in-flight checkpoint losses. Both included Tube.
+
+| Runtime | Duration | Integration cycles | RPC trials | Stress promotions | Forced losses | Peak live heap (bytes) | Peak root private dirty (KiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Before lock accounting change | 22 min | 162 | 7,776 | 549,488 | 42,269 | 126,680 | 920 |
+| With per-goroutine lock counts | 15 min | 111 | 5,328 | 381,543 | 29,350 | 126,520 | 920 |
+
+Heap and private dirty figures are samples from the long-lived controller
+and its root. Descriptor checks passed throughout and after close. Every
+cycle verified the planted bug in a fresh process, checked its exported
+Greenpack digest, then recorded and replayed RPC, Tube isolation and Tube
+recovery. On the final build, the rotating RPC search executed 4,812
+combined trials with a maximum depth of 17. It recorded no failures or
+unreachable overrides. Its 101 cost-based promotions yielded 293 reuses.
+Fifty promotions were retired as unprofitable when the next selected
+trial needed a different prefix.
+
+For a paired comparison, repeat seeds 1009 through 1119 in the same
+five-policy rotation, with 48 trials and six children per parent.
+Alternate which budget runs first on each seed. The two sets of 5,328
+trials matched the original run on coverage, depth, combined trial count,
+failures and unreachable overrides. Summed campaign wall time was 13.51 s
+root-only and 13.57 s with a 64 MiB budget. Retention was faster in 45
+of 111 pairs. Worker minor faults fell from 2,419,385 to 2,351,186.
+The paired run promoted 124 checkpoints, illustrating the sensitivity
+of admission to timing. Keep the root-only default.
+
+### Broader runtime qualification
+
+The unfiltered upstream runtime suite remains a release limitation. Full
+and short runs timed out in `TestStopTheWorldDeadlock` and
+`TestPreemption` respectively. Further runs encountered dependencies on
+preemption, thread creation and isolation, CPU profiling, and parallel
+readers. The goroutine leak profiling run also stalled on
+`Kubernetes13135`. Keep the experimental label.
+
+For a wider compatibility check beyond the release script, this filtered
+short run passed 532 top-level tests and examples and skipped 67. The
+command explicitly excludes another 16 tests. It needs loopback sockets
+and permission for GDB and strace to trace their test children.
+
+```sh
+export GOROOT="$(pwd -P)" CGO_ENABLED=0
+export PATH="$GOROOT/bin:$PATH"
+(
+  cd "$GOROOT/src" || exit 1
+  skip='GoroutineLeakProfile|TimePprof|VDSO|CrashDumpsAllThreads'
+  skip="$skip|Preemption|PreemptionGC|AsyncPreempt|GCFairness2?"
+  skip="$skip|LockOSThreadExit|LockOSThreadAvoidsStatePropagation|LockOSThreadTemplateThreadRace"
+  skip="$skip|PreemptionAfterSyscall|MexitSTW|ProfBufWakeup|ParallelRWMutexReaders"
+  go test -short -count=1 -timeout=4m -skip "^Test($skip)$" runtime
+)
+```
 
 ## Linux runner and bug corpus
 
@@ -106,7 +294,7 @@ the original compressed bytes too. Keep the workload executable for replay.
 From the Pont root, the following runs the planted three-decision failure.
 
 ```sh
-export GOROOT="$PWD" CGO_ENABLED=0
+export GOROOT="$(pwd -P)" CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
 cd misc/pontexplore
 go build -o /tmp/pontexplore .

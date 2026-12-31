@@ -30,6 +30,7 @@ func run() (err error) {
 	budget := flag.Int("trials", 64, "trial budget")
 	timeout := flag.Duration("timeout", time.Minute, "whole workload deadline")
 	var options campaignOptions
+	flag.IntVar(&options.fanout, "fanout", 0, "maximum candidates per trial, sampled across the trace (zero uses queue capacity)")
 	flag.StringVar(&options.policy, "policy", "fifo", "campaign allocation: fifo, uniform, coverage, hints, ucb or mixed")
 	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "maximum retained checkpoint private dirty KiB (zero for root only)")
 	flag.DurationVar(&options.wall, "wall", 0, "campaign duration checked between trials (zero uses the whole workload timeout)")

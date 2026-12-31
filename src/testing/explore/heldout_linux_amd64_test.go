@@ -22,6 +22,7 @@ func TestHeldOutPolicies(t *testing.T) {
 		t.Skip("set PONT_HELD_OUT=1 to run release evaluation")
 	}
 	t.Setenv("PONT_OPERATION", "campaign")
+	t.Setenv("PONT_FANOUT", "0")
 	t.Setenv("PONT_TRIALS", "24")
 	t.Setenv("PONT_CAMPAIGN_WALL", "2s")
 	t.Setenv("PONT_CHECKPOINT_KIB", "0")
@@ -78,7 +79,9 @@ func TestHeldOutPolicies(t *testing.T) {
 						if err = json.Unmarshal(b, &s); err != nil {
 							t.Fatal(err)
 						}
-						if s.Trials < 1 || s.Trials > 24 {
+						// An incomplete arm would bias the paired comparison.
+						if s.Seed != seed || s.Policy != mode || s.Fanout != 0 || s.Trials != 24 ||
+							s.WallLimitReached || s.Unreachable != 0 || s.DistinctFailures > 1 {
 							t.Fatal(s)
 						}
 						total.Trials += s.Trials

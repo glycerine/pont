@@ -6,6 +6,7 @@ package runtime_test
 
 import (
 	"internal/testenv"
+	"iter"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,6 +26,57 @@ func TestOnethreadDefault(t *testing.T) {
 		if len(threads) != 1 {
 			t.Fatalf("got %d OS threads", len(threads))
 		}
+	}
+}
+
+func TestOnethreadLockIsolation(t *testing.T) {
+	check := func(want uint32) {
+		t.Helper()
+		if ext, in := runtime.LockOSCounts(); ext != want || in != 0 {
+			t.Errorf("got lock counts %d, %d, want %d, 0", ext, in, want)
+		}
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for range 10 {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			check(0)
+			runtime.UnlockOSThread()
+			runtime.LockOSThread()
+			runtime.LockOSThread()
+			runtime.Gosched()
+			check(2)
+			// Exit with both locks still held. The next goroutine may
+			// reuse this g, but must start with zero nesting.
+		}()
+		runtime.Gosched()
+		check(1)
+		<-done
+		check(1)
+	}
+}
+
+// A direct coroutine switch transfers the caller's lock state. An
+// ordinary scheduler yield inside the iterator must preserve that state.
+func TestOnethreadLockTransfer(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	next, stop := iter.Pull(func(yield func(uint32) bool) {
+		runtime.Gosched()
+		count, _ := runtime.LockOSCounts()
+		yield(count)
+	})
+	defer stop()
+	if count, ok := next(); !ok || count != 1 {
+		t.Fatalf("iterator got count %d, ok %v", count, ok)
+	}
+	if _, ok := next(); ok {
+		t.Fatal("unexpected second yield")
+	}
+	if count, _ := runtime.LockOSCounts(); count != 1 {
+		t.Fatalf("caller got count %d after iterator exit", count)
 	}
 }
 

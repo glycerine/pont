@@ -20,6 +20,7 @@ type campaignTrial struct {
 }
 
 type costStats struct {
+	Fanout, CombinedTrials, MaxDepth                   int
 	PromotionNS, ReusedPrefixNS, RootOverheadNS        int64
 	FailedPromotions, UnprofitableEvictions            int
 	Seed                                               uint64

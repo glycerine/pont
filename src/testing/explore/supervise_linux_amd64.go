@@ -139,14 +139,25 @@ func supervise(pid, control int, b *mailbox) syscall.Errno {
 	if e == 0 {
 		e = err
 	}
-	b.status = status
-	b.faults, b.rss = usage.Minflt, usage.Maxrss
+	// A retiring checkpoint can have a completed worker response in
+	// flight. Only the direct supervisor of a worker owns its report.
+	if b.server != pid {
+		b.status = status
+		b.faults, b.rss = usage.Minflt, usage.Maxrss
+	}
 	return e
 }
 
 // Install the limit only in the forked process, without raising a limit
 // imposed by the host. Descendants inherit it.
 func limitChild(maxBytes uint64) syscall.Errno {
+	// Only the dedicated root adopts descendants. If a promotion dies
+	// during a trial its worker gets SIGKILL from PR_SET_PDEATHSIG, but
+	// may still be running until the root waits for it.
+	const prSetChildSubreaper = 36
+	if _, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0, 0, 0, 0); e != 0 {
+		return e
+	}
 	lim := syscall.Rlimit{Cur: maxBytes, Max: maxBytes}
 	_, _, e := syscall.RawSyscall(syscall.SYS_SETRLIMIT, syscall.RLIMIT_AS, uintptr(unsafe.Pointer(&lim)), 0)
 	return e

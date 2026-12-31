@@ -690,6 +690,11 @@ type g struct {
 	// and check for debt in the malloc hot path. The assist ratio
 	// determines how this corresponds to scan work debt.
 	gcAssistBytes int64
+
+	// Pont multiplexes logical OS thread locks on one M. These counts
+	// belong to a suspended goroutine until execute runs it again.
+	savedLockedExt uint32
+	savedLockedInt uint32
 }
 
 // gTrackingPeriod is the number of transitions out of _Grunning between

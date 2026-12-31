@@ -89,6 +89,12 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 	p.stats.Seed = seed
 	startNS := monotonic()
 	failures := map[string]bool{}
+	if value := os.Getenv("PONT_FANOUT"); value != "" {
+		p.stats.Fanout, err = strconv.Atoi(value)
+		if err != nil || p.stats.Fanout < 0 || p.stats.Fanout > 100000 {
+			return stats, errors.New("explore: invalid fanout")
+		}
+	}
 	var wall time.Duration
 	if value := os.Getenv("PONT_CAMPAIGN_WALL"); value != "" {
 		wall, err = time.ParseDuration(value)
@@ -153,6 +159,11 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		if err != nil {
 			return costStats{}, err
 		}
+		depth := len(q.plan) + len(q.overrides)
+		if depth > 1 {
+			p.stats.CombinedTrials++
+		}
+		p.stats.MaxDepth = max(depth, p.stats.MaxDepth)
 		policy.observe(r, q.parent)
 		p.stats.MinorFaults += r.MinorFaults
 		p.stats.PeakWorkerKiB = max(p.stats.PeakWorkerKiB, r.PeakKiB)
@@ -166,16 +177,21 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 				return costStats{}, err
 			}
 		}
-		queue = q.extend(queue, i, r, capacity)
+		queue = q.extend(queue, i, r, capacity, p.stats.Fanout)
 	}
 	p.stats.DistinctFailures = len(failures)
 	p.stats.CoverPoints = len(policy.blocks) + len(policy.events)
 	return p.stats, nil
 }
 
-func (q campaignTrial) extend(queue []campaignTrial, i int, r Result, capacity int) []campaignTrial {
-	// Generate squeezes before overrides to visit each combination once.
-	// Interleave kinds so a long scheduler trace cannot consume every slot.
+// extend interleaves select/timer alternatives with scheduler squeezes.
+// Once an override has been made only later overrides are added, so each
+// combination has a unique path. When fanout is set, divide the available
+// slots between kinds and sample across each remaining range.
+func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capacity, fanout int) []campaignTrial {
+	if len(queue) >= capacity {
+		return queue
+	}
 	start, index := 0, 0
 	if n := len(q.plan); n > 0 {
 		a := q.plan[n-1]
@@ -184,19 +200,38 @@ func (q campaignTrial) extend(queue []campaignTrial, i int, r Result, capacity i
 	if n := len(q.overrides); n > 0 {
 		index = q.overrides[n-1].Index + 1
 	}
-	limit := decisions(r.Trace)
-	for len(queue) < capacity && (index < len(r.Choices) || start < limit) {
-		if index < len(r.Choices) && len(q.overrides) < 32 {
-			d := r.Choices[index]
-			for pick := 1; pick < len(d.Candidates) && len(queue) < capacity; pick++ {
-				queue = append(queue, campaignTrial{i, q.plan, append(slices.Clone(q.overrides), Override{Index: index, Kind: d.Kind, Pick: pick})})
+	schedules, alternatives := 0, 0
+	if len(q.overrides) == 0 && len(q.plan) < 32 {
+		schedules = max(0, decisions(r.Trace)-start)
+	}
+	if len(q.overrides) < 32 {
+		for _, d := range r.Choices[index:] {
+			alternatives += len(d.Candidates) - 1
+		}
+	}
+	ns, na := schedules, alternatives
+	if fanout > 0 {
+		fanout = min(fanout, capacity-len(queue))
+		na = min(alternatives, max((fanout+1)/2, fanout-schedules))
+		ns = min(schedules, fanout-na)
+	}
+	// Visit alternatives by flat ordinal, retaining each contest's Pick.
+	offset := 0
+	for k := 0; k < max(ns, na) && len(queue) < capacity; k++ {
+		if k < na {
+			ordinal := k * alternatives / na
+			for offset+len(r.Choices[index].Candidates)-1 <= ordinal {
+				offset += len(r.Choices[index].Candidates) - 1
+				index++
 			}
+			d := r.Choices[index]
+			o := Override{Index: index, Kind: d.Kind, Pick: 1 + ordinal - offset}
+			queue = append(queue, campaignTrial{parent, q.plan, append(slices.Clone(q.overrides), o)})
 		}
-		if start < limit && len(q.overrides) == 0 && len(q.plan) < 32 && len(queue) < capacity {
-			queue = append(queue, campaignTrial{i, append(slices.Clone(q.plan), Action{start, 1}), nil})
+		if k < ns && len(queue) < capacity {
+			a := Action{Start: start + k*schedules/ns, Duration: 1}
+			queue = append(queue, campaignTrial{parent, append(slices.Clone(q.plan), a), nil})
 		}
-		index++
-		start++
 	}
 	return queue
 }

@@ -9,6 +9,7 @@ package runtime
 import (
 	"internal/abi"
 	"internal/goarch"
+	"internal/goexperiment"
 	"internal/goos"
 	"internal/runtime/atomic"
 	"internal/runtime/gc"
@@ -504,7 +505,8 @@ func (rw *RWMutex) Unlock() {
 
 func LockOSCounts() (external, internal uint32) {
 	gp := getg()
-	if gp.m.lockedExt+gp.m.lockedInt == 0 {
+	// Pont tracks nesting without binding a goroutine to the shared M.
+	if goexperiment.Onethread || gp.m.lockedExt+gp.m.lockedInt == 0 {
 		if gp.lockedm != 0 {
 			panic("lockedm on non-locked goroutine")
 		}
