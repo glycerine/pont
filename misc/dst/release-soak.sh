@@ -32,11 +32,30 @@ if [[ -n ${RPC25519:-} ]]; then
  (cd "$RPC25519" && go test -c -tags=synctest -o "$out/tube" "$GOROOT/misc/dsim/tubeprobe/cluster_test.go")
 fi
 cd "$out"
+record_replay_probe() {
+ local binary=$1 test_name=$2 seed=$3 archive=$4
+ local args=(-db corpus -bin "$binary" -run "^$test_name$" -seed "$seed" -timeout 90s)
+ ./runner "${args[@]}" record "$archive"
+ # Reproducing a crash or a truncated timeout is valid replay, but it
+ # cannot qualify a probe that should run through its final assertions.
+ python3 - "$archive" "$test_name" "$seed" <<'PYTHON'
+import gzip, json, sys
+path, name, seed = sys.argv[1:]
+with open(path, "rb") as f:
+    if f.readline() != b"PONT2\n":
+        raise SystemExit(f"unexpected archive format in {path}")
+    archive = json.loads(gzip.decompress(f.read()))
+r = archive["Result"]
+failures = [e["Name"] for e in r["Events"] or [] if e["Kind"] == "failure"]
+if (archive["Test"] != name or archive["Seed"] != int(seed) or
+        r["Status"] or r["TimedOut"] or failures or not r["Trace"] or not r["Events"]):
+    raise SystemExit(f"{name} seed {seed}: status={r['Status']} timeout={r['TimedOut']} failures={failures}")
+PYTHON
+ ./runner "${args[@]}" replay "$archive"
+}
 # Exercise a forced GC across the automatic probe and explicit replay. A
 # variable number of background scavenger yields used to change this queue.
-for op in record replay; do
- ./runner -db corpus -bin ./rpc -run TestForkRPC -seed 1010 "$op" rpc.pont
-done
+record_replay_probe ./rpc TestForkRPC 1010 rpc.pont
 PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Quanta|Guidance|Training)$' -test.v -test.timeout=10m
 sha256sum explore runner rpc demo > builds.sha256
 if [[ -f tube ]]; then sha256sum tube >> builds.sha256; fi
@@ -92,9 +111,7 @@ with open("rpc-stats.json") as report, open("rpc-ids.json") as ids:
 with open("rpc.jsonl", "a") as ledger:
     print(json.dumps(stats), file=ledger)
 PYTHON
- for op in record replay; do
- ./runner -db corpus -bin ./rpc -run TestForkRPC -seed "$seed" "$op" rpc.pont
- done
+ record_replay_probe ./rpc TestForkRPC "$seed" rpc.pont
  if [[ -f tube ]]; then
  if (( iteration % 8 == 0 )); then
  ./runner -db corpus -bin ./tube -run '^TestFailovers$' -seed "$seed" -timeout 90s -trials 2 -report failovers.json -ids campaign > failovers.ids
@@ -106,11 +123,10 @@ with open("failovers.json") as stream:
             stats["Maxima"]["acknowledged writes"] != "3" or stats["Transitions"] < 2):
         raise SystemExit(f"failed repeated leader changes: {stats}")
 PYTHON
+ record_replay_probe ./tube TestFailovers "$seed" failovers.pont
  fi
  for name in TestCluster TestRecovery; do
- for op in record replay; do
- ./runner -db corpus -bin ./tube -run "$name" -seed "$seed" "$op" tube.pont
- done
+ record_replay_probe ./tube "$name" "$seed" tube.pont
  done
  fi
  iteration=$((iteration+1))

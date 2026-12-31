@@ -138,7 +138,13 @@ func runRecovery(t *testing.T, repeat bool) {
 		}
 		time.Sleep(5 * time.Second)
 		before := cluster.Nodes[leader].Inspect().State.CommitIndex
-		c, err := explore.Freeze(func() {
+		var limits explore.Limits
+		if repeat {
+			// Two elections and catch-ups can exceed ten host seconds
+			// under ARM64 system emulation. Keep virtual time unchanged.
+			limits.Timeout = 30 * time.Second
+		}
+		c, err := explore.FreezeWith(limits, func() {
 			if repeat {
 				checkFailovers(cluster, session, leader, term, before)
 				return

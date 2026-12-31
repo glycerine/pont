@@ -12,6 +12,40 @@ import (
 	"testing/explore"
 )
 
+func TestLearningIntegrity(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SaveLearning("scope", make([]byte, learningLimit+1)); err == nil {
+		t.Fatal("accepted oversized history")
+	}
+	want := []byte("observations")
+	if err := s.SaveLearning("scope", want); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := s.Learning("scope"); err != nil || !bytes.Equal(b, want) {
+		t.Fatal(b, err)
+	}
+	if ids, err := s.IDs(); err != nil || len(ids) != 0 {
+		t.Fatal("history listed as finding", ids, err)
+	}
+	key := learningPrefix + idOf([]byte("scope"))
+	b, ok, _, _, err := s.s.Get(key)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	b = bytes.Clone(b)
+	b[len(b)-1] ^= 1
+	if _, err := s.s.Put(key, b, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Learning("scope"); err == nil {
+		t.Fatal("accepted damaged history")
+	}
+}
+
 func TestReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "corpus")
 	open := func() *Store {

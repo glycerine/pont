@@ -15,6 +15,7 @@ import (
 )
 
 func TestLearningReopen(t *testing.T) {
+	t.Setenv("GOGC", "100")
 	d := t.TempDir()
 	binary := filepath.Join(d, "demo.test")
 	if out, err := exec.Command("go", "test", "-c", "-o", binary, "./demo").CombinedOutput(); err != nil {
@@ -75,5 +76,55 @@ func TestLearningReopen(t *testing.T) {
 		if _, err := s.Get(id); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// A failed harness must preserve completed findings without publishing
+// the controller's pending training update.
+func TestInterruptedCampaign(t *testing.T) {
+	d := t.TempDir()
+	binary := filepath.Join(d, "long.test")
+	if out, err := exec.Command("go", "test", "-c", "-tags=pontfixture", "-o", binary, "./test_vectors/spool").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	t.Setenv("TMPDIR", d)
+	s, err := bugs.Open(filepath.Join(d, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	opts := campaignOptions{report: filepath.Join(d, "stats.json")}
+	run := func() error {
+		return opts.runWorkload(s, "campaign", binary, "TestLong", "", 42, 4, 30*time.Second)
+	}
+	t.Setenv("PONT_FIXTURE_INTERRUPT", "1")
+	if err := run(); err == nil {
+		t.Fatal("accepted failing harness")
+	}
+	paths, err := filepath.Glob(filepath.Join(d, "pont-campaign-*", "training.out"))
+	if err != nil || len(paths) != 1 {
+		t.Fatal("missing pending training", paths, err)
+	}
+	ids, err := s.IDs()
+	if err != nil || len(ids) != 4 {
+		t.Fatal(ids, err)
+	}
+	// Remove all intermediate files before replaying the imported records.
+	if err := os.RemoveAll(filepath.Dir(paths[0])); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PONT_FIXTURE_INTERRUPT", "")
+	for _, id := range ids {
+		if err := (campaignOptions{}).runWorkload(s, "replay", binary, "", id, 42, 4, 30*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(opts.report)
+	var r struct{ TrainingLoaded, TrainingSaved, TraceChunks, ReusedChunks int }
+	if err != nil || json.Unmarshal(b, &r) != nil || r.TrainingLoaded != 0 || r.TrainingSaved != 3 || r.TraceChunks == 0 || r.ReusedChunks == 0 {
+		t.Fatal(string(b), err)
 	}
 }

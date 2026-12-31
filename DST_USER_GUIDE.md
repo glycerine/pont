@@ -139,8 +139,8 @@ only a JSON array of finding IDs. The summary goes to standard error with
 the workload logs. A successful campaign can find bugs and exit with
 status zero. Check the array in CI.
 
-In the seed-42 example, the queue ran out of candidates after eight trials.
-Two executions failed the same invariant. Look for `DistinctFailures: 1`
+On the tested Linux/amd64 build the seed-42 search exhausted the queue
+after 16 trials. Four executions failed the same invariant. Look for `DistinctFailures: 1`
 and `MaxDepth` of at least two. The test binary may print 0% coverage
 because only its forked workers ran the cache code. Their coverage feeds
 `CoverPoints` in the campaign report.
@@ -219,8 +219,10 @@ for field in ("Action", "Then", "Overrides", "Events"):
 PY
 ```
 
-In the reduced cache example, look for one-decision squeezes at starts
-0 and 1. The event sequence includes the older-version hint, invalidation,
+On this build the reduced cache example used one-decision squeezes at
+starts 0 and 2. A contest with the awakened consumer falls between the
+two producer pairs. Check your own archive for the exact indices.
+The event sequence includes the older-version hint, invalidation,
 publication, visibility and the failed invariant.
 
 For a regression test after fixing the bug, run the reduced interventions
@@ -659,7 +661,7 @@ with two one-decision squeezes.
 ```go
 r, err := c.RunPlan([]explore.Action{
     {Start: 0, Duration: 1},
-    {Start: 1, Duration: 1},
+    {Start: 2, Duration: 1},
 })
 if err != nil { t.Fatal(err) }
 t.Log(r.Signature(), r.Events)

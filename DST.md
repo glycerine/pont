@@ -74,6 +74,14 @@ Shared pages count once per mapping and short peaks can fall between
 samples. These numbers describe process footprints. The admission
 decision uses private dirty pages.
 
+After the scavenger change, the same three-sample, five-campaign
+benchmark measured 731.4 ms root-only and 224.2 ms retained for the
+32 MiB dirty case. Median worker minor faults fell from 205,402 to
+12,005. With the controller reaching 69,904 KiB over repeated campaigns,
+the median sampled aggregate peak rose from 181,296 to 251,308 KiB.
+The clean 32 MiB case again made no promotions. Repeated measurements
+include heap space still resident from earlier campaigns.
+
 ### Automatic policy selection
 
 The default is `-policy auto` for both fixed and variable quanta. Each
@@ -166,6 +174,23 @@ per case and a separate set of 48 cases.
 | UCB | 56 | 11.5 | 596 | 12 |
 | Mixed | 49 | 11.2 | 631 | 14 |
 | LinUCB | 56 | 14.4 | 656 | 13 |
+
+In the release run, auto solved 28 of the 32 unhinted schedule cases
+and reached 224 coverage points. Uniform solved 14 and reached 218.
+The table below uses elapsed search time, including unsuccessful cases
+in the cost per point. The first failure mean includes solved cases
+only. These timings include concurrent host activity.
+
+| Schedule policy | Mean ms to first failure | ms per distinct coverage point |
+|---|---:|---:|
+| Auto | 15.0 | 4.64 |
+| FIFO | 16.4 | 3.61 |
+| Uniform | 15.3 | 4.06 |
+| Coverage | 12.9 | 3.93 |
+| Hints | 15.4 | 4.18 |
+| UCB | 12.5 | 4.55 |
+| Mixed | 12.9 | 4.42 |
+| LinUCB | 17.8 | 4.58 |
 
 Auto solved the most schedule cases. An earlier comparison before
 discounted credit on seeds 6001 through 6032 gave auto 152 solves out of 192, LinUCB 134
@@ -294,7 +319,11 @@ the RPC campaign policy, changes workload seeds and shuffles test order.
 It checks timeouts and process loss, replays RPC, Tube isolation and
 Tube recovery in fresh processes, checks learning across YogaDB reopens
 and verifies exact Greenpack export. Every eighth iteration also runs
-two trials of the repeated leader failure probe when Tube is available.
+two trials of the repeated leader failure probe and independently
+records and replays its baseline when Tube is available. A probe
+recording must have the requested seed and test, a nonempty trace,
+observations, a clean exit and no timeout or failed assertion. Even a
+perfect replay of a truncated recording fails this gate.
 The output directory contains the logs, per-iteration RPC metrics,
 binary hashes, completed iterations and final result. Omitting `RPC25519`
 skips the Tube probes. Set it to the absolute path of a local rpc25519
@@ -378,6 +407,15 @@ Five regression cases passed 1,000 repetitions each, including controller
 death, interrupted release, idle and in-flight losses and retirement with
 an unread reply. Separate tests overflow all three capture buffers and
 then reuse the same root.
+
+RPC seed 1010 exposed a replay mismatch at decision 425. The automatic
+test probe and explicit replay inherited different amounts of
+reclaimable memory. The background scavenger yielded once per batch,
+putting an extra system goroutine in the recorded queue. In exploration
+workers it now finishes one wake before parking. Ordinary simulations
+retain their fairness yield. The decision checks are unchanged.
+Independent record and replay processes passed 202 pairs including
+seed 42, seed 1010 and the range 1009 through 1208.
 
 ### Long-duration release results
 
@@ -517,14 +555,13 @@ small synthetic campaigns. A useful hint improved mixed here, while
 absent hints yielded the same solve count as uniform. It does not
 establish a general speedup over a well-chosen fixed budget.
 
-The release script now runs both held-out suites and exercises automatic
+The release script runs all four held-out suites and exercises automatic
 quantum selection on the broken and corrected batch each iteration.
 A 40-second smoke run without Tube completed seven iterations in 44
 seconds across all five rotating policies. Each iteration replayed the
 broken batch and checked that the corrected one produced no bug IDs.
 The concurrent checkpoint stress test completed 17,034 promotions and
-1,311 forced checkpoint losses. The existing long-duration measurements
-predate this change.
+1,311 forced checkpoint losses.
 
 ### Broader runtime qualification
 
@@ -663,6 +700,8 @@ archive also replayed in a fresh process. `TestFailovers` keeps one live
 client through two successive leader crashes, elections and restarts.
 It checks the commit index, convergence and every acknowledged key
 after each of three writes, and reports the leader transitions.
+The two-failover worker has a 30-second deadline to allow for ARM64
+system emulation. The default worker deadline remains ten seconds.
 
 PONT2 archives bind the executable SHA-256, Pont version, runtime settings,
 seed and setup digest. Replay checks the interleaved decisions while the
@@ -709,10 +748,15 @@ Copy those three files to an arm64 Linux machine or a full-system
   -quanta auto -policy mixed -trials 12 campaign
 ```
 
-In a QEMU guest with 4 KiB pages, the seed-42 campaign found the batch
-bug at 1,024 polls and replayed it. The corrected workload produced no
-findings. The Tube isolation and recovery probes each recorded and
-replayed in separate processes. Replay requires the exact saved binary.
+In a full-system QEMU guest with 4 KiB pages, the seed-42 campaign found
+the batch bug at 1,024 polls and replayed it. The corrected workload
+produced no findings. The guest ran the explorer and YogaDB tests and
+two successive `TestLostReply` campaigns. The second campaign loaded
+the first intervention and saved two. Both reproduced and reduced
+the same finding. RPC, Tube isolation, client recovery and two leader
+failovers recorded 5,387, 534, 2,711 and 6,470 scheduler words respectively.
+All four workers finished without a timeout or failed assertion and
+replayed in fresh processes. Replay requires the exact saved binary.
 
 The experimental release gates below track the broader runtime audit and
 supported-toolchain qualification. The runner supports FIFO-boundary
