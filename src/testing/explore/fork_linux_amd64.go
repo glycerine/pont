@@ -361,6 +361,9 @@ func (c *Checkpoint) run(plan []Action, overrides []Override, promote int) (Resu
 	b.timeout = false
 	suffix := plan
 	if p := c.cache; p != nil {
+		if p.quantum != c.quantum {
+			return r, errors.New("explore: promoted checkpoint has a different quantum")
+		}
 		if !p.matches(plan) {
 			return r, errors.New("explore: plan outside promoted prefix")
 		}

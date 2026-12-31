@@ -21,6 +21,7 @@ import (
 
 type campaignOptions struct {
 	quantum        int
+	quanta         string
 	fanout         int
 	policy, report string
 	checkpointKiB  int64
@@ -37,6 +38,18 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 	if options.quantum != 0 && op != "record" && op != "campaign" {
 		return errors.New("-quantum applies to record and campaign only, replay and reduce use the archived value")
 	}
+	quanta, err := explore.ParseQuanta(options.quanta)
+	if err != nil {
+		return err
+	}
+	if len(quanta) > 0 {
+		if op != "campaign" || options.quantum != 0 {
+			return errors.New("-quanta requires a campaign without a fixed -quantum")
+		}
+		if budget < len(quanta) {
+			return errors.New("need at least one trial per quantum")
+		}
+	}
 	if options.fanout < 0 || options.fanout > 100000 {
 		return errors.New("-fanout must be between 0 and 100000")
 	}
@@ -51,7 +64,7 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 	default:
 		return fmt.Errorf("unknown policy %q", options.policy)
 	}
-	binary, err := filepath.Abs(binary)
+	binary, err = filepath.Abs(binary)
 	if err != nil {
 		return err
 	}
@@ -109,7 +122,7 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 		"PONT_CONTROL_DIR="+dir, "PONT_TRIALS="+strconv.Itoa(budget),
 		"PONT_OPERATION="+op, "GO_DSIM_SEED="+strconv.FormatUint(seed, 10),
 		"PONT_FANOUT="+strconv.Itoa(options.fanout), "PONT_POLICY="+options.policy, "PONT_CHECKPOINT_KIB="+strconv.FormatInt(options.checkpointKiB, 10),
-		"PONT_QUANTUM="+strconv.Itoa(options.quantum), "PONT_CAMPAIGN_WALL="+wall)
+		"PONT_QUANTUM="+strconv.Itoa(options.quantum), "PONT_QUANTA="+options.quanta, "PONT_CAMPAIGN_WALL="+wall)
 	cmd.Stderr = os.Stderr
 	cmd.Stdout = os.Stderr
 	runErr := cmd.Run()
@@ -154,6 +167,18 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, test, inpu
 		}
 		if !json.Valid(stats) {
 			return errors.New("invalid campaign report")
+		}
+		// An older workload would silently ignore PONT_QUANTA.
+		if len(quanta) > 0 {
+			var report struct{ Quanta []struct{ Quantum uint32 } }
+			if json.Unmarshal(stats, &report) != nil || len(report.Quanta) != len(quanta) {
+				return errors.New("missing quantum statistics: rebuild the workload with this version of Pont")
+			}
+			for i, q := range quanta {
+				if report.Quanta[i].Quantum != q {
+					return errors.New("workload used different quanta than requested")
+				}
+			}
 		}
 		if options.report != "" {
 			if err = writeOutput(options.report, append(stats, '\n')); err != nil {

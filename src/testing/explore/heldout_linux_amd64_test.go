@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 )
@@ -114,6 +115,77 @@ func TestHeldOutPolicies(t *testing.T) {
 				}
 				t.Logf("width=%d hint=%s policy=%s solved=%d/16 trials=%d firstTrialSum=%d firstNsSum=%d coverPoints=%d wallNs=%d", width, hint, mode, total.Solved, total.Trials, total.FirstTrial, total.FirstNS, total.States, total.WallNS)
 			}
+		}
+	}
+}
+
+// Compare the same hidden read window and later ordering fault across
+// policies. Each campaign starts cold. Only the observation can supply
+// a hint, and the hint does not identify which later pair must race.
+func TestHeldOutQuanta(t *testing.T) {
+	if os.Getenv("PONT_HELD_OUT") != "1" {
+		t.Skip("set PONT_HELD_OUT=1 to run release evaluation")
+	}
+	t.Setenv("PONT_QUANTA", "512,768,1024,1280")
+	t.Setenv("PONT_FANOUT", "0")
+	t.Setenv("PONT_CAMPAIGN_WALL", "")
+	t.Setenv("PONT_CHECKPOINT_KIB", "0")
+	for _, hint := range []string{"absent", "informative", "misleading"} {
+		for _, mode := range []string{"uniform", "ucb", "mixed"} {
+			t.Setenv("PONT_POLICY", mode)
+			var solved, firstSum, targetTrials int
+			for seed := uint64(2001); seed <= 2016; seed++ {
+				rng := rand.New(rand.NewPCG(seed, 17))
+				order := rng.Perm(4)
+				site := rng.IntN(6)
+				runtime.ResetDsimSeed(seed)
+				c, err := Freeze(func() {
+					var progress uint32
+					ch := make(chan uint32, 1)
+					go func() { ch <- atomic.LoadUint32(&progress) }()
+					for range 3000 {
+						atomic.AddUint32(&progress, 1)
+					}
+					n := int(<-ch)
+					near := func(i int) bool {
+						center := 512 + 256*i
+						return center-48 <= n && n <= center+48
+					}
+					Sometimes("read window", hint == "informative" && near(order[0]) || hint == "misleading" && near(order[1]))
+					for i := range 6 {
+						rev := reordered()
+						Always("read before reordering", !(rev && i == site && near(order[0])))
+					}
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var first Result
+				stats, err := c.campaign(seed, 16, func(_ string, r Result) error {
+					if !first.Failed() {
+						first = r
+					}
+					return nil
+				})
+				if err != nil || stats.Trials != 16 || stats.Unreachable != 0 || stats.DistinctFailures > 1 {
+					t.Fatal(stats, err)
+				}
+				targetTrials += stats.Quanta[order[0]].Trials
+				if first.Failed() {
+					if first.Signature() != `"read before reordering"` || len(first.Plan()) == 0 {
+						t.Fatal(first)
+					}
+					if err := c.Replay(first); err != nil {
+						t.Fatal(err)
+					}
+					solved++
+					firstSum += stats.FirstFailureTrial
+				}
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Logf("hint=%s policy=%s solved=%d/16 targetTrials=%d/256 firstTrialSum=%d", hint, mode, solved, targetTrials, firstSum)
 		}
 	}
 }

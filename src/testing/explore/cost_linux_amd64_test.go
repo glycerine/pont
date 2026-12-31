@@ -46,7 +46,7 @@ func TestCostRetention(t *testing.T) {
 	}{
 		{0, 1, 0, 0}, {1 << 20, 1 << 60, 0, 0}, {1, 1, 1, 0}, {1 << 20, 1, 0, 3},
 	} {
-		p := retention{base: base, candidates: slices.Clone(candidates), overhead: tc.overhead, budgetKiB: tc.budget}
+		p := retention{stats: new(costStats), base: base, candidates: slices.Clone(candidates), overhead: tc.overhead, budgetKiB: tc.budget}
 		var results []Result
 		for i, q := range pending {
 			if err := p.prepare(c, pending[i:]); err != nil {
@@ -166,7 +166,12 @@ func TestCostCampaignParity(t *testing.T) {
 	defer c.Close()
 	t.Setenv("PONT_OPERATION", "campaign")
 	t.Setenv("PONT_TRIALS", "32")
-	for _, mode := range []string{"fifo", "mixed"} {
+	baseQuantum := c.quantum
+	for _, config := range []struct{ mode, quanta string }{
+		{"fifo", ""}, {"mixed", ""}, {"mixed", "65536,4096"},
+	} {
+		mode := config.mode
+		t.Setenv("PONT_QUANTA", config.quanta)
 		t.Setenv("PONT_POLICY", mode)
 		var reference []byte
 		for _, budget := range []string{"0", "65536", "1"} {
@@ -200,6 +205,9 @@ func TestCostCampaignParity(t *testing.T) {
 			var s costStats
 			if err = json.Unmarshal(raw, &s); err != nil {
 				t.Fatal(err)
+			}
+			if config.quanta != "" && (len(s.Quanta) != 2 || s.Quanta[0].Trials < 2 || s.Quanta[1].Trials < 2 || c.quantum != baseQuantum || c.cache != nil) {
+				t.Fatal("quantum state leaked or missing trials", s)
 			}
 			if mode == "fifo" && budget == "65536" && s.Resumes == 0 {
 				t.Fatal("failed to exercise reuse", s)

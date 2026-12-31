@@ -35,7 +35,7 @@ func newAllocator(mode string, seed uint64) (*allocator, error) {
 
 // An arm owns the interventions generated from one trial. Give the parent
 // credit for its child's observations. Each new arm starts with one sample.
-func (a *allocator) observe(r Result, parent int) {
+func (a *allocator) observe(r Result, parent int) float64 {
 	novel, hint := false, false
 	for _, b := range r.Blocks {
 		if !a.blocks[b] {
@@ -67,6 +67,15 @@ func (a *allocator) observe(r Result, parent int) {
 		a.arms[parent].reward += reward
 	}
 	a.arms = append(a.arms, arm{1, reward})
+	return reward
+}
+
+func (a *allocator) score(reward float64, visits, step int) float64 {
+	score := reward / float64(visits)
+	if a.mode == "ucb" || a.mode == "mixed" && step%2 == 0 {
+		score += math.Sqrt(2 * math.Log(float64(step+1)) / float64(visits))
+	}
+	return score
 }
 
 func (a *allocator) choose(queue []campaignTrial, step int) int {
@@ -82,13 +91,7 @@ func (a *allocator) choose(queue []campaignTrial, step int) int {
 	for k := 0; k < min(len(queue), 32); k++ {
 		i := (start + k) % len(queue)
 		n := a.arms[queue[i].parent]
-		score := n.reward / float64(n.visits)
-		if a.mode == "ucb" || a.mode == "mixed" {
-			score += math.Sqrt(2 * math.Log(float64(step+1)) / float64(n.visits))
-		}
-		if a.mode == "mixed" && step%2 == 1 {
-			score = n.reward / float64(n.visits)
-		}
+		score := a.score(n.reward, n.visits, step)
 		if score > high {
 			best, high = i, score
 		}

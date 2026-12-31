@@ -41,10 +41,16 @@ func (c *Checkpoint) Control(seed uint64, setup string) (handled bool, err error
 		return os.Rename(path+".tmp", path)
 	}
 	op := os.Getenv("PONT_OPERATION")
+	if op != "campaign" && os.Getenv("PONT_QUANTA") != "" {
+		return true, errors.New("explore: -quanta applies to campaigns only")
+	}
 	if value := os.Getenv("PONT_QUANTUM"); value != "" && (op == "campaign" || op == "record") {
 		q, err := strconv.ParseUint(value, 10, 32)
 		if err != nil {
 			return true, errors.New("explore: invalid quantum")
+		}
+		if q != 0 && os.Getenv("PONT_QUANTA") != "" {
+			return true, errors.New("explore: choose either -quantum or -quanta")
 		}
 		if q != 0 {
 			defer func(old uint32) { c.quantum = old }(c.quantum)
@@ -96,14 +102,26 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 	if c.box == nil || recording {
 		return stats, errors.New("explore: campaign requires an open checkpoint")
 	}
-	p := retention{}
-	p.stats.Seed = seed
-	p.stats.Quantum = c.quantum
+	quanta, err := ParseQuanta(os.Getenv("PONT_QUANTA"))
+	if err != nil {
+		return stats, err
+	}
+	if len(quanta) > budget {
+		return stats, errors.New("explore: need at least one trial per quantum")
+	}
+	mode := os.Getenv("PONT_POLICY")
+	if len(quanta) == 0 {
+		quanta = []uint32{c.quantum}
+		stats.Quantum = c.quantum
+	} else if mode == "" {
+		mode = "mixed"
+	}
+	stats.Seed = seed
 	startNS := monotonic()
 	failures := map[string]bool{}
 	if value := os.Getenv("PONT_FANOUT"); value != "" {
-		p.stats.Fanout, err = strconv.Atoi(value)
-		if err != nil || p.stats.Fanout < 0 || p.stats.Fanout > 100000 {
+		stats.Fanout, err = strconv.Atoi(value)
+		if err != nil || stats.Fanout < 0 || stats.Fanout > 100000 {
 			return stats, errors.New("explore: invalid fanout")
 		}
 	}
@@ -114,57 +132,85 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 			return costStats{}, errors.New("explore: invalid campaign duration")
 		}
 	}
+	var budgetKiB int64
 	if limit := os.Getenv("PONT_CHECKPOINT_KIB"); limit != "" {
-		p.budgetKiB, err = strconv.ParseInt(limit, 10, 64)
-		if err != nil || p.budgetKiB < 0 {
+		budgetKiB, err = strconv.ParseInt(limit, 10, 64)
+		if err != nil || budgetKiB < 0 {
 			return costStats{}, errors.New("explore: invalid checkpoint budget")
 		}
 	}
+	oldQuantum := c.quantum
 	defer func() {
 		err = errors.Join(err, c.release())
+		c.quantum = oldQuantum
 		stats.WallNS = monotonic() - startNS
 	}()
-	policy, err := newAllocator(os.Getenv("PONT_POLICY"), seed)
+	policy, err := newAllocator(mode, seed)
 	if err != nil {
 		return costStats{}, err
 	}
-	p.stats.Policy = policy.mode
-	queue := []campaignTrial{{parent: -1}}
+	stats.Policy = policy.mode
+	searches := make([]quantumSearch, len(quanta))
+	for i, quantum := range quanta {
+		searches[i] = quantumSearch{
+			stats:     quantumStats{Quantum: quantum},
+			queue:     []campaignTrial{{parent: -1}},
+			retention: retention{budgetKiB: budgetKiB, stats: &stats},
+		}
+	}
 	capacity := budget
 	if policy.mode != "fifo" {
 		capacity = min(100000, 4*budget)
 	}
 
-	for i := 0; i < len(queue) && i < budget; i++ {
-		if i > 0 && wall > 0 && monotonic()-startNS >= int64(wall) {
-			p.stats.WallLimitReached = true
+	var current *quantumSearch
+	for i := range budget {
+		next := policy.chooseQuantum(searches, i)
+		if next == nil {
 			break
 		}
-		j := i + policy.choose(queue[i:], i)
-		queue[i], queue[j] = queue[j], queue[i]
-		q := queue[i]
-		if err := p.prepare(c, queue[i:min(budget, len(queue))]); err != nil {
+		if i > 0 && wall > 0 && monotonic()-startNS >= int64(wall) {
+			stats.WallLimitReached = true
+			break
+		}
+		if current != nil && next != current {
+			if err := current.retention.endGroup(c); err != nil {
+				return costStats{}, err
+			}
+		}
+		current = next
+		c.quantum = current.stats.Quantum
+		p := &current.retention
+		queue := current.queue
+		j := policy.choose(queue, i)
+		queue[0], queue[j] = queue[j], queue[0]
+		q := queue[0]
+		if err := p.prepare(c, queue[:min(budget-i, len(queue))]); err != nil {
 			return costStats{}, err
 		}
+		queue[0] = campaignTrial{}
+		current.queue = queue[1:]
 		resumed := c.cache != nil
 		begin := monotonic()
 		r, err := c.RunChoices(q.plan, q.overrides)
 		elapsed := monotonic() - begin
-		p.stats.Trials++
+		stats.Trials++
+		current.stats.Trials++
 		if resumed && c.cache != nil {
-			p.stats.Resumes++
-			p.stats.ReusedPrefixNS += p.active.ns
+			stats.Resumes++
+			stats.ReusedPrefixNS += p.active.ns
 		} else if resumed {
-			p.stats.LostPromotions++
+			stats.LostPromotions++
 		}
-		if i == 0 && err == nil && r.Status == 0 && p.budgetKiB > 0 {
+		if q.parent == -1 && err == nil && r.Status == 0 && budgetKiB > 0 {
 			p.base = r
 			p.candidates = prices(r, c.box)
 			p.overhead = max(1, elapsed-(c.box.finishNS-c.box.startNS))
-			p.stats.RootOverheadNS = p.overhead
+			stats.RootOverheadNS += p.overhead
 		}
 		if err == errChoice {
-			p.stats.Unreachable++
+			stats.Unreachable++
+			current.stats.Unreachable++
 			policy.observe(Result{}, q.parent)
 			continue
 		}
@@ -173,28 +219,42 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		}
 		depth := len(q.plan) + len(q.overrides)
 		if depth > 1 {
-			p.stats.CombinedTrials++
+			stats.CombinedTrials++
 		}
-		p.stats.MaxDepth = max(depth, p.stats.MaxDepth)
-		policy.observe(r, q.parent)
-		p.stats.ComputeYields += r.ComputeYields
-		p.stats.MinorFaults += r.MinorFaults
-		p.stats.PeakWorkerKiB = max(p.stats.PeakWorkerKiB, r.PeakKiB)
+		stats.MaxDepth = max(depth, stats.MaxDepth)
+		current.stats.Reward += policy.observe(r, q.parent)
+		current.stats.ComputeYields += r.ComputeYields
+		stats.ComputeYields += r.ComputeYields
+		stats.MinorFaults += r.MinorFaults
+		stats.PeakWorkerKiB = max(stats.PeakWorkerKiB, r.PeakKiB)
 		if r.Failed() {
-			if p.stats.FirstFailureTrial == 0 {
-				p.stats.FirstFailureTrial = i + 1
-				p.stats.FirstFailureNS = monotonic() - startNS
+			current.stats.Failures++
+			if stats.FirstFailureTrial == 0 {
+				stats.FirstFailureTrial = i + 1
+				stats.FirstFailureNS = monotonic() - startNS
 			}
 			failures[r.Signature()] = true
 			if err = write(fmt.Sprintf("bug-%06d", i), r); err != nil {
 				return costStats{}, err
 			}
 		}
-		queue = q.extend(queue, i, r, capacity, p.stats.Fanout)
+		// Preserve the fixed search's cumulative queue limit. For multiple
+		// roots, split live slots evenly and recycle them as work completes,
+		// so a long first trace cannot starve the other quanta.
+		limit := capacity - i - 1
+		if len(searches) > 1 {
+			limit = capacity / len(searches)
+		}
+		current.queue = q.extend(current.queue, i, r, limit, stats.Fanout)
 	}
-	p.stats.DistinctFailures = len(failures)
-	p.stats.CoverPoints = len(policy.blocks) + len(policy.events)
-	return p.stats, nil
+	if len(searches) > 1 {
+		for _, search := range searches {
+			stats.Quanta = append(stats.Quanta, search.stats)
+		}
+	}
+	stats.DistinctFailures = len(failures)
+	stats.CoverPoints = len(policy.blocks) + len(policy.events)
+	return stats, nil
 }
 
 // extend interleaves select/timer alternatives with scheduler squeezes.

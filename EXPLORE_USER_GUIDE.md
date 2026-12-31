@@ -341,8 +341,8 @@ loop, so count polls on the compiled program. The **quantum** is the
 budget between scheduler dispatches. When the budget runs out at a safe
 point, the running goroutine yields. If two application goroutines can
 run, the usual squeeze can change which goes next. Every policy, including
-`mixed` and `ucb`, can explore those contests. You choose the quantum for the campaign.
-The policy chooses which candidate schedules to try within that campaign.
+`mixed` and `ucb`, can explore those contests. Use `-quantum` to fix the
+budget or [let the policy learn which budgets to revisit](#learn-the-quantum-and-the-schedule).
 
 Try the deliberately faulty `TestBrokenBatch` from the quick-start binary.
 A producer spends 1,300 iterations preparing a batch, then publishes
@@ -384,7 +384,7 @@ On the same build both versions ran two trials with four compute yields.
 The corrected version returned an empty list of bug IDs and reported
 `DistinctFailures` of zero.
 
-`Quantum` gives the effective budget. `ComputeYields` sums compiler-triggered
+For fixed runs, `Quantum` gives the effective budget. `ComputeYields` sums compiler-triggered
 yields across successful worker exits, including inherited prefix work.
 A yield can immediately resume the same goroutine. Only contested choices
 consume squeeze duration. Counts depend on compiler optimizations and
@@ -397,6 +397,53 @@ To delay the first eligible queue head for one contest, call
 `c.RunPlan(nil)` before using `SearchTree` or the campaign runner.
 Long assembly routines, runtime internals and functions that cannot
 safely yield can run past a budget. Keep the worker timeout enabled.
+
+### Learn the quantum and the schedule
+
+Use `-quanta auto` when you do not know how long the interesting computation
+takes. Rebuild both the runner and the workload using the quick-start
+commands. Try the same partial-publication bug without specifying 1,024.
+
+```bash
+"$p" -db "$db" -bin "$work/cache.test" -test TestBrokenBatch -seed 42 \
+  -quanta auto -trials 12 -report "$work/learn.json" campaign > "$work/learn.ids"
+python3 - "$work/learn.json" <<'PY'
+import json, sys
+for q in json.load(open(sys.argv[1]))["Quanta"]:
+    n = q["Trials"]
+    mean = q["Reward"] / n if n else None
+    print(q["Quantum"], "polls,", n, "trials,", q["Failures"], "failures, mean reward", mean)
+PY
+```
+
+The first six trials run a baseline at 65,536, 16,384, 4,096, 1,024, 256
+and 64 polls, in order. Each baseline has its own queue of possible
+squeezes, select choices and timer choices. On the tested build, the
+first three queues immediately ran out of work. The search finished in
+nine trials and found the bug with a squeeze at 1,024. The example is
+small enough to exhaust every queue.
+
+For a longer search try `-quanta 4096,2048,1024,768,512 -policy ucb -trials 64`.
+Specify 2–16 distinct positive 32-bit poll counts and allow at least
+one trial per count. Leave room for follow-up trials. A short `-wall`
+can stop even the baseline pass. The trial, time and process budgets
+cover the whole search. A quantum stays fixed throughout one worker's run.
+
+After the baselines, the policy first picks a quantum with work left,
+then picks a candidate from its queue. Both decisions use the
+[same reward rules](#6-choose-and-evaluate-a-learning-policy). Coverage
+novelty is shared across all quanta. A `Sometimes` goal such as
+“reader ran while the update was in progress” can steer trials toward
+productive budgets. A high yield count alone earns no credit. Compare
+with `-policy uniform` to see whether guidance helps. `fifo` cycles
+through active queues. With `-quanta` the default is `mixed`.
+
+In the report, top-level `Quantum` is zero for a search across budgets.
+Each entry in `Quanta` gives the poll count, attempts, total reward,
+compute yields, unreachable attempts and failing trials. Several failures
+may share one signature. Check `DistinctFailures` across the campaign.
+Replay and reduce the returned IDs as usual, omitting both quantum flags.
+Each saved trial contains the exact quantum and plan it used.
 
 ### Choose breadth and depth
 
@@ -417,6 +464,8 @@ experiment, six children per trial reached depth 11 but covered fewer
 distinct reply observations. Try both settings if you need breadth as
 well as depth. The FIFO queue can hold the trial budget. Other policies
 can queue up to four times that budget, capped at 100,000 entries.
+Multi-quantum campaigns split the available queue slots evenly and
+reuse slots as trials run.
 
 ### Set a precise schedule from Go
 
@@ -465,7 +514,7 @@ persists bugs. Starting a new campaign starts fresh statistics.
 
 | `-policy` | Selection rule | Useful starting point |
 |---|---|---|
-| `fifo` | Visit candidates in generation order | Default. Small searches and reproducible baseline runs |
+| `fifo` | Visit candidates in generation order | Default for a fixed quantum. Small searches and reproducible baseline runs |
 | `uniform` | Sample the pending queue with a seeded PRNG | Measure how much guidance helps |
 | `coverage` | Favor parents with higher average novelty or failure reward | No reliable domain hints yet |
 | `hints` | Favor parents that reach goals or failures | A known rare precursor |
@@ -479,11 +528,14 @@ ignores the goal bonus. The hints policy ignores the novelty bonus. A
 failed trial receives 1, including abnormal exits. FIFO and uniform
 selection are independent of rewards.
 
-Every fourth selection after the baseline is uniformly sampled for all
-adaptive policies. On other selections the controller starts at a seeded
-random queue position and compares up to 32 consecutive candidates,
-wrapping around. UCB adds
-`sqrt(2 * ln(step + 1) / visits)` to each parent's average. Mixed uses the
+After the baseline pass, adaptive policies sample uniformly when the
+number of completed trials is a multiple of four. When learning the
+quantum they sample a live queue uniformly, then a candidate uniformly.
+On other selections the controller scores all live quanta. In the
+chosen queue it starts at a seeded random position and compares up to
+32 consecutive candidates, wrapping around. UCB adds
+`sqrt(2 * ln(step + 1) / visits)` to the average for each quantum or
+parent, using the visit count for that option. Mixed uses the
 greedy average on odd steps and UCB on the remaining adaptive steps.
 These weights and sampling rules are fixed. The controller's random
 stream is separate from the simulated program's stream.
@@ -551,6 +603,7 @@ include examples where good hints helped and misleading hints hurt.
 | `-seed` | 42 | Simulation seed and input to the controller's separate PRNG. Replay reads the archive seed |
 | `-trials` | 64 | Maximum campaign attempts including the baseline, or reduction attempts. Range 1–100,000 |
 | `-quantum` | 0 | Polls per worker dispatch for record and campaign, 1–4,294,967,295. Zero uses the workload setting, normally 65,536 |
+| `-quanta` | Off | Campaign only. Use `auto` or 2–16 comma-separated poll counts. Mutually exclusive with a fixed nonzero `-quantum` |
 | `-fanout` | 0 | Children per parent, 0–100,000. Zero uses remaining queue space |
 | `-wall` | 0 | Soft campaign duration checked between trials. Trial one always runs. Positive values must be below `-timeout` |
 | `-timeout` | 1m | Hard deadline for the whole workload process, including setup and cleanup |
@@ -584,6 +637,8 @@ partway through. The runner considers the first 256 markers from the
 baseline. It measures prefix time, estimates repeated work saved over up
 to 32 queued candidates, and accounts for promotion overhead. The
 scheduler and choice changes must leave the reused prefix intact.
+Each quantum prices its own baseline. Switching quanta releases any
+parked prefix, so frequent switches can reduce the benefit of promotion.
 
 Try `-checkpoint-kib 65536` for a 64 MiB admission budget. Compare with
 zero using identical seeds and policies. Check `Promotions`, `Resumes`,

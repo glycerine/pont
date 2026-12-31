@@ -104,13 +104,14 @@ func TestCampaignFlags(t *testing.T) {
 	run := func(opts campaignOptions) error {
 		return opts.runWorkload(s, "campaign", binary, "TestOrdering", "", 42, 24, 30*time.Second)
 	}
-	for _, opts := range []campaignOptions{{quantum: -1}, {quantum: 1 << 32}, {policy: "typo"}, {fanout: -1}, {fanout: 100001}, {checkpointKiB: -1}, {wall: -1}, {wall: time.Minute}} {
+	for _, opts := range []campaignOptions{{quanta: "auto", quantum: 512}, {quanta: "1,1"}, {quantum: -1}, {quantum: 1 << 32}, {policy: "typo"}, {fanout: -1}, {fanout: 100001}, {checkpointKiB: -1}, {wall: -1}, {wall: time.Minute}} {
 		if run(opts) == nil {
 			t.Fatalf("accepted invalid opts %+v", opts)
 		}
 	}
 	t.Setenv("PONT_FANOUT", "invalid")
 	t.Setenv("PONT_QUANTUM", "invalid")
+	t.Setenv("PONT_QUANTA", "invalid")
 	single := filepath.Join(d, "one-child.json")
 	if err := run(campaignOptions{policy: "mixed", fanout: 1, report: single}); err != nil {
 		t.Fatal(err)
@@ -175,6 +176,9 @@ func TestComputeCampaign(t *testing.T) {
 		return opts.runWorkload(s, op, binary, "TestBrokenBatch", id, 42, 12, 30*time.Second)
 	}
 	opts := campaignOptions{quantum: 1024, policy: "mixed", report: filepath.Join(d, "stats.json")}
+	if err := (campaignOptions{quanta: "auto"}).runWorkload(s, "campaign", binary, "TestBrokenBatch", "", 42, 5, time.Second); err == nil {
+		t.Fatal("accepted a budget smaller than the number of roots")
+	}
 	// Exercise the same FIFO and squeezed schedules before and after
 	// the fix. Check progress so an absent reader cannot hide the bug.
 	for _, tc := range []struct {
@@ -200,6 +204,65 @@ func TestComputeCampaign(t *testing.T) {
 		}
 		if err := run(campaignOptions{}, op, ids[0]); err != nil {
 			t.Fatal(err)
+		}
+	}
+
+	// Find the same bug without supplying its quantum. Each successful
+	// record must stand on its own after the adaptive search has ended.
+	for _, opts := range []campaignOptions{
+		{quanta: "auto", report: filepath.Join(d, "auto.json")},
+		{quanta: "65536,512,1024", policy: "ucb", report: filepath.Join(d, "custom.json")},
+	} {
+		for _, test := range []string{"TestBatch", "TestBrokenBatch"} {
+			if err := opts.runWorkload(s, "campaign", binary, test, "", 42, 12, 30*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(opts.report)
+			var stats struct {
+				Quantum, Trials, ComputeYields, DistinctFailures int
+				Policy                                           string
+				Quanta                                           []struct{ Quantum, Trials, ComputeYields, Failures int }
+			}
+			if err != nil || json.Unmarshal(data, &stats) != nil || stats.Quantum != 0 {
+				t.Fatal(string(data), err)
+			}
+			if opts.policy == "" && stats.Policy != "mixed" || opts.policy != "" && stats.Policy != opts.policy {
+				t.Fatal(stats)
+			}
+			var trials, yields, failures int
+			for _, q := range stats.Quanta {
+				if q.Trials == 0 || q.Failures > 0 && q.Quantum != 1024 {
+					t.Fatal(stats)
+				}
+				trials += q.Trials
+				yields += q.ComputeYields
+				failures += q.Failures
+			}
+			if trials != stats.Trials || yields != stats.ComputeYields || failures != stats.DistinctFailures || (failures == 1) != (test == "TestBrokenBatch") {
+				t.Fatal(test, stats)
+			}
+		}
+	}
+	ids, err = s.IDs()
+	if err != nil || len(ids) == 0 {
+		t.Fatal(ids, err)
+	}
+	for _, id := range ids {
+		rec, err := s.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var a explore.Archive
+		if err := a.Inspect(rec.Archive); err != nil || a.Result.Quantum != 1024 || !a.Result.Failed() {
+			t.Fatal(a.Result, err)
+		}
+		if err := run(campaignOptions{}, "replay", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, op := range []string{"record", "replay", "reduce"} {
+		if err := run(campaignOptions{quanta: "auto"}, op, ids[0]); err == nil {
+			t.Fatal("accepted quantum search on", op)
 		}
 	}
 }

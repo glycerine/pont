@@ -8,7 +8,7 @@ GOROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 export GOROOT CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
 # Only the dedicated invocations below should run the opt-in experiments.
-unset PONT_QUANTUM PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED
+unset PONT_QUANTUM PONT_QUANTA PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED
 seconds=${1:-3600}
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || exit 2
 out=$(mktemp -d "${TMPDIR:-/tmp}/pont-soak.XXXXXXXX")
@@ -32,7 +32,7 @@ if [[ -n ${RPC25519:-} ]]; then
  (cd "$RPC25519" && go test -c -tags=synctest -o "$out/tube" "$GOROOT/misc/dsim/tubeprobe/cluster_test.go")
 fi
 cd "$out"
-PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOutPolicies$' -test.v -test.timeout=10m
+PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Quanta)$' -test.v -test.timeout=10m
 sha256sum explore runner rpc demo > builds.sha256
 if [[ -f tube ]]; then sha256sum tube >> builds.sha256; fi
 # A single long-lived root reveals leaks across promotions that would be
@@ -59,10 +59,10 @@ while (( SECONDS-start < seconds )); do
  ./runner -db corpus -bin ./demo -test TestOrdering -seed 42 -trials 128 campaign > ids.json
  id=$(python3 -c 'import json; print(json.load(open("ids.json"))[0])')
  ./runner -db corpus -bin ./demo -test TestOrdering replay "$id"
- ./runner -db corpus -bin ./demo -test TestBrokenBatch -seed 42 -quantum 1024 -policy "$mode" -trials 12 campaign > batch-ids.json
+ ./runner -db corpus -bin ./demo -test TestBrokenBatch -seed 42 -quanta auto -policy "$mode" -trials 12 campaign > batch-ids.json
  batch_id=$(python3 -c 'import json; print(json.load(open("batch-ids.json"))[0])')
  ./runner -db corpus -bin ./demo -test TestBrokenBatch replay "$batch_id"
- ./runner -db corpus -bin ./demo -test TestBatch -seed 42 -quantum 1024 -policy "$mode" -trials 12 campaign > fixed-batch-ids.json
+ ./runner -db corpus -bin ./demo -test TestBatch -seed 42 -quanta auto -policy "$mode" -trials 12 campaign > fixed-batch-ids.json
  python3 -c 'import json, sys; sys.exit(json.load(open("fixed-batch-ids.json")) != [])'
  ./runner -db corpus export "$id" result.greenpack
  echo "$id  result.greenpack" | sha256sum --check

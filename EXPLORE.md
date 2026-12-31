@@ -66,7 +66,8 @@ share one bandit arm. A child's new coverage or reached goal rewards
 its parent. UCB adds an exploration bonus based on visits. Mixed alternates
 greedy and UCB selection. Each adaptive selector reserves every fourth
 trial for uniform sampling from the pending queue. Policies share the
-same candidate and worker budgets. FIFO remains the default.
+same candidate and worker budgets. FIFO remains the fixed-quantum
+default. [Multi-quantum campaigns](#learning-the-quantum) default to mixed.
 
 With the selector weights fixed, seeds 1009 through 1024 chose target
 sites in a seven-stage fixture. Two or three specific reversals were
@@ -117,7 +118,7 @@ replays of each distinct failure per campaign.
 ```sh
 export GOROOT="$(pwd -P)" CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
-PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOutPolicies$' testing/explore
+PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOut(Policies|Quanta)$' testing/explore
 go test -run '^$' -bench '^BenchmarkCostCampaign$' -benchtime=5x -count=3 testing/explore
 PONT_CHECKPOINT_SOAK=30m go test -count=1 -v -timeout=32m -run '^TestCheckpointSoak$' testing/explore
 python3 misc/pontexplore/evaluate.py --tube "$RPC25519" --output /tmp/pont-evaluation
@@ -302,6 +303,69 @@ the same trial and yield counts for both. Only the faulty control failed.
 
 The counts are build-specific. This example tests control and replay.
 It cannot establish a preferred policy or universal quantum.
+
+### Learning the quantum
+
+The [adaptive campaign](EXPLORE_USER_GUIDE.md#learn-the-quantum-and-the-schedule)
+selects a dispatch budget for each trial. Use `-quanta auto` for
+65,536, 16,384, 4,096, 1,024, 256 and 64 polls, or give an ordered
+list of 2–16 distinct positive uint32 values. The fixed `-quantum`
+path keeps its existing queue and selection order.
+
+Each quantum gets one root and a separate queue. After sampling the
+roots, the controller chooses a nonempty queue and then a child in it.
+The same trial reward updates the quantum average and the parent arm.
+The novelty sets and trial counter are global. UCB uses visits to the
+quantum at the first level and visits to the parent at the second.
+Uniform samples queues and then children. FIFO rotates between queues.
+Learning starts over for each campaign. A quantum cannot change mid-trial.
+No new runtime instrumentation or archive fields are needed.
+
+An ordinal in one trace can name a different contest at another quantum.
+Only children of the same quantum inherit that trace's interventions.
+Each quantum has its own prefix prices. A switch ends the current reuse
+group, accounts for its admission cost and releases the parked process.
+Promotion and suffix execution also check the original quantum. The
+controller restores the checkpoint's configured budget on return.
+
+With seed 42 and 12 trials available, `-quanta auto` and mixed exhausted
+the six queues in nine trials on the coverage build of `TestBrokenBatch`.
+The first failure came on trial nine with a squeeze at 1,024. The
+corrected batch passed. This demonstrates discovery across budgets.
+The following experiments check whether feedback changes allocation.
+
+* In `TestQuantumLearning`, the same two queues remained live for 32 trials.
+  Rewarding a late snapshot sent 25 mixed trials to 65,536 and seven to
+  1,024. Rewarding an early snapshot sent eight to 65,536 and 24 to 1,024.
+  FIFO split both runs 16/16.
+* In `TestHeldOutQuanta`, seeds 2001–2016 selected a hidden read window
+  and one of six later pairs that had to run in reverse. Each policy got
+  16 trials per seed, including four roots at 512, 768, 1,024 and 1,280.
+  The informative hint identified the read window. The misleading hint
+  identified another window. Neither named the required pair. Each
+  solved seed required a successful replay of the first failing trial.
+
+| Hint | Uniform solved | UCB solved | Mixed solved | Mixed trials at the target quantum |
+|---|---:|---:|---:|---:|
+| Absent | 2/16 | 3/16 | 2/16 | 73/256 |
+| Informative | 2/16 | 5/16 | 9/16 | 128/256 |
+| Misleading | 2/16 | 4/16 | 3/16 | 43/256 |
+
+The target quantum centers the first read in the selected window.
+Squeezes can also shift a later read into that window. The last column
+measures how often the policy selected that quantum. The comparison covers 144
+small synthetic campaigns. A useful hint improved mixed here, while
+absent hints yielded the same solve count as uniform. It does not
+establish a general speedup over a well-chosen fixed budget.
+
+The release script now runs both held-out suites and exercises automatic
+quantum selection on the broken and corrected batch each iteration.
+A 40-second smoke run without Tube completed seven iterations in 44
+seconds across all five rotating policies. Each iteration replayed the
+broken batch and checked that the corrected one produced no bug IDs.
+The concurrent checkpoint stress test completed 17,034 promotions and
+1,311 forced checkpoint losses. The existing long-duration measurements
+predate this change.
 
 ### Broader runtime qualification
 

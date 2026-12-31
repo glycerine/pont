@@ -20,6 +20,7 @@ func (r Result) Plan() []Action {
 }
 
 type prefix struct {
+	quantum               uint32
 	plan                  []Action
 	words, position       int
 	choiceWords, contests int
@@ -48,7 +49,10 @@ func (c *Checkpoint) promote(r Result, boundary int) error {
 	}
 	plan := r.Plan()
 	words := r.Boundaries[boundary]
-	p := &prefix{plan: plan, words: words, position: decisions(r.Trace[:words])}
+	if r.Quantum != c.quantum {
+		return errors.New("explore: promotion requires the original quantum")
+	}
+	p := &prefix{quantum: c.quantum, plan: plan, words: words, position: decisions(r.Trace[:words])}
 	got, err := c.run(plan, nil, boundary+1)
 	if err != nil {
 		return err

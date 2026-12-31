@@ -20,6 +20,7 @@ type campaignTrial struct {
 }
 
 type costStats struct {
+	Quanta                                             []quantumStats `json:",omitempty"`
 	Quantum                                            uint32
 	ComputeYields                                      uint64
 	Fanout, CombinedTrials, MaxDepth                   int
@@ -84,24 +85,31 @@ type retention struct {
 	overhead, budgetKiB int64
 	admissionNS         int64
 	resumesAtAdmission  int
-	stats               costStats
+	stats               *costStats
+}
+
+// endGroup also runs on a quantum switch, even if the next plan's
+// contest indices would appear compatible with the parked prefix.
+func (p *retention) endGroup(c *Checkpoint) error {
+	if c.cache == nil {
+		return nil
+	}
+	// Stop buying this boundary if the last group ended before its
+	// actual admission cost was recovered. Other boundaries still compete.
+	saved := int64(p.stats.Resumes-p.resumesAtAdmission) * p.active.ns
+	if saved < p.admissionNS {
+		p.stats.UnprofitableEvictions++
+		p.forget(p.active)
+	}
+	return c.release()
 }
 
 func (p *retention) prepare(c *Checkpoint, pending []campaignTrial) error {
-	if c.cache != nil {
-		if p.active.matches(pending[0]) {
-			return nil
-		}
-		// Stop buying this boundary if the last group ended before its
-		// actual admission cost was recovered. Other boundaries still compete.
-		saved := int64(p.stats.Resumes-p.resumesAtAdmission) * p.active.ns
-		if saved < p.admissionNS {
-			p.stats.UnprofitableEvictions++
-			p.forget(p.active)
-		}
-		if err := c.release(); err != nil {
-			return err
-		}
+	if c.cache != nil && p.active.matches(pending[0]) {
+		return nil
+	}
+	if err := p.endGroup(c); err != nil {
+		return err
 	}
 	if p.budgetKiB == 0 || c.box.limits.Processes < 3 {
 		return nil
