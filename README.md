@@ -1,16 +1,24 @@
-# Pont: a superset of Go with friendly channels and DST
+# golang_determinator : determinstic simulation testing for Go
 
-On `pont_only1thread`, Pont always uses one OS thread. Rebuild with
-`(cd src && ./make.bash)` before using this branch. Remove the obsolete
-`-onethread` flag from commands and `GOFLAGS`. The [bug-finding guide](DST_USER_GUIDE.md)
-shows how to use `dst` for schedule exploration, learning policies and replay on
+This project forks the Go runtime and updates it to have
+replayable, deterministic, single threaded execution. 
+
+Similar to the RR debuger and the commercial Anthithesis offering, golang_determinator
+lets the user test Go projects under "squeeze" scheduling, to
+hunt for bugs that depend on rare goroutine schedules.
+
+The [bug-finding guide](DST_USER_GUIDE.md) shows how to use `dst` 
+for schedule exploration, learning policies and replay on
 Linux/amd64 and Linux/arm64.
+
 See [fork exploration](DST.md) for the design and measurements.
 
 Linux builds default to pure Go. Set `CGO_ENABLED=1` explicitly for a
 native library that calls back only on the original thread. A blocking C
 call stalls the whole process. Callbacks from foreign threads can crash
 the process. Fork exploration requires `CGO_ENABLED=0`.
+
+The golang_determinator project is derived from [Pont, our fork of Go.](https://github.com/glycerine/pont)
 
 * News 2026 December 27: rebased Pont onto go1.28rc1. 
 
