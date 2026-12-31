@@ -428,8 +428,23 @@ them, keep `golang.org/x/sys` aligned with `src/go.mod`, then run
 `go mod tidy` and `go mod vendor` in `misc/pontexplore`. Run
 `go test -short cmd/internal/moddeps` from `src` to check the tree.
 
-Build the explorer with this branch of Pont on Linux/amd64. The runner
-launches a fresh workload executable for each campaign, replay or reduction.
+Build the runner and test executable with this branch of Pont on Linux/amd64.
+The runner uses the test binary's Go matcher for `-run`, including
+slash-separated subtest filters. Omit the flag to select every compiled
+top-level test. Each gets an isolated process, a fresh checkpoint and a
+separate trial budget. The automatic worker runs Go's test lifecycle
+through cleanup, records top-level skips and converts test failure into
+an invariant violation. The archive binds the selected test and any
+subtest filter to its setup. Replay restores both. See the
+[ordinary test guide](EXPLORE_USER_GUIDE.md#explore-an-existing-test-suite).
+
+An explicit `Freeze` encountered in the automatic baseline hands control
+back to the original process, which runs the test's own checkpoint
+protocol. The probe exits before any nested fork. Keep setup repeatable
+because the code leading to an explicit checkpoint can execute twice.
+Replay of an explicit workload goes straight to its protocol.
+
+The runner launches a fresh workload executable for each replay or reduction.
 Its YogaDB directory survives process exit. Each immutable value is a
 versioned Greenpack record keyed by the SHA-256 of its exact bytes. It
 contains the original compressed decision archive, seed, setup identifier,
@@ -457,7 +472,7 @@ sha256sum finding.greenpack
 "$p" -db ./bugs.db archive "$id" finding.pont
 ```
 
-Integrate a workload by calling `c.Control(seed, setup)` immediately after
+To choose a custom checkpoint, call `c.Control(seed, setup)` immediately after
 `Freeze` and performing normal parent cleanup when it reports handled.
 The campaign enumerates bounded combinations of one-decision squeezes,
 immediate select alternatives and timer ties. Completed findings go into
@@ -565,7 +580,7 @@ Stopped and pending-modification entries are excluded.
 
 Replay compares contest kind, site, actor, schedule position, ordered
 candidates and pick as well as the existing trace and observations.
-The worker has a separate 65,536-word choice buffer. A promoted prefix
+The worker has a separate 1,048,576-word choice buffer. A promoted prefix
 keeps its choice records. SearchTree currently mutates squeezes only.
 Minimize preserves supplied overrides while reducing squeezes.
 
@@ -844,9 +859,16 @@ mappings, signal handling, profiling, tracing, watchdogs or foreign
 threads. Guards reject several unsafe states but cannot check all these
 conditions. Inherited descriptors share kernel state. The supervisor enforces a ten-second default worker deadline. Abnormal exits retain wait status
 and completed trace records, but may lose events. The mailbox holds
-65,536 trace words and 64 KiB of JSON. Overflow returns an error.
+1,048,576 scheduler words and 256 KiB of JSON in addition to the choice
+buffer. These demand-paged arrays accommodate longer traces from whole
+tests. Two Tube partition baselines used 184,521 and 126,858 scheduler
+words and both replayed. Overflow identifies the exhausted buffer.
+Automatic workers get up to 16 GiB of virtual address growth because
+setup may open several 1 GiB read-only file mappings. Explicit checkpoints
+retain the 1 GiB growth default. Host limits apply to both.
 Use checkpoints serially, join worker work and close each snapshot.
-Do not call testing.T methods in workers to report findings to the parent.
+In an explicit checkpoint callback use `Always` to report findings to the
+parent. Ordinary tests can continue using `testing.T`.
 
 ## Implementation plan
 

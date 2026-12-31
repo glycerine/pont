@@ -22,6 +22,70 @@ installation and run `(cd src && ./make.bash)` from the repository root.
 
 [Quick start](#1-find-your-first-bug) · [Replay](#2-replay-reduce-and-retrieve-the-evidence) · [Add a workload](#3-add-a-workload) · [Assertions](#4-place-assertions-that-guide-learning) · [Scheduling](#5-control-scheduling-compression) · [Policies](#6-choose-and-evaluate-a-learning-policy) · [Budgets](#7-set-the-time-memory-and-process-budgets) · [CI](#8-put-the-search-in-ci)
 
+## Explore an existing test suite
+
+Build the runner and the test executable with the same current Pont
+checkout. Older test binaries lack the automatic checkpoint hook.
+For example, from the Pont repository root, using the Tube package's
+`synctest` build tag for its simulated environment, run
+
+```bash
+export GOROOT="$(pwd -P)" CGO_ENABLED=0 GO111MODULE=on
+export PATH="$GOROOT/bin:$PATH"
+(cd "$GOROOT/misc/pontexplore" && go install .)
+cd ~/rpc_hybrid/tube
+go test -c -tags=synctest -covermode=atomic -coverpkg=. -o tube.test .
+pontexplore -bin tube.test -db bugs -trials 10 -report suite.json campaign
+```
+
+Omit `-run` to explore every top-level test compiled into the binary.
+Each test gets its own process, checkpoint, learning history, deadline
+and trial budget. Ten trials means **up to ten per test**, including
+the unmodified run. A test with no alternative decisions can finish in
+one trial. Benchmarks, examples and fuzz targets are excluded.
+
+Use the same regular expressions as `go test -run`. Matching is unanchored
+unless you add anchors. Quote the expression to protect it from the shell.
+
+```bash
+pontexplore -bin tube.test -db bugs -run '^TestExpBackoff$' campaign
+pontexplore -bin tube.test -db bugs -run 'Election|[Pp]artition' campaign
+```
+
+For subtests, `-run '^TestParent$/^case_A$'` runs the parent to discover
+the selected case. All selected cases of that parent share its checkpoint.
+The old `-test` flag has been removed.
+
+Ordinary tests need no explorer imports. The harness takes a snapshot
+before the test body and runs the normal Go test lifecycle in each
+worker, including parallel barriers and cleanup. Failures reported with
+`t.Error` or `t.Fatal`, panics and worker timeouts can generate findings.
+Top-level skips count in `Skipped`. You can add `Sometimes`, `Cover` or
+`Always` to guide the search. The [explicit checkpoint API](#3-add-a-workload)
+lets you move the snapshot past expensive setup.
+
+**Use trusted simulations.** Tests run in temporary directories. Forking
+isolates memory, but file writes, network traffic and other external
+effects can persist and repeat. Keep setup repeatable, including package
+initialization and `TestMain`, which also run during discovery. Use
+simulated services and storage. Check tests that expect relative fixtures
+or state left by a previous test before exploring the entire suite.
+
+Standard output is a JSON array of bug IDs. For multiple tests the report
+is an array of entries with `Test`, `IDs`, `Stats` and any runner `Error`.
+The runner continues after a test's infrastructure error and exits
+nonzero at the end. A single test retains the original statistics object.
+Keep the exact binary. New archives remember the test and subtest filter.
+
+```bash
+pontexplore -bin tube.test -db bugs replay "$id"
+pontexplore -bin tube.test -db bugs -trials 20 reduce "$id"
+```
+
+For one selected test, `record FILE` writes one baseline. For multiple
+tests, `record DIRECTORY` creates a new directory with a `TestName.pont`
+file for each successful recording.
+
 ## 1. Find your first bug
 
 Start in the Pont repository root. Use Bash and Python 3. The runner is a
@@ -146,6 +210,13 @@ builds a corrected copy and checks it with the same search.
 
 ## 3. Add a workload
 
+For ordinary tests the harness calls the explorer automatically.
+For a custom snapshot, `c.Control(seed, setup)` connects your checkpoint
+to the runner. It reads the requested operation, executes it, and writes
+reports and archives. When it returns `handled=true`, finish parent
+cleanup and return. In a normal `go test` run it returns `false, nil`,
+leaving you free to run your ordinary checks.
+
 Put the test in a package you can build with Pont. The runner starts the
 compiled test in a new temporary directory with `GO_DSIM_SEED` set.
 Read that seed and initialize the simulation before constructing state.
@@ -206,8 +277,9 @@ fixed for every branch in that campaign.
 - Finish the work you want to check before the callback returns. Drain
   outstanding operations and close resources in the parent independently.
   A worker's channel receives and cleanup occur in its private copy.
-- Use `explore.Always` in workers. Keep `t.Fatal`, `t.Error` and controller
-  operations in the parent. Use the checkpoint serially and always close it.
+- Use `explore.Always` inside an explicit `Freeze` callback. Keep
+  `t.Fatal`, `t.Error` and controller operations in its parent. Use the
+  checkpoint serially and always close it.
 - Bound each scenario. Model timeouts using the bubble clock. Reserve host
   timeouts for hung workers and campaign teardown.
 - Use channels and timers for synchronization. CPU loops can now share
@@ -601,12 +673,13 @@ include examples where good hints helped and misleading hints hurt.
 | Control | Default | Effect |
 |---|---|---|
 | `-seed` | 42 | Simulation seed and input to the controller's separate PRNG. Replay reads the archive seed |
-| `-trials` | 64 | Maximum campaign attempts including the baseline, or reduction attempts. Range 1–100,000 |
+| `-run` | All tests | Go test regular expression. Replay and reduction default to the archived test |
+| `-trials` | 64 | Maximum attempts per test including baselines, or reduction attempts. Range 1–100,000 |
 | `-quantum` | 0 | Polls per worker dispatch for record and campaign, 1–4,294,967,295. Zero uses the workload setting, normally 65,536 |
 | `-quanta` | Off | Campaign only. Use `auto` or 2–16 comma-separated poll counts. Mutually exclusive with a fixed nonzero `-quantum` |
 | `-fanout` | 0 | Children per parent, 0–100,000. Zero uses remaining queue space |
 | `-wall` | 0 | Soft campaign duration checked between trials. Trial one always runs. Positive values must be below `-timeout` |
-| `-timeout` | 1m | Hard deadline for the whole workload process, including setup and cleanup |
+| `-timeout` | 1m | Hard deadline per test process, including setup and cleanup |
 | `-checkpoint-kib` | 0 | Private dirty KiB allowed for one retained prefix at admission. Zero runs from the root |
 | `-report` | stderr | Write the campaign statistics to a JSON file instead |
 | `-db` | `pont-bugs` | Local YogaDB corpus directory |
@@ -625,8 +698,11 @@ seconds. The allowed range is 1 ms to 24 hours. The process count covers
 checkpoint descendants of the controller. Two permits a root and a worker.
 Three, the default, also permits one promoted checkpoint. `AddressSpace`
 is the absolute Linux virtual address limit in bytes for a child. The
-default allows the inherited address space plus 1 GiB, subject to the
-host limit. Include existing mappings when setting a limit yourself.
+explicit checkpoint default allows the inherited address space plus
+1 GiB. Automatic whole-test workers allow 16 GiB of growth for setup,
+including large read-only mappings. Both respect the host limit. This
+caps virtual address space without reserving that much physical memory.
+Include existing mappings when setting a limit yourself.
 
 ### When to mark a boundary
 
@@ -719,7 +795,7 @@ budget.
 | More IDs than signatures | Different paths can violate the same property. Reduce and compare signatures and events |
 | Replay rejected before execution | Restore the exact test executable, seed, setup, Pont version, `GODEBUG`, `GOGC`, `GOMEMLIMIT`, `GOMAXPROCS` and other deterministic inputs |
 | Replay divergence | Inspect the first differing decision or report element. Check map inputs, external I/O, changing configuration and uncontrolled randomness |
-| Buffer exhausted | Shorten the branch, narrow compiler coverage or reduce repeated events. The mailbox permits 65,536 scheduler words, 65,536 choice words and a 64 KiB worker report |
+| Buffer exhausted | Shorten the branch, narrow compiler coverage or reduce repeated events. The mailbox permits 1,048,576 scheduler words, 1,048,576 choice words and a 256 KiB worker report |
 | Worker timeout or crash | Check the raw status, timeout marker and panic location. A crash can lose buffered events. Replay before classifying the finding |
 | Runner exits with an error | Read stderr and the retained spool path. Completed `bug-*` files contain replay archives. Ignore incomplete `.tmp` files |
 
