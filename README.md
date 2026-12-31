@@ -1,8 +1,8 @@
 # Pont: a superset of Go with friendly channels and DST
 
 On `pont_only1thread`, Pont always uses one OS thread. Rebuild with
-`(cd src && ./make.bash)` before using this branch. The old `-onethread`
-flag is accepted for compatibility. The [bug-finding guide](EXPLORE_USER_GUIDE.md)
+`(cd src && ./make.bash)` before using this branch. Remove the obsolete
+`-onethread` flag from commands and `GOFLAGS`. The [bug-finding guide](EXPLORE_USER_GUIDE.md)
 walks through schedule exploration, learning policies and replay on Linux/amd64.
 See [fork exploration](EXPLORE.md) for the design and measurements.
 
@@ -24,9 +24,12 @@ GOROOT=/usr/local/dev-go/go /usr/local/dev-go/go/bin/go clean -cache
 
 * News 2026 October 28: rebased Pont onto go1.27.3.
 
-* News 2026 June 27: the -onethread flag now works on darwin (MacOS), in addition to Linux.
+* June 27, 2026. Single-thread support reached Darwin (macOS).
 
-* News 2026 June 24: the -onethread flag. Running `go build -onethread` will generate a go binary that only ever uses a single thread, to reduce the non-determinism of thread scheduling. This applies even to CGO, and we still support Go -> C -> Go; although panics from the Go callback cannot be recover()-ed across the C call. Using recover(), if needed, must happen before the CGO callback to Go returns. Works on Linux, and on Linux with synctest where it is particularly useful. Darwin still in progress.
+* June 24, 2026. Pont introduced single-thread execution on Linux to reduce
+  scheduling nondeterminism. Outbound cgo calls block the runtime until C
+  returns. Go → C → Go callbacks must recover any panics before returning
+  to C.
 
 * News 2026 June 21: we rebased Pont onto go1.26.4. Previously we were on top of go1.25.3.
 

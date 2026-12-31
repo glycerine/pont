@@ -1,4 +1,8 @@
-# Pont `-onethread` Runtime Design and Implementation Plan
+# Original Pont single-thread runtime design and implementation plan
+
+This document preserves the historical design. On `pont_only1thread`,
+single-thread execution is mandatory. Omit `-onethread` from the old
+examples below. The current driver rejects that flag.
 
 This document describes a native Pont mode that builds amd64/arm64 binaries whose Go runtime uses exactly one operating-system thread. The goal is stronger deterministic execution by removing OS thread scheduling from the runtime's behavior. The model is inspired by Go's wasm support, but targets ordinary native platforms without wasm's 32-bit linear-memory ceiling and without wasm execution overhead.
 

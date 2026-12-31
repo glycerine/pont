@@ -1,6 +1,6 @@
 # Single-thread simulation replay
 
-Pont always enables `-onethread` on this branch. See [fork exploration](../../EXPLORE.md) for checkpoint tests.
+Pont always uses one OS thread on this branch. See [fork exploration](../../EXPLORE.md) for checkpoint tests.
 
 Start in the fork root. Build from `src` to use the standard library's
 Go version and compatibility defaults.
@@ -61,7 +61,7 @@ An explicit startup seed also enables the fork's simulated random bytes
 for the whole process. Use this only for simulation. An explicit zero
 and an absent seed can therefore produce different histories.
 
-With automatic replay or seeded `-onethread`, each bubble has its own streams for
+With automatic replay or an explicit simulation seed, each bubble has its own streams for
 select and fake timer decisions, default math/rand draws (including bytes
 left over from short reads), and runtime draws such as map seeds. A host
 timer or sibling bubble consuming more random numbers leaves these streams
@@ -71,7 +71,7 @@ Stream identity depends on the seed and bubble creation order. Bubbles
 started by GC callbacks or their descendants have a separate counter.
 `ResetDsimSeed` restarts the counters and reseeds live bubbles in creation
 order, independent of which goroutine resumes first. The reset takes time
-proportional to the number of live bubbles. Each `-onethread` bubble keeps
+proportional to the number of live bubbles. Each bubble keeps
 about 1.5 KiB of random state, including before a late reset.
 
 Keep bubble creation order reproducible. Shared mutable state, external
@@ -81,7 +81,7 @@ activity, reset, callback-created bubbles and out-of-order completion.
 
 ## Map replay
 
-With `-onethread`, simulated built-in maps and `sync.Map.Range` use a
+Simulated built-in maps and `sync.Map.Range` use a
 seeded shuffle. Use `-count=1` to avoid cached test results.
 
 ```sh
@@ -141,7 +141,7 @@ The runtime tracks slots without keeping deleted keys or their targets alive.
 Small maps use slot order and promote to a table before reusing a hole.
 Each table and its stamps share one allocation. The stamps cost eight
 bytes per capacity slot plus a slice header per table. Hash-trie entries
-carry one extra 64-bit stamp under `-onethread`. Snapshots cost O(n)
+carry one extra 64-bit stamp. Snapshots cost O(n)
 extra space and O(n log n) time, even with an early exit.
 
 `TestDsimLateMapReplay` and `TestDsimRouteReplay` compare independent processes.
@@ -155,7 +155,7 @@ extra space and O(n log n) time, even with an early exit.
 
 ## GC replay
 
-For `-onethread` simulation, the runtime uses the existing stop-the-world
+For simulation, the runtime uses the existing stop-the-world
 mark and sweep paths. The mark worker starts before user code. When GC
 temporarily disables user scheduling, the initiating goroutine uses the
 reserved next slot so the collector can return to it before queued users.
@@ -171,7 +171,7 @@ and `TestDsimGCResumeAfterReset` check scheduling across explicit and
 allocation-triggered GC. `TestDsimScavenger` varies the reported cost
 of releasing identical pages.
 
-Under `-onethread`, cleanup and finalizer workers park before user code
+Cleanup and finalizer workers park before user code
 starts. During simulation, a synchronous sweep orders eligible callbacks
 by registration within each kind. The collector uses existing non-heap
 links and O(n log n) sorting time while the world is stopped. The workers

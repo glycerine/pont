@@ -506,9 +506,9 @@ released the parent and reproduced the exit from the root.
 
 Rebuild the complete toolchain together. An older compiler and a new
 driver can disagree about the experiment string embedded in the version.
-The driver accepts the historical flag, including `-onethread=false`,
-but neither it nor `GOEXPERIMENT=none` or `noonethread` can turn off
-single-thread execution. Seeding simulation remains a separate choice.
+Remove `-onethread` from commands and `GOFLAGS`. The driver rejects it.
+Single-thread execution remains mandatory even with `GOEXPERIMENT=none`
+or `GOEXPERIMENT=noonethread`. Seeding simulation remains a separate choice.
 
 From the repository root on Linux/amd64, run
 
