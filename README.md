@@ -1,7 +1,7 @@
 # Project Ogilvie : like free Antithesis for Gophers
 
 ![image](ogilvie_gophers_can_fork.png)
-image: "The Forkable Gopher" shows the Go Gopher in Ogilvie tartan at a fork in the road. 
+image: "The Forkable Gopher" shows the Go Gopher in [Ogilvie](https://en.wikipedia.org/wiki/Clan_Ogilvy) tartan at a fork in the road. 
 Some take the high road, some take the low road. One will be in Scotland afore ye.
 Fun fact: clan Ogilvie comes from Angus in eastern Scotland, where the fertile Lowlands meet the southern 
 foothills of the Grampians. The name is derived from Ocel-fa or "high plain" in Old Welsh.

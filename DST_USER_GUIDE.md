@@ -107,6 +107,39 @@ For one selected test, `record FILE` writes one baseline. For multiple
 tests, `record DIRECTORY` creates a new directory with a `TestName.pont`
 file for each successful recording.
 
+### Run a large suite and resume it
+
+From the directory containing `tube.test`, try
+
+```bash
+dst -bin tube.test -db bugs -trials 10 -jobs 4 -timeout 3m \
+  -resume tube-run-42 -resume-key fixture-v1 -report tube-42.json campaign
+```
+
+If interrupted, repeat the command. You can change `-jobs`, `-report`
+and `-ids`. Discovery runs again. Completed tests, including skips and
+tests with findings, come from the journal. Unfinished tests start at
+their baseline. Repeating a completed batch rebuilds the report. Use a
+new journal directory for a new search, even if you want to reuse the
+same database and training history.
+
+Keep the journal, database and both executables together. The journal
+checks the executable hashes, database path, discovered tests, filter,
+search settings and Go runtime settings. Use `-resume-key` to identify
+other inputs such as fixture contents and application environment
+variables. Pick a new key and directory when those change. The key
+doesn't partition learning history. Use `-fresh` or a separate database
+if changing the fixture invalidates what the policy learned. Keep the
+database dedicated to the batch until it finishes.
+
+`-jobs 4` allows four independent test processes to run at once. Each
+still has one OS thread and its own working directory, checkpoint and
+per-test limits. The coordinator writes the database. Terminal messages
+can interleave. The report and ID list follow test discovery order.
+Start small and watch memory. Running more jobs can also change how many
+trials fit within a wall-clock budget. Leave `-jobs` at one for tests
+that share external resources or for timing comparisons.
+
 ## 1. Find your first bug
 
 Start in the Pont repository root. Use Bash and Python 3. The runner is a
@@ -510,11 +543,33 @@ timer outcome.
 cat "$work/ordering.json"
 ```
 
-The command generates combinations of one-decision squeezes and overrides.
-It adds schedule changes before choice overrides in the search tree.
-During execution, the runtime applies them in the order the contests
-occur. Reduction can delete either kind and shorten multi-decision
-squeezes created through the SDK.
+Squeezes are enabled by default. The search starts with one contested
+decision per squeeze and can combine several squeezes with overrides.
+To let the search extend a delay, try
+
+```bash
+"$p" -db "$db" -bin "$work/cache.test" -run TestOrdering \
+  -seed 42 -fresh -max-squeeze 4 -fanout 6 -trials 128 \
+  -report "$work/longer.json" campaign
+```
+
+If the same goroutine still leads the next contest, the search can
+extend the last squeeze by one decision, up to the limit. This uses
+one of the 32 schedule slots for the whole delay. It replaces an
+equivalent pair of adjacent actions. The limit applies to each action,
+so a trial can have more than four swaps. The search adds schedule
+changes before choice overrides. The runtime applies both in the order
+the contests occur. Reduction can remove either kind and shorten a delay.
+
+Check `SqueezedTrials` and `SchedulerSwaps` to see how often the runtime
+actually selected a different goroutine. They count trials with a swap
+and total swaps, including the prefix of each resumed trial. Unreachable
+plans are excluded. `MaxSwaps` is the most swaps in one trial.
+`MaxSqueeze` is your configured limit and `MaxSqueezeDuration` is the
+longest action requested in a completed plan. An early failure can cut a
+delay short. A value of one is common when the original goroutine rarely
+stays at the front. Compare equal budgets and seeds before raising the
+limit routinely.
 
 ### Explore a CPU-bound operation
 
@@ -624,7 +679,7 @@ through active queues. The default policy is `auto` with or without `-quanta`.
 
 In the report, top-level `Quantum` is zero for a search across budgets.
 Each entry in `Quanta` gives the poll count, attempts, total reward,
-compute yields, unreachable attempts and failing trials. Several failures
+compute yields, swaps, trials with swaps, unreachable attempts and failing trials. Several failures
 may share one signature. Check `DistinctFailures` across the campaign.
 Replay and reduce the returned IDs as usual, omitting both quantum flags.
 Each saved trial contains the exact quantum and plan it used.
@@ -697,7 +752,7 @@ top-level test. All strategies draw from the same pending work at each
 quantum. Once a trial runs, the other strategies can learn from its result
 and cannot select it again.
 
-After one baseline per quantum, the next seven attempts go to FIFO,
+By default, after one baseline per quantum, the next seven attempts go to FIFO,
 LinUCB, uniform, UCB, coverage, hints and mixed, in that order. If there
 is less work, the search finishes early. For example, `-trials 10` with
 one quantum allows one baseline, seven initial choices and two additional
@@ -708,6 +763,29 @@ Once each strategy has had a turn, the controller uses UCB1 to give
 productive strategies more trials while continuing to sample less tried
 ones. Each strategy receives credit for the trials it selected. The
 controller uses a seeded random stream separate from the simulation.
+
+### Compare short searches across quanta
+
+With `-policy auto` and multiple quanta, `-rotation short` limits the
+strategies to mixed, uniform and LinUCB. It favors promising quanta
+that have had few trials. At each quantum, two of every three follow-up
+selections favor untried alternatives from the baseline while those
+last. The third can explore deeper combinations. Use the same seed
+and a fresh history for each arm.
+
+```bash
+for rotation in full short; do
+  "$p" -db "$db" -bin "$work/cache.test" -run TestBrokenBatch \
+    -quanta auto -rotation "$rotation" -trials 16 -seed 42 -fresh \
+    -report "$work/$rotation.json" campaign
+done
+```
+
+Compare `FirstFailureTrial`, `DistinctFailures`, `Policies` and `Quanta`
+over several seeds. Keep the default full rotation unless the shorter
+one helps your workload. In the [held-out comparison](DST.md#short-searches-across-quanta)
+the full rotation solved more cases at all three budgets. Omit
+`-rotation` for a fixed quantum or a forced policy.
 
 ### Reuse or bypass learning between runs
 
@@ -891,7 +969,13 @@ include examples where good hints helped and misleading hints hurt.
 | `-trials` | 64 | Maximum attempts per test including baselines, or reduction attempts. Range 1–100,000 |
 | `-quantum` | 0 | Polls per worker dispatch for record and campaign, 1–4,294,967,295. Zero uses the workload setting, normally 65,536 |
 | `-quanta` | Off | Campaign only. Use `auto` or 2–16 comma-separated poll counts. Mutually exclusive with a fixed nonzero `-quantum` |
+| `-rotation` | `full` | Choose `full` or `short` with automatic policy selection and multiple quanta |
+| `-max-squeeze` | 1 | Maximum contested decisions per squeeze, 1–32 |
 | `-fanout` | 0 | Children per parent, 0–100,000. Zero uses remaining queue space |
+| `-fresh` | Off | Ignore saved training and leave it unchanged |
+| `-jobs` | 1 | Concurrent top-level test campaigns, 1–256 |
+| `-resume` | Off | Directory for a new or interrupted campaign journal |
+| `-resume-key` | Empty | External input identity to check with `-resume` |
 | `-wall` | 0 | Soft campaign duration checked between trials. Trial one always runs. Positive values must be below `-timeout` |
 | `-timeout` | 1m | Hard deadline per test process, including setup and cleanup |
 | `-checkpoint-kib` | 0 | Private dirty KiB allowed for one retained prefix at admission. Zero runs from the root |
@@ -1004,11 +1088,46 @@ report and artifacts together. A plain schedule can also be recorded with
 after restarting the process to check determinism before increasing the
 budget.
 
+### Reproduce the workload comparisons
+
+The optional experiments use Python 3.12 or newer, a built Pont checkout,
+the external repositories and their Go dependencies. Run from Pont's
+root. Set the repository paths to your local checkouts.
+
+```bash
+export GOROOT="$(pwd -P)" CGO_ENABLED=0
+export PATH="$GOROOT/bin:$PATH"
+rpc="$HOME/go/src/github.com/glycerine/rpc25519"
+hybrid="$HOME/rpc_hybrid"
+out=$(mktemp -d)
+python3 -B misc/dst/evaluate.py --tube "$rpc" --output "$out/default" --paired-baseline
+python3 -B misc/dst/evaluate.py --tube "$rpc" --output "$out/bounded" --bounded
+python3 -B misc/dst/historical.py --rpc-hybrid "$hybrid" --output "$out/history" \
+  --seeds 1101 1102 --trials 8 --wall-ms 2000 --max-squeeze 4
+```
+
+Add `--resume` to the same Python command after an interruption. Preserve
+the printed or chosen output path between shells. Once the build manifest
+exists, the script checks settings and saved executables and skips completed
+rows. Read `summary.json` for comparisons and `trials.jsonl` for the underlying
+campaigns. An interrupted build without a manifest needs a new output path.
+
+The paired commands use the same seeds and eight policies on RPC and two
+Tube probes. Omit the variant flag for the longer 16-seed evaluation.
+The historical script extracts pinned revisions into temporary trees.
+It runs an existing regression, a version with a controlled partition
+choice, and Brief's in-memory linearizability checker. See the
+[fixture changes and results](DST.md#historical-failures) before interpreting
+the findings. A positive control that already fails at baseline verifies
+the checker. Look at `baselineMissed` for additional discoveries.
+
 ### Diagnose a surprising run
 
 | Symptom | Check |
 |---|---|
 | No findings | Confirm the assertion executed. Check progress with a bounded `Cover` point. Try another seed, smaller fanout or an earlier snapshot |
+| No scheduler swaps | Check that multiple application goroutines are runnable at a contest. For tight loops try smaller quanta. A select, timer or fault can change independently |
+| Batch manifest mismatch | Restore the exact inputs and options, or choose a new `-resume` directory. Keep the original journal intact |
 | Only one trial | Check for an eligible runnable pair, an immediately contested select, a tied virtual deadline or a `Buggify` call after `Freeze` |
 | Few reuses | Check the memory and process budgets, prefix cost and whether the candidate changes anything before the boundary |
 | More IDs than signatures | Different paths can violate the same property. Reduce and compare signatures and events |

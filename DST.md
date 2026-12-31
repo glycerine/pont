@@ -2,8 +2,8 @@
 
 Start with the [user guide](DST_USER_GUIDE.md) to run the cache
 example, instrument a simulation, inspect policy selection and reproduce a
-finding. The [implementation plan](#implementation-plan) separates the
-six implemented milestones from [proposed next steps](#proposed-next-steps).
+finding. The [implementation plan](#implementation-plan) tracks the
+six original milestones and [follow-up experiments](#follow-up-experiments).
 The experiment results and original design discussion provide background.
 
 ## Cost-based promotion and policy qualification
@@ -94,6 +94,8 @@ trials using each strategy's mean reward and selection count. The
 [controller](src/testing/explore/controller_linux.go) removes each
 chosen candidate from the shared queue for that quantum. Switching
 strategies costs no extra baseline, checkpoint or trial budget.
+With multiple quanta, [the optional short rotation](#short-searches-across-quanta)
+trades some strategy diversity for earlier revisits.
 
 The [allocator](src/testing/explore/policy_linux.go) credits only the
 strategy that selected a trial. All strategies learn from its observations.
@@ -302,7 +304,7 @@ replays of each distinct failure per campaign.
 ```sh
 export GOROOT="$(pwd -P)" CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
-PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOut(Policies|Quanta|Guidance|Training)$' testing/explore
+PONT_HELD_OUT=1 go test -count=1 -v -run '^TestHeldOut(Policies|Quanta|Guidance|Training|Rotation)$' testing/explore
 go test -run '^$' -bench '^BenchmarkCostCampaign$' -benchtime=5x -count=3 testing/explore
 PONT_CHECKPOINT_SOAK=30m go test -count=1 -v -timeout=32m -run '^TestCheckpointSoak$' testing/explore
 python3 misc/dst/evaluate.py --tube "$RPC25519" --output /tmp/pont-evaluation
@@ -311,8 +313,9 @@ python3 misc/dst/evaluate.py --paired-baseline --tube "$RPC25519" --output /tmp/
 RPC25519="$RPC25519" misc/dst/release-soak.sh 3600
 ```
 
-The soak runs the Linux matrix and builds its workloads once. It runs
-the held-out test and starts a long-lived controller alongside the
+The soak runs the Linux matrix and builds its workloads once. It tests
+concurrent execution and serial recovery of the same batch, runs the
+held-out comparisons and starts a long-lived controller alongside the
 repeated integration tests. The controller forces a promoted checkpoint
 loss every thirteenth cycle, alternating between idle and in-flight
 losses. It checks heap growth, private dirty pages and descriptor counts.
@@ -672,9 +675,10 @@ sha256sum finding.greenpack
 ```
 
 To choose a custom checkpoint, call `c.Control(seed, setup)` immediately after
-`Freeze` and performing normal parent cleanup when it reports handled.
-The campaign enumerates bounded combinations of one-decision squeezes,
-immediate select alternatives and timer ties. Completed findings go into
+`Freeze` and perform normal parent cleanup when it reports handled.
+The campaign combines squeezes, immediate select alternatives, timer
+ties and simulated faults. Squeezes default to one contested decision.
+Use [`-max-squeeze`](#measuring-squeezes) for longer delays. Completed findings go into
 individual spool files as they occur. Small findings are complete
 archives. Large findings can share 32 KiB chunks of a common prefix
 in the append-only `trace.chunks` file. Each chunk is compressed
@@ -1130,8 +1134,8 @@ parent. Ordinary tests can continue using `testing.T`.
 
 ## Implementation plan
 
-Reviewed against Pont `06992f4bc4` on 2026-12-31. All six original
-milestones have implementations. Qualification covers trusted pure Go
+Updated 2026-12-31. All six original milestones and the five follow-up
+experiments have implementations. Qualification covers trusted pure Go
 simulations on Linux/amd64 and Linux/arm64, with simulated resources
 and a single controller. See [limits](#evaluation-and-limits) for what
 the runtime can check. The [user guide](DST_USER_GUIDE.md) still labels
