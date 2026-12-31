@@ -40,10 +40,11 @@ func ParseQuanta(spec string) ([]uint32, error) {
 }
 
 type quantumStats struct {
-	Quantum                       uint32
-	Trials, Failures, Unreachable int
-	ComputeYields                 uint64
-	Reward                        float64 // sum, including zero for unreachable trials
+	SqueezedTrials, SchedulerSwaps int
+	Quantum                        uint32
+	Trials, Failures, Unreachable  int
+	ComputeYields                  uint64
+	Reward                         float64 // sum, including zero for unreachable trials
 }
 
 // Contest indices and the residual poll budget at a Boundary depend on
@@ -94,7 +95,14 @@ func (a *allocator) chooseQuantum(searches []quantumSearch, step int) *quantumSe
 	high := -1.
 	for k := range n {
 		s := live[(start+k)%n]
-		if score := a.score(s.feedback, step); score > high {
+		score := a.score(s.feedback, step)
+		// Short runs have only a handful of revisits. Prioritize early
+		// reward with a bounded bonus so a misleading hint cannot starve other roots.
+		if a.rotation == "short" {
+			visits := float64(s.feedback.visits)
+			score = (1 + 2*s.feedback.combined/visits) / visits
+		}
+		if score > high {
 			best, high = s, score
 		}
 	}

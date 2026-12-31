@@ -73,6 +73,8 @@ func campaignSummary(results []testResult) (string, error) {
 	var completed, skipped, timeouts, findings int
 	var trials, yields, combined, failures uint64
 	var calls, injected, fires uint64
+	var squeezed, swaps uint64
+	haveSwaps := true
 	allocations := make(map[string]uint64)
 	var incomplete strings.Builder
 	for _, r := range results {
@@ -88,6 +90,8 @@ func campaignSummary(results []testResult) (string, error) {
 		}
 		var s struct {
 			Trials, Skipped, ComputeYields, CombinedTrials, DistinctFailures uint64
+			SqueezedTrials                                                   uint64
+			SchedulerSwaps                                                   *uint64
 			BuggifyCalls, BuggifyTrials, BuggifyFires                        uint64
 			Policies                                                         []struct {
 				Name   string
@@ -104,6 +108,12 @@ func campaignSummary(results []testResult) (string, error) {
 		trials += s.Trials
 		yields += s.ComputeYields
 		combined += s.CombinedTrials
+		if s.SchedulerSwaps != nil {
+			swaps += *s.SchedulerSwaps
+			squeezed += s.SqueezedTrials
+		} else {
+			haveSwaps = false
+		}
 		calls += s.BuggifyCalls
 		injected += s.BuggifyTrials
 		fires += s.BuggifyFires
@@ -129,6 +139,10 @@ func campaignSummary(results []testResult) (string, error) {
 	row("Tests skipped", uint64(skipped))
 	row("Completed trials", trials)
 	row("Compute yields", yields)
+	if haveSwaps && completed > 0 {
+		row("Trials with scheduler swaps", squeezed)
+		row("Scheduler swaps", swaps)
+	}
 	row("Trials with combined interventions", combined)
 	if calls > 0 {
 		row("Buggify calls", calls)

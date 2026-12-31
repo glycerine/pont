@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing/explore"
 	"time"
 
@@ -24,9 +25,15 @@ import (
 )
 
 type campaignOptions struct {
+	jobs           int
+	resume, inputs string
+	dbPath         string
+	journal        *batchJournal
 	quantum        int
 	quanta         string
 	fanout         int
+	maxSqueeze     int
+	rotation       string
 	policy, report string
 	ids            bool
 	fresh          bool
@@ -36,6 +43,18 @@ type campaignOptions struct {
 }
 
 func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, input string, seed uint64, budget int, timeout time.Duration) error {
+	if options.inputs != "" && options.resume == "" {
+		return errors.New("-resume-key requires -resume")
+	}
+	if options.jobs == 0 {
+		options.jobs = 1
+	}
+	if options.jobs < 1 || options.jobs > 256 {
+		return errors.New("-jobs must be between 1 and 256")
+	}
+	if op != "campaign" && (options.jobs > 1 || options.resume != "") {
+		return errors.New("-jobs and -resume apply to campaigns only")
+	}
 	if binary == "" {
 		return errors.New("supply -bin with a Pont test executable")
 	}
@@ -62,6 +81,18 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 		if budget < len(quanta) {
 			return errors.New("need at least one trial per quantum")
 		}
+	}
+	if options.maxSqueeze == 0 {
+		options.maxSqueeze = 1
+	}
+	if options.maxSqueeze < 1 || options.maxSqueeze > 32 {
+		return errors.New("-max-squeeze must be between 1 and 32")
+	}
+	if op != "campaign" && options.maxSqueeze != 1 {
+		return errors.New("-max-squeeze applies to campaigns only")
+	}
+	if options.rotation != "" && (len(quanta) < 2 || options.policy != "" && options.policy != "auto" || options.rotation != "full" && options.rotation != "short") {
+		return errors.New("-rotation must be full or short with -policy auto and -quanta")
 	}
 	if options.fanout < 0 || options.fanout > 100000 {
 		return errors.New("-fanout must be between 0 and 100000")
@@ -111,7 +142,9 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 		}
 		result.Test = names[0]
 	}
-	if err := options.runTest(s, op, binary, input, seed, budget, timeout, &result); err != nil {
+	done := make(chan completion, 1)
+	options.startTest(s, op, binary, input, seed, budget, timeout, &result, done)
+	if err := (<-done).finish(); err != nil {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(result.IDs)
@@ -126,7 +159,20 @@ type testResult struct {
 	TimedOut bool            `json:",omitempty"`
 }
 
-func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, seed uint64, budget int, timeout time.Duration, result *testResult) error {
+// Only the coordinator touches YogaDB, the journal or test results.
+// A waiter owns each running command until it hands back its completion.
+type completion struct {
+	result *testResult
+	finish func() error
+}
+
+func (options campaignOptions) startTest(s *bugs.Store, op, binary, input string, seed uint64, budget int, timeout time.Duration, result *testResult, done chan<- completion) {
+	if err := options.launch(s, op, binary, input, seed, budget, timeout, result, done); err != nil {
+		done <- completion{result, func() error { return err }}
+	}
+}
+
+func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, seed uint64, budget int, timeout time.Duration, result *testResult, done chan<- completion) error {
 	test := result.Test
 	pattern := result.pattern
 	dir, err := os.MkdirTemp("", "pont-campaign-*")
@@ -134,11 +180,9 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 		return err
 	}
 	// Retain the spool on error so completed findings can be recovered.
-	success := false
+	started := false
 	defer func() {
-		if success {
-			os.RemoveAll(dir)
-		} else {
+		if !started {
 			fmt.Fprintln(os.Stderr, "retained campaign files in", dir)
 		}
 	}()
@@ -193,8 +237,6 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 			return err
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
 	// Top-level selection is already resolved. Keep a slash-separated
 	// pattern intact for testing's own subtest matcher and for replay.
 	if !strings.Contains(pattern, "/") {
@@ -217,14 +259,17 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 	if filter == "" {
 		filter = "^" + regexp.QuoteMeta(test) + "$"
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	cmd := exec.CommandContext(ctx, binary, "-test.run="+filter, "-test.timeout="+timeout.String())
 	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	wall := ""
 	if options.wall > 0 {
 		wall = options.wall.String()
 	}
 	cmd.Env = append(os.Environ(),
 		"PONT_TRACE_CHUNKS=1",
+		"PONT_MAX_SQUEEZE="+strconv.Itoa(options.maxSqueeze), "PONT_ROTATION="+options.rotation,
 		"PONT_LEARNING_BUILD="+options.build,
 		"PONT_TEST="+test, "PONT_RUN="+pattern, "PONT_EXPLICIT="+explicit, "PONT_LIST_TESTS=0",
 		"PONT_CONTROL_DIR="+dir, "PONT_TRIALS="+strconv.Itoa(budget),
@@ -233,7 +278,31 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 		"PONT_QUANTUM="+strconv.Itoa(options.quantum), "PONT_QUANTA="+options.quanta, "PONT_CAMPAIGN_WALL="+wall)
 	cmd.Stderr = os.Stderr
 	cmd.Stdout = os.Stderr
-	runErr := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return err
+	}
+	started = true
+	go func() {
+		runErr := cmd.Wait()
+		if runErr != nil {
+			runErr = errors.Join(ctx.Err(), runErr)
+		}
+		cancel()
+		done <- completion{result, func() error {
+			err := options.collect(s, op, dir, input, parent, scope, result, runErr)
+			if err == nil {
+				os.RemoveAll(dir)
+			} else {
+				fmt.Fprintln(os.Stderr, "retained campaign files in", dir)
+			}
+			return err
+		}}
+	}()
+	return nil
+}
+
+func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, scope string, result *testResult, runErr error) error {
 	files, err := filepath.Glob(dir + "/bug-*")
 	if err != nil {
 		return err
@@ -253,7 +322,7 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 		result.IDs = append(result.IDs, id)
 	}
 	if runErr != nil {
-		return errors.Join(ctx.Err(), runErr)
+		return runErr
 	}
 	if _, err = os.Stat(dir + "/done"); err != nil {
 		return errors.New("test did not complete exploration: rebuild the test binary with the current Pont go test -c")
@@ -287,21 +356,27 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 				}
 			}
 		}
+		if options.maxSqueeze > 1 || options.rotation != "" {
+			var applied struct {
+				MaxSqueeze int
+				Rotation   string
+			}
+			if json.Unmarshal(stats, &applied) != nil || applied.MaxSqueeze != options.maxSqueeze || options.rotation != "" && applied.Rotation != options.rotation {
+				return errors.New("workload did not apply scheduling options: rebuild the test executable with current Pont")
+			}
+		}
 		result.Stats = stats
 		// The done marker and successful process exit must both precede
 		// publication. Failed tests may still have yielded valid bug files.
+		var update []byte
 		if scope != "" {
-			data, err := os.ReadFile(dir + "/training.out")
-			if err == nil {
-				if err := s.SaveLearning(scope, data); err != nil {
-					return err
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
+			update, err = os.ReadFile(dir + "/training.out")
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
+		return options.journal.commit(s, *result, scope, update)
 	}
-	success = true
 	return nil
 }
 
@@ -345,25 +420,60 @@ func (options campaignOptions) runSuite(s *bugs.Store, op, binary, input string,
 			return fmt.Errorf("recording all tests requires a new directory: %w", err)
 		}
 	}
-	var results []testResult
-	ids := []string{}
-	var failures []error
+	if options.resume != "" {
+		j, err := options.openBatch(binary, pattern, seed, budget, timeout, names)
+		if err != nil {
+			return err
+		}
+		defer j.close()
+		options.journal = j
+	}
+	results := make([]testResult, len(names))
+	seen := map[string]bool{}
+	var pending []int
 	for i, name := range names {
-		if len(names) > 1 {
-			fmt.Fprintf(os.Stderr, "[%d/%d] %s\n", i+1, len(names), name)
+		if seen[name] {
+			return fmt.Errorf("duplicate test %q", name)
 		}
-		path := input
-		if op == "record" {
-			path = filepath.Join(input, name+".pont")
+		seen[name] = true
+		results[i] = testResult{Test: name, IDs: []string{}, pattern: pattern}
+		ok, err := options.journal.restore(s, &results[i])
+		if err != nil {
+			return err
 		}
-		r := testResult{Test: name, IDs: []string{}, pattern: pattern}
-		if err := options.runTest(s, op, binary, path, seed, budget, timeout, &r); err != nil {
-			r.Error = err.Error()
-			r.TimedOut = errors.Is(err, context.DeadlineExceeded)
-			failures = append(failures, fmt.Errorf("%s: %w", name, err))
+		if !ok {
+			pending = append(pending, i)
 		}
+	}
+	done := make(chan completion, options.jobs)
+	active := 0
+	var failures []error
+	for active != 0 || len(pending) > 0 {
+		for active < options.jobs && len(pending) > 0 {
+			i := pending[0]
+			pending = pending[1:]
+			name := names[i]
+			if len(names) > 1 {
+				fmt.Fprintf(os.Stderr, "[%d/%d] %s\n", i+1, len(names), name)
+			}
+			path := input
+			if op == "record" {
+				path = filepath.Join(input, name+".pont")
+			}
+			options.startTest(s, op, binary, path, seed, budget, timeout, &results[i], done)
+			active++
+		}
+		job := <-done
+		active--
+		if err := job.finish(); err != nil {
+			job.result.Error = err.Error()
+			job.result.TimedOut = errors.Is(err, context.DeadlineExceeded)
+			failures = append(failures, err)
+		}
+	}
+	ids := []string{}
+	for _, r := range results {
 		ids = append(ids, r.IDs...)
-		results = append(results, r)
 	}
 	if op == "campaign" {
 		err := options.reportCampaign(results, ids)
@@ -380,12 +490,19 @@ func (options campaignOptions) runSuite(s *bugs.Store, op, binary, input string,
 // Publish the complete artifact atomically. A failed write must leave the
 // previous report or archive intact.
 func writeOutput(path string, data []byte) error {
+	return atomicOutput(path, data, false)
+}
+
+func atomicOutput(path string, data []byte, durable bool) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".dst-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
 	_, err = f.Write(data)
+	if err == nil && durable {
+		err = f.Sync()
+	}
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}

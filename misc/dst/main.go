@@ -31,9 +31,14 @@ func run() (err error) {
 	budget := flag.Int("trials", 64, "trial budget per test")
 	timeout := flag.Duration("timeout", time.Minute, "deadline per test")
 	var options campaignOptions
+	flag.StringVar(&options.inputs, "resume-key", "", "identity of external workload inputs for -resume")
+	flag.IntVar(&options.jobs, "jobs", 1, "concurrent test processes for campaign (1 to 256)")
+	flag.StringVar(&options.resume, "resume", "", "campaign journal directory to create or resume")
 	flag.BoolVar(&options.fresh, "fresh", false, "run a campaign without reading or updating saved learning")
 	flag.IntVar(&options.quantum, "quantum", 0, "compiler polls per worker dispatch for record or campaign (zero uses workload default)")
 	flag.StringVar(&options.quanta, "quanta", "", "campaign dispatch budgets: auto or 2 to 16 comma-separated poll counts")
+	flag.IntVar(&options.maxSqueeze, "max-squeeze", 1, "maximum duration of one squeeze in contested decisions (1 to 32)")
+	flag.StringVar(&options.rotation, "rotation", "", "automatic strategy rotation with -quanta: full or short")
 	flag.IntVar(&options.fanout, "fanout", 0, "maximum candidates per trial, sampled across the trace (zero uses queue capacity)")
 	flag.StringVar(&options.policy, "policy", "", "campaign allocation: auto (default), fifo, uniform, coverage, hints, ucb, mixed or linucb")
 	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "maximum retained checkpoint private dirty KiB (zero for root only)")
@@ -41,6 +46,13 @@ func run() (err error) {
 	flag.StringVar(&options.report, "report", "", "campaign JSON report path (default "+defaultReport+")")
 	flag.BoolVar(&options.ids, "ids", false, "print campaign finding IDs as JSON on stdout and the summary on stderr")
 	flag.Parse()
+	options.dbPath = *db
+	if options.jobs < 1 || options.jobs > 256 {
+		return errors.New("-jobs must be between 1 and 256")
+	}
+	if options.maxSqueeze < 1 {
+		return errors.New("-max-squeeze must be between 1 and 32")
+	}
 	args := flag.Args()
 	if len(args) == 0 {
 		return errors.New("usage: dst [flags] campaign | record FILE | replay ID_OR_FILE | reduce ID_OR_FILE | list | save FILE | inspect ID | export ID FILE | archive ID FILE")

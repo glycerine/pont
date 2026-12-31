@@ -128,15 +128,35 @@ func TestHeldOutQuanta(t *testing.T) {
 	if os.Getenv("PONT_HELD_OUT") != "1" {
 		t.Skip("set PONT_HELD_OUT=1 to run release evaluation")
 	}
+	compareQuanta(t, 2001, 16, 16, "", []string{"uniform", "ucb", "mixed", "linucb", "auto"})
+}
+
+// Freeze the comparison before changing the automatic strategy rotation.
+// Each budget gets the same seeds and all three kinds of guidance.
+func TestHeldOutRotation(t *testing.T) {
+	if os.Getenv("PONT_HELD_OUT") != "1" {
+		t.Skip("set PONT_HELD_OUT=1 to compare rotations")
+	}
+	for _, budget := range []int{12, 16, 32} {
+		compareQuanta(t, 12101, 64, budget, "", []string{"uniform", "mixed"})
+		for _, rotation := range []string{"full", "short"} {
+			compareQuanta(t, 12101, 64, budget, rotation, []string{"auto"})
+		}
+	}
+}
+
+func compareQuanta(t *testing.T, firstSeed uint64, cases, budget int, rotation string, modes []string) {
+	t.Helper()
+	t.Setenv("PONT_ROTATION", rotation)
 	t.Setenv("PONT_QUANTA", "512,768,1024,1280")
 	t.Setenv("PONT_FANOUT", "0")
 	t.Setenv("PONT_CAMPAIGN_WALL", "")
 	t.Setenv("PONT_CHECKPOINT_KIB", "0")
 	for _, hint := range []string{"absent", "informative", "misleading"} {
-		for _, mode := range []string{"uniform", "ucb", "mixed", "linucb", "auto"} {
+		for _, mode := range modes {
 			t.Setenv("PONT_POLICY", mode)
 			var solved, firstSum, targetTrials int
-			for seed := uint64(2001); seed <= 2016; seed++ {
+			for seed := firstSeed; seed < firstSeed+uint64(cases); seed++ {
 				rng := rand.New(rand.NewPCG(seed, 17))
 				order := rng.Perm(4)
 				site := rng.IntN(6)
@@ -163,13 +183,13 @@ func TestHeldOutQuanta(t *testing.T) {
 					t.Fatal(err)
 				}
 				var first Result
-				stats, err := c.campaign(seed, 16, func(_ string, r Result) error {
+				stats, err := c.campaign(seed, budget, func(_ string, r Result) error {
 					if !first.Failed() {
 						first = r
 					}
 					return nil
 				})
-				if err != nil || stats.Trials != 16 || stats.Unreachable != 0 || stats.DistinctFailures > 1 {
+				if err != nil || stats.Trials != budget || stats.Unreachable != 0 || stats.DistinctFailures > 1 {
 					t.Fatal(stats, err)
 				}
 				targetTrials += stats.Quanta[order[0]].Trials
@@ -187,7 +207,7 @@ func TestHeldOutQuanta(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			t.Logf("hint=%s policy=%s solved=%d/16 targetTrials=%d/256 firstTrialSum=%d", hint, mode, solved, targetTrials, firstSum)
+			t.Logf("hint=%s policy=%s solved=%d/%d targetTrials=%d/%d firstTrialSum=%d budget=%d rotation=%s", hint, mode, solved, cases, targetTrials, cases*budget, firstSum, budget, rotation)
 		}
 	}
 }

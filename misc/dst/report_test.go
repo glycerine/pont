@@ -15,8 +15,8 @@ import (
 
 func TestCampaignSummary(t *testing.T) {
 	results := []testResult{
-		{Test: "TestOne", IDs: []string{"a", "b"}, Stats: json.RawMessage(`{"Trials":3,"DistinctFailures":1,"CombinedTrials":2,"ComputeYields":1184369,"BuggifyCalls":6,"BuggifyTrials":2,"BuggifyFires":3}`)},
-		{Test: "TestSkip", Stats: json.RawMessage(`{"Trials":2,"Skipped":2}`)},
+		{Test: "TestOne", IDs: []string{"a", "b"}, Stats: json.RawMessage(`{"Trials":3,"SchedulerSwaps":5,"SqueezedTrials":2,"DistinctFailures":1,"CombinedTrials":2,"ComputeYields":1184369,"BuggifyCalls":6,"BuggifyTrials":2,"BuggifyFires":3}`)},
+		{Test: "TestSkip", Stats: json.RawMessage(`{"Trials":2,"Skipped":2,"SchedulerSwaps":0}`)},
 		{Test: "TestSlow", IDs: []string{"c"}, TimedOut: true, Error: "context deadline exceeded\nsignal: killed"},
 		{Test: "TestError", Error: "exit status 2"},
 	}
@@ -27,7 +27,7 @@ func TestCampaignSummary(t *testing.T) {
 	compact := strings.Join(strings.Fields(out), " ")
 	for _, want := range []string{
 		"Tests selected 4", "Tests completed 2", "Tests skipped 1",
-		"Completed trials 5", "Compute yields 1,184,369", "Trials with combined interventions 2",
+		"Completed trials 5", "Compute yields 1,184,369", "Trials with scheduler swaps 2", "Scheduler swaps 5", "Trials with combined interventions 2",
 		"Buggify calls 6", "Trials with injected faults 2", "Faults injected 3",
 		"Distinct failures 1", "Findings saved 3", "Runner timeouts 1", "Other runner errors 1",
 		"Incomplete tests (2)", "TestSlow: context deadline exceeded signal: killed", "TestError: exit status 2",

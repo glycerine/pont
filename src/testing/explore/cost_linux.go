@@ -26,35 +26,38 @@ type campaignTrial struct {
 }
 
 type costStats struct {
-	PeakControllerKiB, PeakConcurrentKiB               int64
-	TraceChunks                                        int            `json:",omitempty"`
-	ReusedChunks                                       int            `json:",omitempty"`
-	TrainingLoaded                                     int            `json:",omitempty"`
-	TrainingSaved                                      int            `json:",omitempty"`
-	Skipped                                            int            `json:",omitempty"`
-	Quanta                                             []quantumStats `json:",omitempty"`
-	Quantum                                            uint32
-	ComputeYields                                      uint64
-	Fanout, CombinedTrials, MaxDepth                   int
-	PromotionNS, ReusedPrefixNS, RootOverheadNS        int64
-	FailedPromotions, UnprofitableEvictions            int
-	Seed                                               uint64
-	Policy                                             string
-	BaselineTrials                                     int
-	BuggifyCalls                                       int               `json:",omitempty"`
-	BuggifyTrials                                      int               `json:",omitempty"`
-	BuggifyFires                                       int               `json:",omitempty"`
-	States                                             int               `json:",omitempty"`
-	Transitions                                        int               `json:",omitempty"`
-	Maxima                                             map[string]string `json:",omitempty"`
-	GuidanceSaturated                                  bool              `json:",omitempty"`
-	Policies                                           []policyStats     `json:",omitempty"`
-	WallLimitReached                                   bool
-	Unreachable, LostPromotions                        int
-	Trials, Promotions, Resumes, BudgetEvictions       int
-	PeakPrivateDirtyKiB                                int64
-	WallNS, FirstFailureNS, MinorFaults, PeakWorkerKiB int64
-	FirstFailureTrial, DistinctFailures, CoverPoints   int
+	SqueezedTrials, SchedulerSwaps, MaxSwaps, MaxSqueezeDuration int
+	MaxSqueeze                                                   int
+	Rotation                                                     string `json:",omitempty"`
+	PeakControllerKiB, PeakConcurrentKiB                         int64
+	TraceChunks                                                  int            `json:",omitempty"`
+	ReusedChunks                                                 int            `json:",omitempty"`
+	TrainingLoaded                                               int            `json:",omitempty"`
+	TrainingSaved                                                int            `json:",omitempty"`
+	Skipped                                                      int            `json:",omitempty"`
+	Quanta                                                       []quantumStats `json:",omitempty"`
+	Quantum                                                      uint32
+	ComputeYields                                                uint64
+	Fanout, CombinedTrials, MaxDepth                             int
+	PromotionNS, ReusedPrefixNS, RootOverheadNS                  int64
+	FailedPromotions, UnprofitableEvictions                      int
+	Seed                                                         uint64
+	Policy                                                       string
+	BaselineTrials                                               int
+	BuggifyCalls                                                 int               `json:",omitempty"`
+	BuggifyTrials                                                int               `json:",omitempty"`
+	BuggifyFires                                                 int               `json:",omitempty"`
+	States                                                       int               `json:",omitempty"`
+	Transitions                                                  int               `json:",omitempty"`
+	Maxima                                                       map[string]string `json:",omitempty"`
+	GuidanceSaturated                                            bool              `json:",omitempty"`
+	Policies                                                     []policyStats     `json:",omitempty"`
+	WallLimitReached                                             bool
+	Unreachable, LostPromotions                                  int
+	Trials, Promotions, Resumes, BudgetEvictions                 int
+	PeakPrivateDirtyKiB                                          int64
+	WallNS, FirstFailureNS, MinorFaults, PeakWorkerKiB           int64
+	FirstFailureTrial, DistinctFailures, CoverPoints             int
 }
 
 // Sum resident pages, including shared pages once per mapping. This is

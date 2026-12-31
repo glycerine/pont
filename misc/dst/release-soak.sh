@@ -8,7 +8,7 @@ GOROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 export GOROOT CGO_ENABLED=0
 export PATH="$GOROOT/bin:$PATH"
 # Only the dedicated invocations below should run the opt-in experiments.
-unset PONT_QUANTUM PONT_QUANTA PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED PONT_LEARNING_BUILD PONT_TRACE_CHUNKS PONT_POLICY
+unset PONT_ROTATION PONT_MAX_SQUEEZE PONT_QUANTUM PONT_QUANTA PONT_FANOUT PONT_CHECKPOINT_SOAK PONT_HELD_OUT PONT_CONTROL_DIR PONT_CAMPAIGN_WALL GO_DSIM_SEED PONT_LEARNING_BUILD PONT_TRACE_CHUNKS PONT_POLICY
 seconds=${1:-3600}
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || exit 2
 out=$(mktemp -d "${TMPDIR:-/tmp}/pont-soak.XXXXXXXX")
@@ -58,7 +58,7 @@ PYTHON
 # Exercise a forced GC across the automatic probe and explicit replay. A
 # variable number of background scavenger yields used to change this queue.
 record_replay_probe ./rpc TestForkRPC 1010 rpc.pont
-PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Quanta|Guidance|Training)$' -test.v -test.timeout=10m
+PONT_HELD_OUT=1 ./explore -test.run='^TestHeldOut(Policies|Quanta|Guidance|Training|Rotation)$' -test.v -test.timeout=10m
 sha256sum explore runner rpc demo > builds.sha256
 if [[ -f tube ]]; then sha256sum tube >> builds.sha256; fi
 # A single long-lived root reveals leaks across promotions that would be

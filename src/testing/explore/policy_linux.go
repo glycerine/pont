@@ -43,16 +43,16 @@ type policyStats struct {
 }
 
 type allocator struct {
-	mode, strategy string
-	policies       []policyStats
-	selected       *policyStats
-	model          *contextual
-	rng            *rand.Rand
-	arms           []arm
-	blocks         map[uint64]bool
-	events         map[string]bool
-	guide          guidance
-	prior          map[string]float64
+	mode, strategy, rotation string
+	policies                 []policyStats
+	selected                 *policyStats
+	model                    *contextual
+	rng                      *rand.Rand
+	arms                     []arm
+	blocks                   map[uint64]bool
+	events                   map[string]bool
+	guide                    guidance
+	prior                    map[string]float64
 }
 
 func newAllocator(mode string, seed uint64) (*allocator, error) {
@@ -76,6 +76,29 @@ func newAllocator(mode string, seed uint64) (*allocator, error) {
 		return nil, fmt.Errorf("explore: unknown policy %q", mode)
 	}
 	return a, nil
+}
+
+// configureRotation leaves single-quantum searches alone. A short
+// rotation spends fewer trials on cold starts across multiple grids.
+func (a *allocator) configureRotation(rotation string, roots int) error {
+	if a.mode != "auto" || roots < 2 {
+		if rotation != "" {
+			return fmt.Errorf("explore: -rotation requires -policy auto and -quanta")
+		}
+		return nil
+	}
+	if rotation == "" {
+		rotation = "full"
+	}
+	switch rotation {
+	case "short":
+		a.policies = []policyStats{{Name: "mixed"}, {Name: "uniform"}, {Name: "linucb"}}
+	case "full":
+	default:
+		return fmt.Errorf("explore: invalid rotation %q", rotation)
+	}
+	a.rotation = rotation
+	return nil
 }
 
 func ucb(reward float64, visits, step int) float64 {

@@ -160,6 +160,14 @@ func TestCostCampaignParity(t *testing.T) {
 		}
 		Always("prefix", x != 0)
 		Boundary()
+		// An actor can be delayed through more than one dequeue.
+		ch := make(chan int, 3)
+		for i := range 3 {
+			go func() { ch <- i }()
+		}
+		<-ch
+		<-ch
+		<-ch
 		for range 3 {
 			readyPair()
 			reordered()
@@ -172,6 +180,7 @@ func TestCostCampaignParity(t *testing.T) {
 	defer c.Close()
 	t.Setenv("PONT_OPERATION", "campaign")
 	t.Setenv("PONT_TRIALS", "32")
+	t.Setenv("PONT_MAX_SQUEEZE", "4")
 	baseQuantum := c.quantum
 	for _, config := range []struct{ mode, quanta string }{
 		{"fifo", ""}, {"mixed", ""}, {"mixed", "65536,4096"},
@@ -181,6 +190,7 @@ func TestCostCampaignParity(t *testing.T) {
 		t.Setenv("PONT_QUANTA", config.quanta)
 		t.Setenv("PONT_POLICY", mode)
 		var reference []byte
+		var referenceSwaps int
 		for _, budget := range []string{"0", "65536", "1"} {
 			dir := t.TempDir()
 			t.Setenv("PONT_CONTROL_DIR", dir)
@@ -213,6 +223,12 @@ func TestCostCampaignParity(t *testing.T) {
 			if err = json.Unmarshal(raw, &s); err != nil {
 				t.Fatal(err)
 			}
+			if budget == "0" {
+				referenceSwaps = s.SchedulerSwaps
+			}
+			if s.SchedulerSwaps != referenceSwaps || mode == "fifo" && s.MaxSqueezeDuration < 2 {
+				t.Fatal("squeeze accounting diverged", s)
+			}
 			if config.quanta != "" && (len(s.Quanta) != 2 || s.Quanta[0].Trials < 2 || s.Quanta[1].Trials < 2 || c.quantum != baseQuantum || c.cache != nil) {
 				t.Fatal("quantum state leaked or missing trials", s)
 			}
@@ -237,7 +253,7 @@ func TestFanout(t *testing.T) {
 		{Kind: Select, Candidates: []uint64{0, 1, 2}},
 	}
 	q := campaignTrial{parent: -1}
-	children := q.extend(nil, 0, r, 100, 6)
+	children := q.extend(nil, 0, r, 100, 6, 1)
 	if len(children) != 6 {
 		t.Fatal(children)
 	}
@@ -249,15 +265,15 @@ func TestFanout(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	if n := len(q.extend(nil, 0, r, 2, 6)); n != 2 {
+	if n := len(q.extend(nil, 0, r, 2, 6, 1)); n != 2 {
 		t.Fatal(n)
 	}
-	if n := len(q.extend(nil, 0, r, 200, 0)); n != 126 {
+	if n := len(q.extend(nil, 0, r, 200, 0, 1)); n != 126 {
 		t.Fatal(n)
 	}
 	// Even with no explicit fanout, a many-way choice must not fill
 	// a short queue before the first scheduler mutation gets a turn.
-	short := q.extend(nil, 0, r, 4, 0)
+	short := q.extend(nil, 0, r, 4, 0, 1)
 	for i := range 2 {
 		if !slices.Equal(short[2*i].overrides, []Override{{Index: 0, Kind: Select, Pick: i + 1}}) ||
 			!slices.Equal(short[2*i+1].plan, []Action{{Start: i, Duration: 1}}) {
@@ -265,7 +281,7 @@ func TestFanout(t *testing.T) {
 		}
 	}
 	// No subsequent scheduler mutation should invalidate a prior choice.
-	for _, q := range children[0].extend(nil, 1, r, 100, 6) {
+	for _, q := range children[0].extend(nil, 1, r, 100, 6, 1) {
 		if len(q.plan) != 0 || q.overrides[1].Index <= q.overrides[0].Index {
 			t.Fatal(q)
 		}

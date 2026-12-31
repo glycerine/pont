@@ -109,7 +109,7 @@ func TestBuggifyFanout(t *testing.T) {
 	}}
 	for _, fanout := range []int{0, 1, 2, 4, 5} {
 		for capacity := 1; capacity <= 6; capacity++ {
-			queue := (campaignTrial{}).extend(nil, 0, r, capacity, fanout)
+			queue := (campaignTrial{}).extend(nil, 0, r, capacity, fanout, 1)
 			want := min(capacity, 5)
 			if fanout > 0 {
 				want = min(want, fanout)

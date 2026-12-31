@@ -171,6 +171,17 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 	if err != nil {
 		return costStats{}, err
 	}
+	stats.MaxSqueeze = 1
+	if value := os.Getenv("PONT_MAX_SQUEEZE"); value != "" {
+		stats.MaxSqueeze, err = strconv.Atoi(value)
+		if err != nil || stats.MaxSqueeze < 1 || stats.MaxSqueeze > 32 {
+			return stats, errors.New("explore: max squeeze must be between 1 and 32")
+		}
+	}
+	if err := policy.configureRotation(os.Getenv("PONT_ROTATION"), len(quanta)); err != nil {
+		return stats, err
+	}
+	stats.Rotation = policy.rotation
 	stats.Policy = policy.mode
 	stats.Policies = policy.policies
 	history, err := policy.loadTraining(setup, &stats)
@@ -251,6 +262,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		if err != nil {
 			return costStats{}, err
 		}
+		stats.recordSqueezes(q.plan, r.Trace, &current.stats)
 		depth := len(q.plan) + len(q.overrides)
 		if depth > 1 {
 			stats.CombinedTrials++
@@ -294,7 +306,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		if len(searches) > 1 {
 			limit = capacity / len(searches)
 		}
-		current.queue = q.extend(current.queue, i, r, limit, stats.Fanout)
+		current.queue = q.extend(current.queue, i, r, limit, stats.Fanout, stats.MaxSqueeze)
 	}
 	if len(searches) > 1 {
 		for _, search := range searches {
@@ -319,7 +331,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 // Once an override has been made only later overrides are added, so each
 // combination has a unique path. When fanout is set, divide the available
 // slots between kinds and sample across each remaining range.
-func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capacity, fanout int) []campaignTrial {
+func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capacity, fanout, maxSqueeze int) []campaignTrial {
 	if len(queue) >= capacity {
 		return queue
 	}
@@ -333,8 +345,19 @@ func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capac
 	}
 	schedules, alternatives := 0, 0
 	firstFault, faultOrdinal := -1, -1
-	if len(q.overrides) == 0 && len(q.plan) < 32 {
-		schedules = max(0, decisions(r.Trace)-start)
+	// If the same actor still leads the next contest, extending its
+	// delay by one produces exactly the same schedule as an adjacent
+	// one-step action. Generate only one of the two, saving a plan slot.
+	extendLast := false
+	if len(q.overrides) == 0 {
+		if n := len(q.plan); n > 0 && q.plan[n-1].Duration < maxSqueeze {
+			extendLast = canExtend(r, q.plan[n-1])
+		}
+		if len(q.plan) < 32 {
+			schedules = max(0, decisions(r.Trace)-start)
+		} else if extendLast {
+			schedules = 1
+		}
 	}
 	if len(q.overrides) < 32 {
 		for i, d := range r.Choices[index:] {
@@ -390,9 +413,40 @@ func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capac
 				trace = trace[2+trace[0]:]
 				pos++
 			}
-			queue = append(queue, campaignTrial{parent: parent, plan: append(slices.Clone(q.plan), a),
+			plan := slices.Clone(q.plan)
+			if k == 0 && extendLast {
+				plan[len(plan)-1].Duration++
+			} else {
+				plan = append(plan, a)
+			}
+			queue = append(queue, campaignTrial{parent: parent, plan: plan,
 				width: int(trace[0]), position: float64(a.Start+1) / float64(start+schedules)})
 		}
 	}
 	return queue
+}
+
+// Count committed scheduler records, not requested actions. An early
+// exit may leave a plan incomplete. Resumed traces include their prefix.
+func (s *costStats) recordSqueezes(plan []Action, trace []uint64, q *quantumStats) {
+	if len(plan) == 0 {
+		return
+	}
+	swaps := 0
+	for len(trace) != 0 {
+		if trace[1] != trace[2] {
+			swaps++
+		}
+		trace = trace[2+trace[0]:]
+	}
+	if swaps > 0 {
+		s.SqueezedTrials++
+		q.SqueezedTrials++
+		s.SchedulerSwaps += swaps
+		q.SchedulerSwaps += swaps
+		s.MaxSwaps = max(s.MaxSwaps, swaps)
+	}
+	for _, a := range plan {
+		s.MaxSqueezeDuration = max(s.MaxSqueezeDuration, a.Duration)
+	}
 }
