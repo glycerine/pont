@@ -8,11 +8,46 @@ package explore
 
 import (
 	"runtime"
+	"slices"
 	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+// A different inherited heap can move a GC across goroutine creation.
+// It must not put a runtime worker between the second and third senders.
+func TestGCBetweenContests(t *testing.T) {
+	runtime.ResetDsimSeed(1106)
+	run := func(gc bool) []uint64 {
+		t.Helper()
+		c, err := Freeze(func() {
+			runtime.Gosched() // Let system work inherited from Freeze park.
+			ch := make(chan int, 4)
+			for i := range 4 {
+				if gc && i == 2 {
+					runtime.GC()
+				}
+				go func() { ch <- i }()
+			}
+			for range 4 {
+				<-ch
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		r, err := c.Run(Action{})
+		if err != nil || r.Failed() {
+			t.Fatalf("GC=%v: %+v %v", gc, r, err)
+		}
+		return r.Trace
+	}
+	if a, b := run(false), run(true); len(a) == 0 || !slices.Equal(a, b) {
+		t.Fatalf("no GC %v, GC %v", a, b)
+	}
+}
 
 func TestBranches(t *testing.T) {
 	runtime.ResetDsimSeed(42)

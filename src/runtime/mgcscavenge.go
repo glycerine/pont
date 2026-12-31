@@ -580,7 +580,12 @@ func (s *scavengerState) run() (released uintptr, worked float64) {
 		throw("tried to run scavenger from another goroutine")
 	}
 	unlock(&s.lock)
+	return s.runBatch()
+}
 
+// runBatch reclaims pages without parking or changing the sleep controller.
+// Only the scavenger or the sole P in a stopped exploration worker may run it.
+func (s *scavengerState) runBatch() (released uintptr, worked float64) {
 	for {
 		if goexperiment.Onethread && simulationScheduling() {
 			// A host-time budget makes the amount of memory released

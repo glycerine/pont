@@ -290,9 +290,22 @@ func finishsweep_m() {
 	// Sweeping is done, so there won't be any new memory to
 	// scavenge for a bit.
 	//
-	// If the scavenger isn't already awake, wake it up. There's
-	// definitely work for it to do at this point.
-	scavenger.wake()
+	// A fork worker runs GC synchronously, but the wake below would
+	// still insert the scavenger into the middle of the user run queue.
+	// The inherited heap can shift a collection across a contested
+	// dequeue between recording and replay. Do the same reclamation
+	// here on the sole P, without creating a scheduling decision.
+	if goexperiment.Onethread && exploration.choices != nil && simulationScheduling() {
+		for {
+			released, _ := scavenger.runBatch()
+			if released == 0 {
+				break
+			}
+			mheap_.pages.scav.releasedBg.Add(released)
+		}
+	} else {
+		scavenger.wake()
+	}
 
 	nextMarkBitArenaEpoch()
 }
