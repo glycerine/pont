@@ -53,8 +53,8 @@ while (( SECONDS-start < seconds )); do
    break
  fi
  seed=$((1009 + iteration))
- policies=(uniform coverage hints ucb mixed)
- mode=${policies[iteration % 5]}
+ policies=(auto linucb uniform coverage hints ucb mixed fifo)
+ mode=${policies[iteration % ${#policies[@]}]}
  ./explore -test.shuffle="$seed" -test.timeout=90s
  ./runner -db corpus -bin ./demo -run TestOrdering -seed 42 -trials 128 -ids campaign > ids.json
  id=$(python3 -c 'import json; print(json.load(open("ids.json"))[0])')

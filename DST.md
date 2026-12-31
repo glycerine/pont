@@ -1,12 +1,14 @@
 # Deterministic simulation testing with `dst`
 
 Start with the [user guide](DST_USER_GUIDE.md) to run the cache
-example, instrument a simulation, choose a search policy and reproduce a
+example, instrument a simulation, inspect policy selection and reproduce a
 finding. This document records design decisions and release experiments.
 
 ## Cost-based promotion and policy qualification
 
-Campaigns accept `-checkpoint-kib N` and `-policy fifo|uniform|coverage|hints|ucb|mixed`.
+Campaigns use [automatic policy selection](#automatic-policy-selection)
+unless the caller forces a strategy with `-policy`. Use `-checkpoint-kib N`
+to set the retained checkpoint budget.
 Zero KiB selects root-only execution. A positive budget enables one
 retained checkpoint when the process budget allows it. The controller
 measures wall time to each of the first 256 FIFO boundaries and the time
@@ -57,19 +59,90 @@ campaign. Earlier builds measured 691.3 and 709.0 ms root-only and
 246.4 and 209.1 ms with retention for that case. Clean runs never
 promoted a checkpoint, so differences in their timings reflect host
 variability and measurement overhead. The parity test compares every
-serialized trial in 32-trial FIFO and mixed-policy campaigns under
+serialized trial in 32-trial FIFO, mixed, LinUCB and automatic campaigns under
 root-only, retained and immediate eviction configurations. It includes
 selects before and after a boundary.
 
+### Automatic policy selection
+
+The default is `-policy auto` for both fixed and variable quanta. Each
+top-level test gets a fresh controller. It samples the baseline once per
+quantum, then tries FIFO, LinUCB, uniform, UCB, coverage, hints and mixed
+once each while work and budget remain. A UCB1 bandit allocates further
+trials using each strategy's mean reward and selection count. The
+[controller](src/testing/explore/controller_linux.go) removes each
+chosen candidate from the shared queue for that quantum. Switching
+strategies costs no extra baseline, checkpoint or trial budget.
+
+The [allocator](src/testing/explore/policy_linux.go) credits only the
+strategy that selected a trial. All strategies learn from its observations.
+Parents and quantum queues retain separate totals for coverage, hints and
+combined feedback. Each new arm starts with its own result. The controller
+updates the immediate parent on each child trial. The JSON report records
+the requested policy, baseline count and automatic allocation by strategy.
+
+The [contextual bandit](src/testing/explore/linucb_linux.go) uses disjoint
+LinUCB models for squeezes, select overrides and timer overrides. It
+chooses a live quantum with UCB, then scores up to 32 candidates with
+the predicted reward plus one standard uncertainty bonus. Each model
+starts with identity covariance and zero weights. A rank-one update
+learns from each attempted intervention. The 16 coordinates encode a
+constant, depth, quantum, contest position, candidate count, parent
+compute yields, novelty, goal attainment and eight named observations.
+Names are assigned in trace order. Only the parent trace and proposed
+action supply features. Wall time and checkpoint reuse never enter the
+model. Physical checkpoint admission stays with the cost model.
+
 ### Held-out policy evaluation
+
+On Linux/amd64 the expanded seven-stage comparison ran each policy on
+96 cases with 24 trials per case. Each solved case required replay.
+Coverage sums the distinct points in each search. The first-failure
+column averages only solved cases. The quantum comparison used 16 trials
+per case and a separate set of 48 cases.
+
+| Policy | Schedule cases solved / 96 | Mean trial of first failure | Coverage points | Quantum cases solved / 48 |
+|---|---:|---:|---:|---:|
+| Auto | 83 | 12.6 | 664 | 5 |
+| FIFO | 33 | 13.9 | 672 | — |
+| Uniform | 42 | 13.3 | 654 | 6 |
+| Coverage | 45 | 11.4 | 669 | — |
+| Hints | 54 | 13.3 | 652 | — |
+| UCB | 56 | 11.6 | 587 | 12 |
+| Mixed | 50 | 11.2 | 640 | 14 |
+| LinUCB | 54 | 14.1 | 658 | 13 |
+
+Auto solved the most schedule cases. A second run on seeds 6001 through
+6032 with unchanged settings gave auto 152 solves out of 192, LinUCB 134
+and uniform 63. On the unhinted cases, the summed coverage counts were
+446, 444 and 440 respectively. FIFO reached 448. The automatic policy
+does not guarantee the highest coverage on every workload.
+
+Mixed solved the most quantum cases. Repeating the quantum comparison
+on seeds 5001 through 5064 across absent, informative and misleading
+hints gave mixed 54 solves
+out of 192, UCB 47, auto 39, LinUCB 33 and uniform 24. These are small
+synthetic workloads. Trying seven strategies leaves little budget to
+exploit a productive one when four baselines consume four of 16 trials.
+Keep the override for workloads where a controlled comparison favors
+a single strategy.
+
+The bounded RPC, Tube isolation and Tube recovery probes ran all eight
+modes on seeds 3001 through 3004. All 96 campaigns finished their 24
+trials, with no failures observed in 2,304 trials. Each of the 12 auto
+campaigns sampled all seven strategies. Across those campaigns, 12
+baselines and 276 selected interventions accounted for the full budget.
+These probes verify allocation on larger workloads. With no failures,
+they cannot rank the strategies by bug detection.
+
+### Earlier five-policy comparison
 
 The controller owns a seeded PRNG. Each trial's mutation candidates
 share one bandit arm. A child's new coverage or reached goal rewards
 its parent. UCB adds an exploration bonus based on visits. Mixed alternates
-greedy and UCB selection. Each adaptive selector reserves every fourth
-trial for uniform sampling from the pending queue. Policies share the
-same candidate and worker budgets. FIFO remains the fixed-quantum
-default. [Multi-quantum campaigns](#learning-the-quantum) default to mixed.
+greedy and UCB selection. Each individually selected adaptive policy
+reserves every fourth step for uniform sampling from the pending queue.
+Automatic selection instead includes a dedicated uniform strategy.
 
 With the selector weights fixed, seeds 1009 through 1024 chose target
 sites in a seven-stage fixture. Two or three specific reversals were
@@ -311,8 +384,8 @@ It cannot establish a preferred policy or universal quantum.
 The [adaptive campaign](DST_USER_GUIDE.md#learn-the-quantum-and-the-schedule)
 selects a dispatch budget for each trial. Use `-quanta auto` for
 65,536, 16,384, 4,096, 1,024, 256 and 64 polls, or give an ordered
-list of 2–16 distinct positive uint32 values. The fixed `-quantum`
-path keeps its existing queue and selection order.
+list of 2–16 distinct positive uint32 values. A fixed `-quantum`
+uses one queue. Use `-policy fifo` for the original generation order.
 
 Each quantum gets one root and a separate queue. After sampling the
 roots, the controller chooses a nonempty queue and then a child in it.
@@ -1221,6 +1294,12 @@ The explorer can direct substantial effort toward states approaching an interest
 We should distinguish state fingerprints from complete snapshots. Two states with the same abstract fingerprint might have very different futures. Fingerprints should initially guide exploration and prioritization without being treated as proof of state equivalence.
 
 ## 6. Reinforcement learning
+
+**Implementation update.** The [automatic policy](#automatic-policy-selection)
+now includes a contextual bandit for choosing interventions. Logical
+parents compete for trials. Physical checkpoint retention uses measured
+cost. The original proposal below also discusses longer-term learning
+and corpus-wide checkpoint selection, which remain research ideas.
 
 I would start with a relatively simple learning algorithm before introducing neural networks.
 

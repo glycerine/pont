@@ -19,6 +19,9 @@ type campaignTrial struct {
 	parent    int
 	plan      []Action
 	overrides []Override
+	// Properties of the new intervention in the parent's trace.
+	width    int
+	position float64
 }
 
 type costStats struct {
@@ -31,6 +34,8 @@ type costStats struct {
 	FailedPromotions, UnprofitableEvictions            int
 	Seed                                               uint64
 	Policy                                             string
+	BaselineTrials                                     int
+	Policies                                           []policyStats `json:",omitempty"`
 	WallLimitReached                                   bool
 	Unreachable, LostPromotions                        int
 	Trials, Promotions, Resumes, BudgetEvictions       int

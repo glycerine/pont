@@ -35,7 +35,7 @@ func TestHeldOutPolicies(t *testing.T) {
 	}
 	for _, width := range []int{2, 3} {
 		for _, hint := range []string{"absent", "informative", "misleading"} {
-			for _, mode := range []string{"uniform", "coverage", "hints", "ucb", "mixed"} {
+			for _, mode := range []string{"uniform", "coverage", "hints", "ucb", "mixed", "fifo", "linucb", "auto"} {
 				t.Setenv("PONT_POLICY", mode)
 				var total totals
 				for seed := uint64(1009); seed <= 1024; seed++ {
@@ -133,7 +133,7 @@ func TestHeldOutQuanta(t *testing.T) {
 	t.Setenv("PONT_CAMPAIGN_WALL", "")
 	t.Setenv("PONT_CHECKPOINT_KIB", "0")
 	for _, hint := range []string{"absent", "informative", "misleading"} {
-		for _, mode := range []string{"uniform", "ucb", "mixed"} {
+		for _, mode := range []string{"uniform", "ucb", "mixed", "linucb", "auto"} {
 			t.Setenv("PONT_POLICY", mode)
 			var solved, firstSum, targetTrials int
 			for seed := uint64(2001); seed <= 2016; seed++ {

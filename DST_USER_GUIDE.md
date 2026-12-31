@@ -10,7 +10,7 @@ process.
 
 This guide starts with a cache bug. You will find a stale value, replay the
 failure, remove unnecessary scheduling changes, and then put the same
-instrumentation in your own test. The final sections cover policy selection,
+instrumentation in your own test. The final sections cover automatic policy selection,
 resource limits and CI.
 
 **Supported environment.** Use a built checkout of the `pont_only1thread`
@@ -28,7 +28,10 @@ installation and run `(cd src && ./make.bash)` from the repository root.
 ## Explore an existing test suite
 
 Build the runner and the test executable with the same current Pont
-checkout. Older test binaries lack the automatic checkpoint hook.
+checkout. Rebuild both when upgrading. The test executable contains the
+learning code. If you need to use a binary that predates the automatic
+policy but already supports test discovery, pass `-policy mixed` until
+you can rebuild it.
 For example, from the Pont repository root, using the Tube package's
 `synctest` build tag for its simulated environment, run
 
@@ -40,6 +43,11 @@ cd ~/rpc_hybrid/tube
 go test -c -tags=synctest -covermode=atomic -coverpkg=. -o tube.test .
 dst -bin tube.test -db bugs -trials 10 campaign
 ```
+
+Omit `-policy` to let `dst` try several search strategies within that
+budget. Use [the policy guide](#6-choose-and-evaluate-a-learning-policy)
+to see which ones ran or force one. For CPU-bound code, add
+`-quanta auto` and allow enough trials to explore the six baselines.
 
 Omit `-run` to explore every top-level test compiled into the binary.
 Each test gets its own process, checkpoint, learning history, deadline
@@ -119,7 +127,7 @@ p="$work/dst"
 db="$work/bugs"
 cache=(-db "$db" -bin "$work/cache.test" -run TestCacheRefresh)
 
-"$p" "${cache[@]}" -seed 42 -policy mixed -trials 64 \
+"$p" "${cache[@]}" -seed 42 -trials 64 \
   -report "$work/stats.json" -ids campaign > "$work/ids.json"
 cat "$work/ids.json"
 python3 -m json.tool "$work/stats.json"
@@ -356,7 +364,7 @@ early signal. If hints pull the search toward harmless branches, compare
 with `uniform` and `coverage` using the same seeds and limits.
 
 The command scores a whole completed trial. One true goal and ten true
-goals earn the same hint bonus. Different names help explain the trace.
+goals earn the same hint bonus. Names also help the contextual policy distinguish program states.
 To prioritize a deeper milestone, narrow the predicate, for example
 `oldSnapshot && invalidationQueued`. For graded progress, use a few
 distinct coverage points for the stages and a single goal at the stage
@@ -437,7 +445,7 @@ is atomic, yet a reader can still observe a partial batch. The invariant allows 
 ```bash
 batch=(-db "$db" -bin "$work/cache.test" -run TestBrokenBatch -seed 42)
 for q in 0 1024 512; do
-  "$p" "${batch[@]}" -quantum "$q" -policy mixed -trials 12 \
+  "$p" "${batch[@]}" -quantum "$q" -trials 12 \
     -report "$work/batch-$q.json" -ids campaign > "$work/batch-$q.ids"
   cat "$work/batch-$q.json" "$work/batch-$q.ids"
 done
@@ -460,7 +468,7 @@ to check the fix. Replay belongs to the original workload and binary.
 
 ```bash
 "$p" -db "$db" -bin "$work/cache.test" -run TestBatch -seed 42 \
-  -quantum 1024 -policy mixed -trials 12 -report "$work/fixed.json" campaign
+  -quantum 1024 -trials 12 -report "$work/fixed.json" campaign
 cat "$work/fixed.json"
 ```
 
@@ -520,7 +528,7 @@ novelty is shared across all quanta. A `Sometimes` goal such as
 “reader ran while the update was in progress” can steer trials toward
 productive budgets. A high yield count alone earns no credit. Compare
 with `-policy uniform` to see whether guidance helps. `fifo` cycles
-through active queues. With `-quanta` the default is `mixed`.
+through active queues. The default policy is `auto` with or without `-quanta`.
 
 In the report, top-level `Quantum` is zero for a search across budgets.
 Each entry in `Quanta` gives the poll count, attempts, total reward,
@@ -589,47 +597,93 @@ for an invalid override. Campaigns count those attempts as `Unreachable`.
 
 ## 6. Choose and evaluate a learning policy
 
-The runner uses an online bandit. Each completed trial is a parent whose
-possible extensions compete for future trials. The parent starts with its
-own reward as one observation. Each evaluated child contributes another
-observation to that parent. The policy uses those averages to decide which
-branch to extend next. All learning is local to that campaign. YogaDB
-persists bugs. Starting a new campaign starts fresh statistics.
+**Start without a policy flag.** The default `-policy auto` tries different
+ways to choose the next schedule. It spends a single trial budget per
+top-level test. All strategies draw from the same pending work at each
+quantum. Once a trial runs, the other strategies can learn from its result
+and cannot select it again.
 
-| `-policy` | Selection rule | Useful starting point |
-|---|---|---|
-| `fifo` | Visit candidates in generation order | Default for a fixed quantum. Small searches and reproducible baseline runs |
-| `uniform` | Sample the pending queue with a seeded PRNG | Measure how much guidance helps |
-| `coverage` | Favor parents with higher average novelty or failure reward | No reliable domain hints yet |
-| `hints` | Favor parents that reach goals or failures | A known rare precursor |
-| `ucb` | Combine average reward with a bonus for less sampled parents | Exploration when several prefixes look promising |
-| `mixed` | Alternate greedy and UCB choices, using both feedback sources | First guided run with coverage and useful hints |
+After one baseline per quantum, the next seven attempts go to FIFO,
+LinUCB, uniform, UCB, coverage, hints and mixed, in that order. If there
+is less work, the search finishes early. For example, `-trials 10` with
+one quantum allows one baseline, seven initial choices and two additional
+choices. With `-quanta auto`, six baselines leave only four choices.
+Try `-trials 64` for more room to learn.
 
-**How a trial earns credit.** New compiler blocks or new `Cover` names
-contribute 0.5 once per trial. Any true `Sometimes` contributes 0.5 once
-per trial, even if the same goal was reached earlier. The coverage policy
-ignores the goal bonus. The hints policy ignores the novelty bonus. A
-failed trial receives 1, including abnormal exits. FIFO and uniform
-selection are independent of rewards.
+Once each strategy has had a turn, the controller uses UCB1 to give
+productive strategies more trials while continuing to sample less tried
+ones. Each strategy receives credit for the trials it selected. The
+controller starts fresh for each test and uses a seeded random stream
+separate from the simulation. YogaDB preserves findings across runs.
 
-After the baseline pass, adaptive policies sample uniformly when the
-number of completed trials is a multiple of four. When learning the
-quantum they sample a live queue uniformly, then a candidate uniformly.
-On other selections the controller scores all live quanta. In the
-chosen queue it starts at a seeded random position and compares up to
-32 consecutive candidates, wrapping around. UCB adds
-`sqrt(2 * ln(step + 1) / visits)` to the average for each quantum or
-parent, using the visit count for that option. Mixed uses the
-greedy average on odd steps and UCB on the remaining adaptive steps.
-These weights and sampling rules are fixed. The controller's random
-stream is separate from the simulated program's stream.
+### See which strategies ran
 
-For example, suppose a parent reached a goal and discovered a new block.
-Its initial reward under `mixed` is 1. Its first child reaches the same
-goal with no new coverage, earning 0.5. The parent's average is now
-0.75. A second child with neither signal brings it down to 0.5. That
-parent can still be chosen when the controller explores. No assertion
-forces a particular next schedule.
+The terminal summary lists the strategies that ran and their trial
+counts across completed tests, excluding baselines. The JSON report
+records `Policy` and `BaselineTrials` for each test. In automatic mode, add
+the `Trials` values in `Policies` to `BaselineTrials` to reconcile the
+total. Each entry gives the strategy name, attempts, cumulative reward
+and failing trials. The counts describe one shared search. For a fair
+comparison, force each policy in a separate campaign.
+
+```bash
+# Read the single-test report from the quick start.
+python3 - "$work/stats.json" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as f:
+    stats = json.load(f)
+print(stats["Policy"], "baselines", stats["BaselineTrials"])
+for p in stats.get("Policies", []):
+    n = p["Trials"]
+    mean = p["Reward"] / n if n else None
+    print(p["Name"], n, "trials,", p["Failures"], "failures, mean reward", mean)
+PYTHON
+```
+
+For a suite, each completed test has its own `Stats` object. For example,
+`jq '.[] | select(.Stats) | {Test, policies: .Stats.Policies}' dst.out.json`
+shows the allocation test by test.
+
+### Force a single policy
+
+| `-policy` | How it chooses work |
+|---|---|
+| `auto` | Default. Try the seven strategies below and allocate further trials from their results |
+| `fifo` | Use generation order and rotate among active quantum queues |
+| `uniform` | Choose a live queue and a candidate with seeded random sampling |
+| `coverage` | Favor parents whose trials reached new coverage or failed |
+| `hints` | Favor parents whose trials reached `Sometimes` goals or failed |
+| `ucb` | Combine average reward with a bonus for less sampled parents |
+| `mixed` | Alternate greedy and UCB choices using both coverage and hints |
+| `linucb` | Use UCB to choose a quantum and a contextual model to choose an intervention |
+
+**How a trial earns credit.** A new compiler block or new `Cover` name
+earns 0.5 once per trial. Any true `Sometimes` earns 0.5 once per trial,
+even if the goal was reached earlier. A failure earns 1 in total.
+Unreachable attempts earn zero. Automatic selection compares strategies
+using this common reward. When ranking parents, coverage ignores the hint
+bonus and hints ignores the novelty bonus. A parent's average includes its
+own result and each evaluated child. FIFO and uniform ignore reward when
+choosing work.
+
+**How context helps.** Suppose one test reaches `Sometimes("election", true)`
+and later trials observe `Cover("replica catching up")`. If squeezing a
+goroutine after an election often earns credit, LinUCB can favor a squeeze
+at another parent with that signal. It learns separate predictions for
+squeezes, select overrides and timer overrides. It uses the parent's
+observations and compute yields, the quantum, plan depth, contest position
+and number of candidates. The first four distinct reached `Sometimes`
+names and first four `Cover` names get individual features in observation
+order. Additional names still contribute to the ordinary reward rules.
+Choose stable names that describe program states. The model learns from
+all attempted interventions, including ones chosen by other strategies.
+
+The controller compares at most 32 consecutive candidates starting at a
+seeded random position, wrapping around. UCB adds
+`sqrt(2 * ln(step + 1) / visits)` to mean reward. When forced, each
+adaptive policy samples uniformly every fourth step after the baselines.
+Automatic selection has a separate uniform strategy. No assertion forces
+a particular next schedule.
 
 ### Using the schedule-only SDK searches
 
@@ -649,13 +703,14 @@ The tree can reuse a marked boundary after a squeeze if three descendant
 processes are allowed. Set `Limits.Processes` to 2 to force root-only
 execution. The command's cost model, policies and fanout apply through
 `Control`. Use that method to reproduce command-line comparisons.
-[Campaign scoring](src/testing/explore/policy_linux.go) and
+[Campaign scoring](src/testing/explore/policy_linux.go),
+[contextual model](src/testing/explore/linucb_linux.go) and
 [SDK scoring](src/testing/explore/search_linux.go)
 
 ### Run a fair comparison
 
 ```bash
-for policy in uniform coverage hints ucb mixed; do
+for policy in auto fifo uniform coverage hints ucb mixed linucb; do
   for seed in 42 43 44; do
     name="$work/$policy-$seed"
     "$p" "${cache[@]}" -seed "$seed" -policy "$policy" -fanout 6 \
@@ -686,6 +741,7 @@ include examples where good hints helped and misleading hints hurt.
 |---|---|---|
 | `-seed` | 42 | Simulation seed and input to the controller's separate PRNG. Replay reads the archive seed |
 | `-run` | All tests | Go test regular expression. Replay and reduction default to the archived test |
+| `-policy` | `auto` | Share the trial budget across strategies or force one [policy](#force-a-single-policy) |
 | `-trials` | 64 | Maximum attempts per test including baselines, or reduction attempts. Range 1–100,000 |
 | `-quantum` | 0 | Polls per worker dispatch for record and campaign, 1–4,294,967,295. Zero uses the workload setting, normally 65,536 |
 | `-quanta` | Off | Campaign only. Use `auto` or 2–16 comma-separated poll counts. Mutually exclusive with a fixed nonzero `-quantum` |
@@ -820,13 +876,13 @@ poll waiters. Keep the simulation isolated from real services.
 ## 9. Read a campaign report
 
 **This Tube campaign saved no findings, but six tests ran out of time.**
-Here is the terminal summary for a run with seed 0 and a budget of
+Here is the terminal summary for a FIFO run with seed 0 and a budget of
 64 trials per test. The table uses the saved Tube statistics, with the
 six runner timeouts reproduced to show the current output format.
 
 ```bash
 cd ~/rpc_hybrid/tube
-dst -bin tube.test -db pont-bugs -seed 0 -trials 64 campaign
+dst -bin tube.test -db pont-bugs -seed 0 -policy fifo -trials 64 campaign
 ```
 
 ```text
@@ -889,7 +945,7 @@ write a separate report so you can compare the two runs.
 names=$(jq -r '[.[] | select(.TimedOut) | .Test] | join("|")' dst.out.json)
 if [[ -n "$names" ]]; then
   dst -bin tube.test -db pont-bugs -run "^($names)$" \
-    -seed 0 -trials 64 -timeout 10m -report retry.json campaign
+    -seed 0 -policy fifo -trials 64 -timeout 10m -report retry.json campaign
 fi
 ```
 

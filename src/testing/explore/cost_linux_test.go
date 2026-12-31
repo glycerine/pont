@@ -171,6 +171,7 @@ func TestCostCampaignParity(t *testing.T) {
 	baseQuantum := c.quantum
 	for _, config := range []struct{ mode, quanta string }{
 		{"fifo", ""}, {"mixed", ""}, {"mixed", "65536,4096"},
+		{"linucb", ""}, {"auto", ""}, {"auto", "65536,4096"},
 	} {
 		mode := config.mode
 		t.Setenv("PONT_QUANTA", config.quanta)

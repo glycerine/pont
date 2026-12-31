@@ -118,8 +118,6 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 	if len(quanta) == 0 {
 		quanta = []uint32{c.quantum}
 		stats.Quantum = c.quantum
-	} else if mode == "" {
-		mode = "mixed"
 	}
 	stats.Seed = seed
 	startNS := monotonic()
@@ -155,6 +153,7 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		return costStats{}, err
 	}
 	stats.Policy = policy.mode
+	stats.Policies = policy.policies
 	searches := make([]quantumSearch, len(quanta))
 	for i, quantum := range quanta {
 		searches[i] = quantumSearch{
@@ -170,6 +169,7 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 
 	var current *quantumSearch
 	for i := range budget {
+		policy.selectStrategy(i - len(searches))
 		next := policy.chooseQuantum(searches, i)
 		if next == nil {
 			break
@@ -187,7 +187,7 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		c.quantum = current.stats.Quantum
 		p := &current.retention
 		queue := current.queue
-		j := policy.choose(queue, i)
+		j := policy.choose(queue, i, c.quantum)
 		queue[0], queue[j] = queue[j], queue[0]
 		q := queue[0]
 		if err := p.prepare(c, queue[:min(budget-i, len(queue))]); err != nil {
@@ -201,6 +201,9 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		elapsed := monotonic() - begin
 		stats.Trials++
 		current.stats.Trials++
+		if q.parent < 0 {
+			stats.BaselineTrials++
+		}
 		if resumed && c.cache != nil {
 			stats.Resumes++
 			stats.ReusedPrefixNS += p.active.ns
@@ -219,7 +222,7 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 		if err == errChoice {
 			stats.Unreachable++
 			current.stats.Unreachable++
-			policy.observe(Result{}, q.parent)
+			policy.observe(Result{}, q, current)
 			continue
 		}
 		if err != nil {
@@ -230,7 +233,7 @@ func (c *Checkpoint) campaign(seed uint64, budget int, write func(string, Result
 			stats.CombinedTrials++
 		}
 		stats.MaxDepth = max(depth, stats.MaxDepth)
-		current.stats.Reward += policy.observe(r, q.parent)
+		policy.observe(r, q, current)
 		current.stats.ComputeYields += r.ComputeYields
 		stats.ComputeYields += r.ComputeYields
 		stats.MinorFaults += r.MinorFaults
@@ -301,6 +304,9 @@ func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capac
 	}
 	// Visit alternatives by flat ordinal, retaining each contest's Pick.
 	offset := 0
+	// Squeeze starts increase monotonically. Read each contest at most
+	// once, without retaining the parent trace in the search queue.
+	trace, pos := r.Trace, 0
 	for k := 0; k < max(ns, na) && len(queue) < capacity; k++ {
 		if k < na {
 			ordinal := k * alternatives / na
@@ -310,11 +316,17 @@ func (q campaignTrial) extend(queue []campaignTrial, parent int, r Result, capac
 			}
 			d := r.Choices[index]
 			o := Override{Index: index, Kind: d.Kind, Pick: 1 + ordinal - offset}
-			queue = append(queue, campaignTrial{parent, q.plan, append(slices.Clone(q.overrides), o)})
+			queue = append(queue, campaignTrial{parent: parent, plan: q.plan, overrides: append(slices.Clone(q.overrides), o),
+				width: len(d.Candidates), position: float64(index+1) / float64(len(r.Choices))})
 		}
 		if k < ns && len(queue) < capacity {
 			a := Action{Start: start + k*schedules/ns, Duration: 1}
-			queue = append(queue, campaignTrial{parent, append(slices.Clone(q.plan), a), nil})
+			for pos < a.Start {
+				trace = trace[2+trace[0]:]
+				pos++
+			}
+			queue = append(queue, campaignTrial{parent: parent, plan: append(slices.Clone(q.plan), a),
+				width: int(trace[0]), position: float64(a.Start+1) / float64(start+schedules)})
 		}
 	}
 	return queue

@@ -37,6 +37,16 @@ func TestCampaignSummary(t *testing.T) {
 	}
 }
 
+func TestPolicySummary(t *testing.T) {
+	summary, err := campaignSummary([]testResult{
+		{Stats: json.RawMessage(`{"Trials":4,"Policies":[{"Name":"linucb","Trials":2},{"Name":"fifo","Trials":1}]}`)},
+		{Stats: json.RawMessage(`{"Trials":2,"Policies":[{"Name":"fifo","Trials":1},{"Name":"mixed","Trials":0}]}`)},
+	})
+	if err != nil || !strings.Contains(summary, "fifo 2, linucb 2") || strings.Contains(summary, "mixed") {
+		t.Fatal(summary, err)
+	}
+}
+
 func TestCampaignOutput(t *testing.T) {
 	d := t.TempDir()
 	dst := filepath.Join(d, "dst")
@@ -52,6 +62,7 @@ if [ "$PONT_LIST_TESTS" = 1 ]; then
         printf 'TestError\nTestSlow\n'
     fi
     echo PONT_TESTS_END
+    if [ "$2" != '-test.run=legacy' ]; then echo PONT_AUTO_POLICY_V1; fi
     exit 0
 fi
 case "$PONT_TEST" in
@@ -74,7 +85,15 @@ echo '{"Seed":18446744073709551615,"Trials":1}' > stats
 		err := cmd.Run()
 		return out.String(), log.String(), err
 	}
-	out, log, err := run()
+	out, log, err := run("-run", "legacy")
+	if err == nil || !strings.Contains(log, "rebuild") || out != "" {
+		t.Fatalf("accepted legacy workload for auto: %q %q %v", out, log, err)
+	}
+	out, log, err = run("-run", "legacy", "-policy", "mixed")
+	if err != nil || !strings.Contains(out, "Tests completed") {
+		t.Fatalf("legacy override: %q %q %v", out, log, err)
+	}
+	out, log, err = run()
 	if err == nil || !strings.Contains(out, "Incomplete tests (2)") ||
 		!strings.Contains(out, "TestSlow: context deadline exceeded") ||
 		!strings.Contains(out, "TestError: exit status 2") ||

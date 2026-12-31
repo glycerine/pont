@@ -51,7 +51,7 @@ func TestQuantumLearning(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, mode := range []string{"fifo", "hints", "ucb", "mixed"} {
+		for _, mode := range []string{"fifo", "hints", "ucb", "mixed", "linucb", "auto"} {
 			t.Setenv("PONT_POLICY", mode)
 			stats, err := c.campaign(42, 32, func(string, Result) error {
 				return errors.New("unexpected failure")

@@ -72,7 +72,7 @@ def main():
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     runner = [output / "runner", "-db", output / "corpus"]
-    policies = ["uniform", "coverage", "hints", "ucb", "mixed"]
+    policies = ["uniform", "coverage", "hints", "ucb", "mixed", "fifo", "linucb", "auto"]
     targets = [("rpc", "TestForkRPC"), ("tube", "TestCluster"), ("tube", "TestRecovery")]
     with (output / "trials.jsonl").open("x", buffering=1) as ledger:
         for seed in seeds:

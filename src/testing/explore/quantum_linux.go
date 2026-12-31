@@ -50,6 +50,7 @@ type quantumStats struct {
 // the quantum. Never move a child or a priced prefix to another queue.
 type quantumSearch struct {
 	stats     quantumStats
+	feedback  arm
 	queue     []campaignTrial
 	retention retention
 }
@@ -75,7 +76,7 @@ func (a *allocator) chooseQuantum(searches []quantumSearch, step int) *quantumSe
 	if n == 1 {
 		return live[0]
 	}
-	if a.mode == "fifo" {
+	if a.strategy == "fifo" {
 		// Round-robin, skipping exhausted searches.
 		best := live[0]
 		for _, s := range live[1:n] {
@@ -86,14 +87,14 @@ func (a *allocator) chooseQuantum(searches []quantumSearch, step int) *quantumSe
 		return best
 	}
 	start := a.rng.IntN(n)
-	if a.mode == "uniform" || step%4 == 0 {
+	if a.random(step) {
 		return live[start]
 	}
 	var best *quantumSearch
 	high := -1.
 	for k := range n {
 		s := live[(start+k)%n]
-		if score := a.score(s.stats.Reward, s.stats.Trials, step); score > high {
+		if score := a.score(s.feedback, step); score > high {
 			best, high = s, score
 		}
 	}

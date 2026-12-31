@@ -33,7 +33,7 @@ func run() (err error) {
 	flag.IntVar(&options.quantum, "quantum", 0, "compiler polls per worker dispatch for record or campaign (zero uses workload default)")
 	flag.StringVar(&options.quanta, "quanta", "", "campaign dispatch budgets: auto or 2 to 16 comma-separated poll counts")
 	flag.IntVar(&options.fanout, "fanout", 0, "maximum candidates per trial, sampled across the trace (zero uses queue capacity)")
-	flag.StringVar(&options.policy, "policy", "", "campaign allocation: fifo, uniform, coverage, hints, ucb or mixed (default fifo, mixed with -quanta)")
+	flag.StringVar(&options.policy, "policy", "", "campaign allocation: auto (default), fifo, uniform, coverage, hints, ucb, mixed or linucb")
 	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "maximum retained checkpoint private dirty KiB (zero for root only)")
 	flag.DurationVar(&options.wall, "wall", 0, "campaign duration checked between trials (zero uses the whole workload timeout)")
 	flag.StringVar(&options.report, "report", "", "campaign JSON report path (default "+defaultReport+")")

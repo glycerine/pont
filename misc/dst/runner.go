@@ -68,8 +68,13 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 	if op != "campaign" && (options.fanout != 0 || options.report != "" || options.ids || options.wall != 0 || options.checkpointKiB != 0 || options.policy != "" && options.policy != "fifo") {
 		return errors.New("-fanout, -policy, -checkpoint-kib, -wall, -report and -ids apply to campaigns only")
 	}
+	// Send an explicit default. Older test executables would otherwise
+	// silently select FIFO or mixed when given an empty policy.
+	if op == "campaign" && options.policy == "" {
+		options.policy = "auto"
+	}
 	switch options.policy {
-	case "", "fifo", "uniform", "coverage", "hints", "ucb", "mixed":
+	case "", "auto", "fifo", "uniform", "coverage", "hints", "ucb", "mixed", "linucb":
 	default:
 		return fmt.Errorf("unknown policy %q", options.policy)
 	}
@@ -79,7 +84,7 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 	}
 	result := testResult{IDs: []string{}, pattern: pattern}
 	if op == "campaign" || op == "record" {
-		names, err := listTests(binary, pattern, seed, timeout)
+		names, err := listTests(binary, pattern, seed, timeout, options.policy)
 		if err != nil {
 			return err
 		}
@@ -153,7 +158,7 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 				return errors.New("archive predates test discovery, supply -run with its test name")
 			}
 		} else if pattern != "" {
-			names, err := listTests(binary, pattern, a.Seed, timeout)
+			names, err := listTests(binary, pattern, a.Seed, timeout, "")
 			if err != nil {
 				return err
 			}
@@ -257,7 +262,7 @@ func (options campaignOptions) runTest(s *bugs.Store, op, binary, input string, 
 
 var validTest = regexp.MustCompile(`^Test[\p{L}\p{Nd}_]*$`)
 
-func listTests(binary, pattern string, seed uint64, timeout time.Duration) ([]string, error) {
+func listTests(binary, pattern string, seed uint64, timeout time.Duration, policy string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "-test.list=^Test", "-test.run="+pattern)
@@ -268,12 +273,15 @@ func listTests(binary, pattern string, seed uint64, timeout time.Duration) ([]st
 		return nil, errors.Join(ctx.Err(), err)
 	}
 	_, body, found := strings.Cut(string(out), "PONT_TESTS_V1\n")
-	body, _, done := strings.Cut(body, "PONT_TESTS_END\n")
+	body, trailer, done := strings.Cut(body, "PONT_TESTS_END\n")
 	if !found || !done {
 		return nil, errors.New("test binary lacks automatic exploration: rebuild it with the current Pont go test -c")
 	}
 	if body == "" {
 		return nil, fmt.Errorf("no top-level tests match -run %q", pattern)
+	}
+	if (policy == "auto" || policy == "linucb") && !strings.HasPrefix(trailer, "PONT_AUTO_POLICY_V1\n") {
+		return nil, fmt.Errorf("test binary lacks -policy %s: rebuild it with the current Pont go test -c or use -policy mixed", policy)
 	}
 	names := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
 	for _, name := range names {

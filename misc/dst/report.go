@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -70,6 +72,7 @@ func (options campaignOptions) reportCampaign(results []testResult, ids []string
 func campaignSummary(results []testResult) (string, error) {
 	var completed, skipped, timeouts, findings int
 	var trials, yields, combined, failures uint64
+	allocations := make(map[string]uint64)
 	var incomplete strings.Builder
 	for _, r := range results {
 		// A timed-out test may already have saved findings, even though
@@ -84,6 +87,10 @@ func campaignSummary(results []testResult) (string, error) {
 		}
 		var s struct {
 			Trials, Skipped, ComputeYields, CombinedTrials, DistinctFailures uint64
+			Policies                                                         []struct {
+				Name   string
+				Trials uint64
+			}
 		}
 		if err := json.Unmarshal(r.Stats, &s); err != nil {
 			return "", fmt.Errorf("%s: invalid campaign statistics: %w", r.Test, err)
@@ -96,6 +103,11 @@ func campaignSummary(results []testResult) (string, error) {
 		yields += s.ComputeYields
 		combined += s.CombinedTrials
 		failures += s.DistinctFailures
+		for _, p := range s.Policies {
+			if p.Trials > 0 {
+				allocations[p.Name] += p.Trials
+			}
+		}
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "\n%-34s %15s\n", "Metric", "Result")
@@ -118,6 +130,13 @@ func campaignSummary(results []testResult) (string, error) {
 	row("Runner timeouts", uint64(timeouts))
 	if other := len(results) - completed - timeouts; other > 0 {
 		row("Other runner errors", uint64(other))
+	}
+	if len(allocations) > 0 {
+		var counts []string
+		for _, name := range slices.Sorted(maps.Keys(allocations)) {
+			counts = append(counts, fmt.Sprintf("%s %d", name, allocations[name]))
+		}
+		fmt.Fprintf(&b, "\nAutomatic policy trials (excluding baselines)\n%s\n", strings.Join(counts, ", "))
 	}
 	if incomplete.Len() > 0 {
 		fmt.Fprintf(&b, "\nIncomplete tests (%d)\n%s", len(results)-completed, incomplete.String())

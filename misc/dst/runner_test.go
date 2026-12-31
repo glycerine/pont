@@ -131,7 +131,7 @@ func TestCampaignFlags(t *testing.T) {
 	t.Setenv("PONT_CHECKPOINT_KIB", "-1")
 	t.Setenv("PONT_POLICY", "typo")
 	t.Setenv("PONT_CAMPAIGN_WALL", "bad")
-	for _, mode := range []string{"fifo", "coverage", "hints", "uniform", "mixed", "ucb"} {
+	for _, mode := range []string{"fifo", "coverage", "hints", "uniform", "mixed", "ucb", "linucb", "auto"} {
 		report := filepath.Join(d, "report.json")
 		for _, wall := range []time.Duration{time.Nanosecond, 0} {
 			opts := campaignOptions{policy: mode, checkpointKiB: 65536, wall: wall, report: report}
@@ -143,6 +143,11 @@ func TestCampaignFlags(t *testing.T) {
 				Seed             uint64
 				Trials           int
 				WallLimitReached bool
+				BaselineTrials   int
+				Policies         []struct {
+					Name   string
+					Trials int
+				}
 			}
 			b, err := os.ReadFile(report)
 			if err != nil {
@@ -157,6 +162,23 @@ func TestCampaignFlags(t *testing.T) {
 			}
 			if stats.Seed != 42 || stats.Policy != mode || stats.Trials != want || stats.WallLimitReached != (wall > 0) {
 				t.Fatal(stats)
+			}
+			if stats.BaselineTrials != 1 || mode != "auto" && len(stats.Policies) != 0 {
+				t.Fatal(stats)
+			}
+			if mode == "auto" {
+				total := stats.BaselineTrials
+				seen := map[string]bool{}
+				for _, p := range stats.Policies {
+					if seen[p.Name] || wall == 0 && p.Trials == 0 {
+						t.Fatal(stats)
+					}
+					total += p.Trials
+					seen[p.Name] = true
+				}
+				if total != want || len(seen) != 7 {
+					t.Fatal(stats)
+				}
 			}
 		}
 	}
@@ -227,7 +249,7 @@ func TestComputeCampaign(t *testing.T) {
 			if err != nil || json.Unmarshal(data, &stats) != nil || stats.Quantum != 0 {
 				t.Fatal(string(data), err)
 			}
-			if opts.policy == "" && stats.Policy != "mixed" || opts.policy != "" && stats.Policy != opts.policy {
+			if opts.policy == "" && stats.Policy != "auto" || opts.policy != "" && stats.Policy != opts.policy {
 				t.Fatal(stats)
 			}
 			var trials, yields, failures int
