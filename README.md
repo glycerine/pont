@@ -36,7 +36,7 @@ dst -bin tube.test campaign
 
 By default campaigns run on all cpus until they are ctrl-c killed.
 
-See [fork exploration](DST.md) for the design and tactics used to 
+See [fork exploration](DST.md) for the design and the tactics used to 
 get reproducbility. The garbage collection strategy in particular needed
 less dependence on the physical state of the heap.
 
