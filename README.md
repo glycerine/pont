@@ -22,7 +22,8 @@ Similar to the [RR](https://rr-project.org/) debugger's
 [Chaos Mode](https://robert.ocallahan.org/2016/02/introducing-rr-chaos-mode.html)
  and the commercial [Antithesis](https://antithesis.com) DST offering, Ogilvie
 lets the user test Go projects under "squeeze" scheduling, to
-hunt for bugs that depend on rare goroutine schedules.
+hunt for bugs that depend on rare goroutine schedules (those that show up
+only under high load or thread starvation and so are fantastically hard to reproduce).
 
 The [bug-finding guide](DST_USER_GUIDE.md) shows how to use `dst` 
 for schedule exploration, learning policies and replay on
@@ -30,6 +31,7 @@ Linux/amd64 and Linux/arm64. Test binaries built with ogilvie automatically
 have coverage information. Hence something like this suffices:
 
 ~~~
+cd ~/go/src/github.com/glycerine/rpc_hybrid/tube
 go test -c -tags=synctest
 dst -bin tube.test campaign
 ~~~
