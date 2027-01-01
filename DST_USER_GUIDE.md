@@ -39,11 +39,11 @@ available CPUs, tries alternative schedules, learns from completed
 searches and saves failures in `pont-bugs`. Use `dst list` after stopping.
 Run `dst -h` for the short version or `dst help` for every option.
 
-**You can start with an ordinary Go test.** Automatic checkpoints work
-without `explore.Boundary()`, without importing the SDK and without
-coverage flags. Use atomic coverage for a deeper search. It
-can reveal a rare branch even when that branch makes exactly the same
-number of scheduling decisions as the common path.
+**You can start with an ordinary Go test.** Ogilvie's `go test -c` adds
+block coverage to the application package by default. This lets
+`dst` checkpoint a rare branch even when it makes exactly the same
+number of scheduling decisions as the common path. You don't need
+coverage flags, an SDK import or calls to `explore.Boundary()`.
 
 Build the runner and the test executable with the same current Ogilvie
 checkout. Rebuild both when upgrading. The test executable contains the
@@ -58,7 +58,7 @@ export GOROOT="$(pwd -P)" CGO_ENABLED=0 GO111MODULE=on
 export PATH="$GOROOT/bin:$PATH"
 (cd "$GOROOT/misc/dst" && go install .)
 cd ~/rpc_hybrid/tube
-go test -c -tags=synctest -covermode=atomic -coverpkg=. -o tube.test .
+go test -c -tags=synctest -o tube.test .
 dst -bin tube.test -db bugs campaign
 ```
 
@@ -270,7 +270,10 @@ per gate. With seed 42 the baseline and three groups of alternatives
 take 2,998 trials. Opening a gate exposes one more choice than any
 previous trial of the same quantum. The explorer replays that path,
 saves a checkpoint before the next select, and tries its alternatives
-first. A single worker can do this too.
+first. A single worker can do this too. This example puts the gates
+entirely in a `_test.go` file, so it relies on decision depth. In the
+same binary, `TestGates` calls application code that always makes three
+choices. There, compiler coverage reveals the first two successes.
 
 ### How automatic checkpoints work
 
@@ -449,7 +452,7 @@ work=$(mktemp -d)
 echo "Run directory $work"
 cd "$GOROOT/misc/dst"
 go build -o "$work/dst" .
-go test -c -covermode=atomic -coverpkg=./demo -o "$work/cache.test" ./demo
+go test -c -o "$work/cache.test" ./demo
 
 p="$work/dst"
 db="$work/bugs"
@@ -717,23 +720,33 @@ consumes the event buffer and weakens the signal. Repeated calls also
 occupy trace space. Only the first occurrence of a coverage name or
 compiler block in a test visit contributes novelty.
 
-For compiler coverage, build with the current Ogilvie toolchain. From the
-package directory, a typical command is
+For compiler coverage, build with Ogilvie from the package directory.
 
 ```bash
-go test -c -covermode=atomic -coverpkg=. -o package.test .
+go test -c -o package.test .
 dst -bin package.test campaign
 ```
 
-`-covermode=atomic` enables coverage. Plain `-cover` normally produces
-set counters, which the explorer ignores. `-coverpkg=.` selects this
-package. Expand it to include relevant dependencies if needed. Go
-instruments the application code in those packages, excluding the
-`_test.go` files. Coverage is measured in blocks, which can span lines.
-Narrow the package list if the report grows too large. Named coverage
-works without compiler counters. Check `CoverPoints` in the campaign
-report. The Go test coverage percentage measures the controller's
-process and can stay near zero while workers explore new code.
+By default, each test binary uses `-covermode=set` to track blocks in its
+own package, excluding `_test.go` files. A block can span several lines.
+Each worker runs on one thread with private counters. It only needs to
+know whether it reached a block.
+
+If the interesting code lives in a dependency, include it explicitly with
+`go test -c -coverpkg=.,example.com/project/store`. Keep the list narrow
+to limit the size of worker reports.
+
+Use `go test -c -cover=false` to turn off compiler counters. Named
+coverage and decision depth still work. Explicit `-covermode=atomic`
+also works. The explorer ignores `-covermode=count` counters. Ordinary
+`go test`, `go build`, and builds of Ogilvie's standard library and
+tools keep their usual defaults.
+
+The default instrumentation is silent. Check `CoverPoints` and
+`CoveragePromotions` in the campaign report. Add `-cover` to `go test -c`
+if you also want the Go coverage percentage. During exploration that
+percentage measures the controller and can stay near zero while workers
+explore new code.
 
 ### Guide the search through protocol states
 
@@ -1417,7 +1430,7 @@ mkdir -p "$work/fixed"
 cp ./demo/workload_test.go "$work/fixed/"
 sed '/cached = snapshot/i\        if snapshot != version { return }' \
   ./demo/cache.go > "$work/fixed/cache.go"
-go test -c -covermode=atomic -o "$work/fixed.test" \
+go test -c -o "$work/fixed.test" \
   "$work/fixed/cache.go" "$work/fixed/workload_test.go"
 "$p" -db "$db" -bin "$work/fixed.test" -run TestCacheRefresh \
   -seed 42 -policy mixed -fanout 6 -trials 64 -wall 15s -timeout 30s \

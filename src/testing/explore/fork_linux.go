@@ -47,7 +47,7 @@ type Result struct {
 	Overrides            []Override
 	Action               Action   // first squeeze, or zero for FIFO
 	Then                 []Action // remaining squeezes in absolute decision order
-	Blocks               []uint64 // compiler coverage, with -covermode=atomic
+	Blocks               []uint64 // compiler coverage, set or atomic mode
 	Boundaries           []int    // trace word offsets at Boundary calls
 	Trace                []uint64
 	Events               []Event

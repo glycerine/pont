@@ -43,10 +43,11 @@ var TestMainDeps = []string{
 var testFileQueue = par.NewQueue(runtime.GOMAXPROCS(0))
 
 type TestCover struct {
-	Mode  string
-	Local bool
-	Pkgs  []*Package
-	Paths []string
+	Implicit bool // Ogilvie's default for -c, without a coverage report
+	Mode     string
+	Local    bool
+	Pkgs     []*Package
+	Paths    []string
 }
 
 // TestPackagesFor is like TestPackagesAndErrors but it returns
@@ -310,6 +311,10 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 	deps := TestMainDeps // cap==len, so safe for append
 	if cover != nil {
 		deps = append(deps, "internal/coverage/cfile")
+		if cover.Implicit {
+			// LinkerDeps adds this only for command-wide -cover.
+			deps = append(deps, "runtime/coverage")
+		}
 	}
 	ldDeps, err := LinkerDeps(ld, p)
 	if err != nil && pmain.Error == nil {
@@ -379,7 +384,7 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 			// build info because the test variants of packages can add
 			// packages from modules that don't already have transitive
 			// imports from p.
-			pmain.setBuildInfo(ctx, ld.Fetcher(), opts.AutoVCS)
+			pmain.setBuildInfo(ctx, ld.Fetcher(), opts.AutoVCS, cover != nil)
 		}
 
 		if cover != nil {
@@ -885,6 +890,9 @@ var examples = []testing.InternalExample{
 func init() {
 {{if .Cover}}
 	testdeps.CoverMode = {{printf "%q" .Cover.Mode}}
+{{if .Cover.Implicit}}
+	testdeps.CoverImplicit = true
+{{end}}
 	testdeps.Covered = {{printf "%q" .Covered}}
 	testdeps.CoverSelectedPackages = {{printf "%s" .CoverSelectedPackages}}
 	testdeps.CoverSnapshotFunc = cfile.Snapshot

@@ -84,6 +84,6 @@ func TestTube(t *testing.T) {
 	}
 	t.Logf("trials=%d promotions=%d resumes=%d hits=%d..%d union=%d", len(report.Trials), report.Promotions, report.Resumes, minHits, maxHits, len(union))
 	if minHits == 0 || len(union) <= minHits {
-		t.Fatal("expected distinct Tube counter sets with -covermode=atomic -coverpkg=github.com/glycerine/rpc25519/tube")
+		t.Fatal("expected distinct Tube counter sets with -coverpkg=github.com/glycerine/rpc25519/tube")
 	}
 }

@@ -44,8 +44,9 @@ published training is eligible for reuse. The latest pass replaces
 An ordinary test can now retain a rare path without importing
 `testing/explore`. With the default policy a successful intervention
 that exposes a longer sequence of contested scheduling decisions and
-choices can trigger a checkpoint. With `-covermode=atomic`, a new
-application block can trigger one even at constant decision depth.
+choices can trigger a checkpoint. Ogilvie's `go test -c` enables
+`-covermode=set` for application packages by default, so a new application
+block can trigger a checkpoint even at constant decision depth.
 See [the user guide](DST_USER_GUIDE.md#how-automatic-checkpoints-work).
 
 The [controller](src/testing/explore/sites_linux.go) compares results in
@@ -101,7 +102,7 @@ responsible for isolating external state, including at explicit boundaries.
 uncovered three-gate test explored 2,998 plans with 1, 4 and 48 workers.
 All three runs promoted twice, advanced once, and saved the same
 replayable failure. The four-worker run resumed 1,407 trials. The second
-test always makes three 32-way choices. Atomic coverage alone located
+test always makes three 32-way choices. Compiler coverage alone located
 both successful intermediate branches. With automatic policy and four
 workers it found the failure on trial 68 of 512. The same test with
 coverage disabled supplied no automatic checkpoint signal.
@@ -1162,29 +1163,43 @@ and output. Unrelated failures can still have the same signature.
 
 ## Compiler coverage and Tube
 
-Build with `-covermode=atomic -coverpkg=<application package>` to reward
-new compiler blocks. The worker clears application counters in its own
-copy of memory before the callback. It reports executed counter offsets
+For each application test binary, `go test -c` instruments the package
+under test, excluding `_test.go` files. Use `-coverpkg` to select other
+packages or `-cover=false` to opt out. This default leaves ordinary
+`go test`, toolchain builds and standard library tests unchanged.
+
+Each forked worker has a private copy of the counters and a single
+execution thread. A store of 1 records everything the explorer needs
+about a block. The worker clears the counter values before the callback,
+preserving the function headers. It reports executed counter offsets
 in `Result.Blocks`. IDs are local to the binary. Each new ID earns 0.1
-within the same reward cap. The SDK, hard-coded runtime dependency IDs
-and non-atomic counters are excluded. The regular Go test coverage report
-only sees the controller. The probe checks worker coverage separately.
+within the same reward cap. The reader accepts `set` and `atomic` modes
+and excludes the SDK and hard-coded runtime dependency IDs. This change
+is local to the fork worker. The public `runtime/coverage` APIs retain
+their usual requirements. Implicit coverage runs silently.
+An explicitly requested Go test coverage report only sees the controller.
+The probe below uses ordinary `go test` and exercises a dependency, so
+it requests the Tube package explicitly.
 
 Run the optional [Tube probe](misc/dsim/tubeprobe/tube_test.go) from the
 Ogilvie root with a local rpc25519 checkout. Set RPC25519 to its directory.
+The `synctest` tag excludes Tube's diagnostic signal handlers, which
+would otherwise prevent a safe fork.
 
 ```sh
-export GOROOT="$PWD" CGO_ENABLED=0
-cd "$RPC25519"
-"$GOROOT/bin/go" test -count=1 -v -covermode=atomic \
+export GOROOT="$(pwd -P)" CGO_ENABLED=0
+cd -P "$RPC25519"
+"$GOROOT/bin/go" test -tags=synctest -count=1 -v \
     -coverpkg=github.com/glycerine/rpc25519/tube \
     "$GOROOT/misc/dsim/tubeprobe/tube_test.go"
 ```
 
-With local rpc25519 revision 934beefd the probe passed 32 trials and
-32 root replays. It recorded 63 to 88 Tube counters per trial and 88
-distinct counters overall. The revised policy used ten promotions for 15
-resumes. In the second iteration, three promotions served 27 trials. Restricting
+With local rpc25519 revision 934beefd, both the default `set` mode and
+explicit `-covermode=atomic` passed 32 trials and 32 root replays.
+Each recorded 61 to 86 Tube blocks per trial, 86 distinct blocks,
+12 promotions and 18 resumes.
+
+In an earlier iteration, three promotions served 27 trials. Restricting
 promotion to the exact end of a squeeze served only 11. Allowing safe
 boundaries later in the gap improved reuse. The probe delivers competing
 appends to a single receiver, exercises Tube's TermsRLE append, truncate,

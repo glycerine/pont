@@ -357,7 +357,7 @@ func TestComputeCampaign(t *testing.T) {
 
 // No Boundary, hints, or even an import of testing/explore. The first
 // workload exposes progressively deeper choices. The second always has
-// the same three choices, so the two promotions require atomic coverage.
+// the same three choices, so the two promotions require compiler coverage.
 func TestAutomaticCheckpoints(t *testing.T) {
 	d := t.TempDir()
 	s, err := bugs.Open(filepath.Join(d, "db"))
@@ -365,11 +365,14 @@ func TestAutomaticCheckpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	for _, covered := range []bool{false, true} {
-		binary := filepath.Join(d, "plain.test")
+	for _, mode := range []string{"off", "default", "atomic"} {
+		covered := mode != "off"
+		binary := filepath.Join(d, mode+".test")
 		flags := []string{"test", "-c", "-tags=pontfixture"}
-		if covered {
-			binary = filepath.Join(d, "atomic.test")
+		switch mode {
+		case "off":
+			flags = append(flags, "-cover=false")
+		case "atomic":
 			flags = append(flags, "-covermode=atomic", "-coverpkg=./test_vectors/unmarked")
 		}
 		if out, err := exec.Command("go", append(flags, "-o", binary, "./test_vectors/unmarked")...).CombinedOutput(); err != nil {
@@ -436,7 +439,7 @@ func TestAutomaticCheckpoints(t *testing.T) {
 func TestAutomaticIndependentPaths(t *testing.T) {
 	d := t.TempDir()
 	binary := filepath.Join(d, "paths.test")
-	if out, err := exec.Command("go", "test", "-c", "-tags=pontfixture", "-covermode=atomic", "-coverpkg=./test_vectors/unmarked", "-o", binary, "./test_vectors/unmarked").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "test", "-c", "-tags=pontfixture", "-o", binary, "./test_vectors/unmarked").CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
 	s, err := bugs.Open(filepath.Join(d, "db"))

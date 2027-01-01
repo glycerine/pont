@@ -1720,6 +1720,9 @@
 //	    Compile the test binary to pkg.test in the current directory but do not run it
 //	    (where pkg is the last element of the package's import path).
 //	    The file name or target directory can be changed with the -o flag.
+//	    Ogilvie enables -covermode=set for dst by default, except for
+//	    standard library and toolchain packages. Use -cover=false to disable
+//	    instrumentation or -cover to also print a coverage report.
 //
 //	-exec xprog
 //	    Run the test binary using xprog. The behavior is the same as

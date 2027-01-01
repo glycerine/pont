@@ -154,6 +154,9 @@ In addition to the build flags, the flags handled by 'go test' itself are:
 	    Compile the test binary to pkg.test in the current directory but do not run it
 	    (where pkg is the last element of the package's import path).
 	    The file name or target directory can be changed with the -o flag.
+	    Ogilvie enables -covermode=set for dst by default, except for
+	    standard library and toolchain packages. Use -cover=false to disable
+	    instrumentation or -cover to also print a coverage report.
 
 	-exec xprog
 	    Run the test binary using xprog. The behavior is the same as
@@ -550,6 +553,7 @@ var (
 	testArtifacts    bool                              // -artifacts flag
 	testBench        string                            // -bench flag
 	testC            bool                              // -c flag
+	testAutoCover    bool                              // implicit coverage for -c
 	testCoverPkgs    []*load.Package                   // -coverpkg flag
 	testCoverProfile string                            // -coverprofile flag
 	testFailFast     bool                              // -failfast flag
@@ -1243,6 +1247,10 @@ func builderTest(ld *modload.Loader, b *work.Builder, ctx context.Context, pkgOp
 			Pkgs:  testCoverPkgs,
 			Paths: cfg.BuildCoverPkg,
 		}
+	} else if testAutoCover && !p.Standard {
+		// Each dst worker only needs to know which blocks it reached.
+		// Keep this local to the application, even in a mixed -c build.
+		cover = &load.TestCover{Mode: "set", Local: true, Implicit: true}
 	}
 	pmain, ptest, pxtest, perr := load.TestPackagesFor(ld, ctx, pkgOpts, p, cover)
 	if perr != nil {

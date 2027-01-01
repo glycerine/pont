@@ -1,0 +1,78 @@
+[compiler:gccgo] skip
+
+# Ogilvie instruments only the application test binary, even in a mixed build.
+go test -c -o bin/ . strings ./lib
+stdout '\[no test files\]'
+go version -m bin/strings.test$GOEXE
+! stdout '-cover=true'
+go version -m bin/app.test$GOEXE
+stdout '-cover=true'
+exec ./bin/app.test$GOEXE
+stdout '^mode=set$'
+! stdout 'coverage:'
+! stderr .
+exec ./bin/app.test$GOEXE -test.list .
+stdout '^TestCall$'
+! stderr .
+exec ./bin/app.test$GOEXE -test.coverprofile=app.out
+grep '^mode: set$' app.out
+grep '^example.com/app/app.go:.* 1$' app.out
+! grep '/lib/' app.out
+
+# Explicit reporting, package selection, modes, and opt-outs still work.
+go test -c -cover
+exec ./app.test$GOEXE
+stdout '^mode=set$'
+stdout 'coverage:'
+go test -c -coverpkg=./lib
+exec ./app.test$GOEXE -test.coverprofile=lib.out
+grep '^mode: set$' lib.out
+grep '/lib/lib.go:.* 1$' lib.out
+! grep '/app.go:' lib.out
+go test -c -covermode=atomic
+exec ./app.test$GOEXE
+stdout '^mode=atomic$'
+go test -c -cover=false
+exec ./app.test$GOEXE
+stdout '^mode=$'
+env GOFLAGS=-cover=false
+go test -c
+exec ./app.test$GOEXE
+stdout '^mode=$'
+go test -c -covermode=count
+exec ./app.test$GOEXE
+stdout '^mode=count$'
+
+# Running tests directly retains the ordinary defaults.
+env GOFLAGS=
+go test -v
+stdout '^mode=$'
+go test -v -cover
+stdout '^mode=set$'
+
+-- go.mod --
+module example.com/app
+
+go 1.22
+-- app.go --
+package app
+
+import "example.com/app/lib"
+
+func Call() { lib.Work() }
+-- lib/lib.go --
+package lib
+
+func Work() int { return 1 }
+-- app_test.go --
+package app
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestCall(t *testing.T) {
+	fmt.Println("mode=" + testing.CoverMode())
+	Call()
+}

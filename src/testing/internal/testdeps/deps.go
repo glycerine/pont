@@ -244,6 +244,7 @@ func (TestDeps) SnapshotCoverage() {
 }
 
 var CoverMode string
+var CoverImplicit bool
 var Covered string
 var CoverSelectedPackages []string
 
@@ -261,10 +262,21 @@ func (TestDeps) InitRuntimeCoverage() (mode string, tearDown func(string, string
 	if CoverMode == "" {
 		return
 	}
+	// A compiled test may list tests or exit from TestMain without
+	// running them. Suppress the fallback exit hooks' missing-directory
+	// warning when only the explorer requested counters.
+	if CoverImplicit && os.Getenv("GOCOVERDIR") == "" {
+		CoverMarkProfileEmittedFunc(true)
+	}
 	return CoverMode, coverTearDown, CoverSnapshotFunc
 }
 
 func coverTearDown(coverprofile string, gocoverdir string) (string, error) {
+	// dst consumes counters in memory. Avoid a temporary directory and
+	// a coverage summary unless the user requests a report.
+	if CoverImplicit && coverprofile == "" && gocoverdir == "" {
+		return "", nil
+	}
 	var err error
 	if gocoverdir == "" {
 		gocoverdir, err = os.MkdirTemp("", "gocoverdir")

@@ -153,24 +153,25 @@ func ClearCounters() error {
 	return nil
 }
 
-// ExploreBlocks reports the offsets of executed atomic counters, in module
-// order. IDs are local to this binary. Reset only in a forked
-// worker. In test binaries cmode may still be unset until test teardown,
-// so inspect registered package metadata instead.
+// ExploreBlocks reports executed block offsets in module order, local to
+// this binary. Only call it in a single-threaded fork worker, before or
+// after the callback. Each worker has private counters, so ordinary set
+// stores suffice. Preserve function headers when resetting, as in ClearCounters.
+// In test binaries cmode can be unset until teardown, so use package metadata.
 func ExploreBlocks(reset bool) (hits []uint64) {
 	if len(rtcov.Meta.List) == 0 {
 		return nil
 	}
 	var base uint64
 	for _, c := range getCovCounterList() {
-		sd := unsafe.Slice((*atomic.Uint32)(unsafe.Pointer(c.Counters)), int(c.Len))
+		sd := unsafe.Slice(c.Counters, int(c.Len))
 		for i := 0; i < len(sd); {
-			n := int(sd[i].Load())
+			n := int(sd[i])
 			if n == 0 {
 				i++
 				continue
 			}
-			id := int(int32(sd[i+coverage.PkgIdOffset].Load()))
+			id := int(int32(sd[i+coverage.PkgIdOffset]))
 			i += coverage.FirstCtrOffset
 			// Exclude runtime dependencies with hard-coded IDs and the
 			// controller itself. Promotion takes a different SDK path.
@@ -179,17 +180,18 @@ func ExploreBlocks(reset bool) (hits []uint64) {
 				continue
 			}
 			m := rtcov.Meta.List[id-1]
-			if coverage.CounterMode(m.CounterMode) != coverage.CtrModeAtomic || m.PkgPath == "testing/explore" {
+			mode := coverage.CounterMode(m.CounterMode)
+			if (mode != coverage.CtrModeSet && mode != coverage.CtrModeAtomic) || m.PkgPath == "testing/explore" {
 				i += n
 				continue
 			}
-			for j := range n {
-				if reset {
-					sd[i+j].Store(0)
-					continue
-				}
-				if sd[i+j].Load() != 0 {
-					hits = append(hits, base+uint64(i+j))
+			if reset {
+				clear(sd[i : i+n])
+			} else {
+				for j, count := range sd[i : i+n] {
+					if count != 0 {
+						hits = append(hits, base+uint64(i+j))
+					}
 				}
 			}
 			i += n

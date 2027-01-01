@@ -377,19 +377,25 @@ func testFlags(args []string) (packageNames, passToTest []string) {
 	// Inject flags from GOFLAGS before the explicit command-line arguments.
 	// (They must appear before the flag terminator or first non-flag argument.)
 	// Also determine whether flags with awkward defaults have already been set.
-	var timeoutSet, outputDirSet bool
+	var timeoutSet, outputDirSet, coverSet bool
 	CmdTest.Flag.Visit(func(f *flag.Flag) {
 		short := strings.TrimPrefix(f.Name, "test.")
 		if addFromGOFLAGS[f.Name] {
 			injectedFlags = append(injectedFlags, fmt.Sprintf("-test.%s=%v", short, f.Value))
 		}
 		switch short {
+		case "cover":
+			coverSet = true
 		case "timeout":
 			timeoutSet = true
 		case "outputdir":
 			outputDirSet = true
 		}
 	})
+
+	// Respect -cover=false (including GOFLAGS) and flags that imply -cover.
+	// builderTest decides per package, since -c may also build toolchain tests.
+	testAutoCover = testC && !coverSet && !cfg.BuildCover
 
 	// 'go test' has a default timeout, but the test binary itself does not.
 	// If the timeout wasn't set (and forwarded) explicitly, add the default

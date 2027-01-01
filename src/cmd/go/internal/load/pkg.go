@@ -2049,7 +2049,7 @@ func (p *Package) load(ld *modload.Loader, ctx context.Context, opts PackageOpts
 		// Consider starting this as a background goroutine and retrieving the result
 		// asynchronously when we're actually ready to build the package, or when we
 		// actually need to evaluate whether the package's metadata is stale.
-		p.setBuildInfo(ctx, ld.Fetcher(), opts.AutoVCS)
+		p.setBuildInfo(ctx, ld.Fetcher(), opts.AutoVCS, cfg.BuildCover)
 	}
 
 	// If cgo is not enabled, ignore cgo supporting sources
@@ -2350,7 +2350,7 @@ func appendBuildSetting(info *debug.BuildInfo, key, value string) {
 //
 // Note that the GoVersion field is not set here to avoid encoding it twice.
 // It is stored separately in the binary, mostly for historical reasons.
-func (p *Package) setBuildInfo(ctx context.Context, f *modfetch.Fetcher, autoVCS bool) {
+func (p *Package) setBuildInfo(ctx context.Context, f *modfetch.Fetcher, autoVCS, cover bool) {
 	setPkgErrorf := func(format string, args ...any) {
 		if p.Error == nil {
 			p.Error = &PackageError{Err: fmt.Errorf(format, args...)}
@@ -2471,7 +2471,7 @@ func (p *Package) setBuildInfo(ctx context.Context, f *modfetch.Fetcher, autoVCS
 			appendSetting("-ldflags", ldflags)
 		}
 	}
-	if cfg.BuildCover {
+	if cover {
 		appendSetting("-cover", "true")
 	}
 	if cfg.BuildMSan {
