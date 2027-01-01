@@ -7,6 +7,7 @@ package explore
 
 import (
 	"errors"
+	"fmt"
 	"runtime"
 	"syscall"
 	"unsafe"
@@ -88,7 +89,6 @@ func (a *parkedPool) retire() syscall.Errno {
 		return 0
 	}
 	closeRaw(a.fd)
-	syscall.RawSyscall(syscall.SYS_KILL, uintptr(a.pid), uintptr(syscall.SIGKILL), 0)
 	e := reap(a.pid, nil, nil)
 	*a = parkedPool{}
 	return e
@@ -114,9 +114,20 @@ func (set *parkedSet) drain() {
 	}
 }
 
-func (a *parkedPool) ready(control int, timeout int64) bool {
-	ok, e := waitReady(a.fd, control, monotonic()+timeout)
-	return e == 0 && ok && receiveByte(a.fd) == acknowledged
+func (a *parkedPool) ready(deadline int64) bool {
+	// Only admission and advancement execute user code here. A parked
+	// supervisor enforces its own worker limits while serving a batch.
+	if deadline != 0 {
+		ok, e := waitReady(a.fd, deadline)
+		if e != 0 {
+			return false
+		}
+		if !ok {
+			syscall.RawSyscall(syscall.SYS_KILL, uintptr(a.pid), uintptr(syscall.SIGKILL), 0)
+			return false
+		}
+	}
+	return receiveByte(a.fd) == acknowledged
 }
 
 // On success only the admission child returns a descriptor. The initial
@@ -153,7 +164,7 @@ func (a *parkedPool) admit(c *Checkpoint, control int) (int, syscall.Errno) {
 		return -1, syscall.Errno(errno)
 	}
 	a.pid, a.fd = pid, int(pair[0])
-	if !a.ready(control, int64(c.box.limits.Timeout)) {
+	if !a.ready(c.box.limits.deadline()) {
 		if a.retire() != 0 {
 			syscall.Exit(1)
 		}
@@ -193,7 +204,7 @@ func (c *Checkpoint) serveSuffix(fd int) bool {
 		}
 		if e == syscall.EPIPE {
 			// The initial supervisor closed the control socket. It
-			// reaps our children when the parent-death signals fire.
+			// adopts our children and waits for them to finish.
 			syscall.Exit(0)
 		}
 		if e != 0 {
@@ -202,13 +213,12 @@ func (c *Checkpoint) serveSuffix(fd int) bool {
 	}
 }
 
-func (c *Checkpoint) poolCommand(request byte, timeout int64) error {
-	if !sendByte(c.fd, request) {
-		c.Close()
-		return errors.New("explore: lost cooperative checkpoint")
-	}
-	ready, e := waitReady(c.fd, -1, monotonic()+timeout+1000000000)
-	if e == 0 && ready {
+func (c *Checkpoint) poolCommand(request byte) error {
+	// The request completes on a reply or socket closure. Worker limits
+	// cannot predict the cost of starting and reaping a batch.
+	phase := "sending request"
+	if sendByte(c.fd, request) {
+		phase = "waiting for reply"
 		switch receiveByte(c.fd) {
 		case poolMiss:
 			return errLost
@@ -219,6 +229,5 @@ func (c *Checkpoint) poolCommand(request byte, timeout int64) error {
 			return nil
 		}
 	}
-	c.Close()
-	return errors.New("explore: lost cooperative checkpoint during request")
+	return errors.Join(fmt.Errorf("explore: lost cooperative checkpoint pid %d %s (request %d, workers %d)", c.pid, phase, request, c.workers), c.Close())
 }

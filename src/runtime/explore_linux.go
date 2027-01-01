@@ -29,7 +29,6 @@ func exploreFork(worker bool) (int, uintptr) {
 			return -1, 0
 		}
 	}
-	parent := getpid()
 	syscall_runtime_BeforeFork()
 	// arm64 has no fork syscall. With only SIGCHLD and a null child
 	// stack, clone returns on a private copy of the calling stack.
@@ -40,15 +39,6 @@ func exploreFork(worker bool) (int, uintptr) {
 	syscall_runtime_AfterFork()
 	if pid == 0 {
 		pontParked = true
-		// A worker must not continue if its checkpoint supervisor
-		// disappears. Check the race between fork and prctl.
-		const prSetPdeathsig = 1
-		if _, _, e := linux.Syscall6(linux.SYS_PRCTL, prSetPdeathsig, _SIGKILL, 0, 0, 0, 0); e != 0 {
-			exit(125)
-		}
-		if p, _, _ := linux.Syscall6(linux.SYS_GETPPID, 0, 0, 0, 0, 0, 0); int(p) != parent {
-			exit(125)
-		}
 		if worker && netpollinited() {
 			linux.Close(int(epfd))
 			linux.Close(int(netpollEventFd))

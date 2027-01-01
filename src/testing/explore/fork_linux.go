@@ -207,11 +207,9 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 		return nil, errors.New("explore: unsafe checkpoint (requires idle GC, pure Go, single thread, no tracing, watchdog or poll waiters)")
 	}
 	c.pid = pid
-	ready, pollErr := waitReady(c.fd, -1, monotonic()+int64(l.Timeout))
-	if pollErr != 0 || !ready || receiveByte(c.fd) != acknowledged || c.box.errno != 0 {
+	if receiveByte(c.fd) != acknowledged || c.box.errno != 0 {
 		err := c.box.errno
-		c.Close()
-		return nil, fmt.Errorf("explore: checkpoint initialization failed (%d)", err)
+		return nil, errors.Join(fmt.Errorf("explore: checkpoint initialization failed (%d)", err), c.Close())
 	}
 	mailboxes[c.fd] = mapping{uintptr(unsafe.Pointer(c.box)), uintptr(size)}
 	return c, nil
@@ -272,7 +270,7 @@ func awaitWorker(fd int, b *mailbox) bool {
 			errno = uintptr(syscall.EBUSY)
 		}
 		if pid > 0 {
-			errno = uintptr(supervise(pid, fd, b))
+			errno = uintptr(supervise(pid, b))
 			if b.server == pid {
 				// The dedicated root has no other children. Wait for the
 				// one possible orphan before handing the mailbox back.
@@ -378,14 +376,9 @@ func park(b *mailbox) {
 
 func (c *Checkpoint) exchange(request byte) error {
 	if !sendByte(c.fd, request) {
-		c.Close()
-		return errors.New("explore: lost checkpoint")
+		return errors.Join(errors.New("explore: lost checkpoint sending request"), c.Close())
 	}
-	ready, e := waitReady(c.fd, -1, monotonic()+int64(c.box.limits.Timeout)+1000000000)
-	reply := -1
-	if e == 0 && ready {
-		reply = receiveByte(c.fd)
-	}
+	reply := receiveByte(c.fd)
 	if reply == retired {
 		c.cache = nil
 		if request == releaseSuffix {
@@ -394,8 +387,7 @@ func (c *Checkpoint) exchange(request byte) error {
 		return errLost
 	}
 	if reply != acknowledged || request == releaseSuffix {
-		c.Close()
-		return errors.New("explore: lost checkpoint")
+		return errors.Join(errors.New("explore: lost checkpoint waiting for reply"), c.Close())
 	}
 	if c.box.errno != 0 {
 		return syscall.Errno(c.box.errno)
@@ -573,13 +565,6 @@ func (c *Checkpoint) Close() error {
 	syscall.Shutdown(c.fd, syscall.SHUT_WR)
 	syscall.Close(c.fd)
 	defer syscall.Munmap(c.mem)
-	if fd, e := pidfd(c.pid); e == 0 {
-		ok, _ := waitReady(fd, -1, monotonic()+1000000000)
-		syscall.Close(fd)
-		if !ok {
-			syscall.Kill(c.pid, syscall.SIGKILL)
-		}
-	}
 	var status syscall.WaitStatus
 	for {
 		_, err := syscall.Wait4(c.pid, &status, 0, nil)
@@ -589,8 +574,11 @@ func (c *Checkpoint) Close() error {
 		if err != nil {
 			return err
 		}
+		if status.Signaled() {
+			return fmt.Errorf("explore: supervisor pid %d terminated by signal %d (%s)", c.pid, status.Signal(), status.Signal())
+		}
 		if status != 0 {
-			return fmt.Errorf("explore: checkpoint status %d", status)
+			return fmt.Errorf("explore: supervisor pid %d exited with status %d", c.pid, status.ExitStatus())
 		}
 		return nil
 	}

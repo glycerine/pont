@@ -137,11 +137,14 @@ func (g *stages) enqueue(d discovery) bool {
 // Goals outrank coverage, then depth. Age a waiting discovery by one
 // priority level per round. Ties keep the earlier reservation. Keep
 // probing if there is no other runnable work, including at width one.
-func (g *stages) locate(c *Checkpoint, searches []quantumSearch, limit, width int) error {
+func (g *stages) locate(c *Checkpoint, searches []quantumSearch, limit, width int, stopping func() (bool, error)) error {
 	allowance := min(4, 1+width/4)
 	for len(g.backlog) != 0 && limit > 0 {
 		if allowance <= 0 && slices.ContainsFunc(searches, func(s quantumSearch) bool { return len(s.queue) != 0 }) {
 			break
+		}
+		if stop, err := stopping(); stop || err != nil {
+			return err
 		}
 		allowance--
 		best := 0

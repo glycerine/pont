@@ -180,7 +180,7 @@ func (g *stages) makeRoom(c *Checkpoint, p *stage) (int, error) {
 
 func (g *stages) evict(c *Checkpoint, p *stage) error {
 	c.box.poolIndex = p.slot
-	if err := c.poolCommand(poolRelease, 1000000000); err != nil {
+	if err := c.poolCommand(poolRelease); err != nil {
 		return err
 	}
 	g.live[p.slot-1] = nil

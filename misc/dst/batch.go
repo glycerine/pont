@@ -92,7 +92,7 @@ func fileDigest(path string) ([32]byte, error) {
 }
 
 func (o campaignOptions) openBatch(binary, pattern string, seed uint64, budget int, timeout time.Duration, names []string) (*batchJournal, error) {
-	spec := batchSpec{Version: 1, Continuous: o.continuous != nil, Pattern: pattern, Policy: o.policy, Quanta: o.quanta, Rotation: o.rotation,
+	spec := batchSpec{Version: 1, Continuous: o.continuous, Pattern: pattern, Policy: o.policy, Quanta: o.quanta, Rotation: o.rotation,
 		Tests: names, Seed: seed, Workers: o.workers, Trials: budget, Fanout: o.fanout, Quantum: o.quantum, MaxSqueeze: o.maxSqueeze,
 		Timeout: timeout, Wall: o.wall, CheckpointKiB: o.checkpointKiB, AutoCheckpoints: o.autoCheckpoints, Fresh: o.fresh, Inputs: o.inputs,
 		Runtime: map[string]string{}}

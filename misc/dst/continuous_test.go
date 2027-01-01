@@ -104,6 +104,11 @@ func TestContinuousCampaign(t *testing.T) {
 	if err != nil || len(entries) != 4 {
 		t.Fatalf("expected manifest, pass and two results: %v %v", entries, err)
 	}
+	var spec batchSpec
+	b, err := os.ReadFile(filepath.Join(d, "journal", "manifest.json"))
+	if err != nil || json.Unmarshal(b, &spec) != nil || !spec.Continuous || spec.Timeout != 0 || spec.Wall != 30*time.Second {
+		t.Fatalf("continuous visit limits: %v %s", err, b)
+	}
 	if b, err := run("-bin", bin, "replay", id).CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, b)
 	}
@@ -114,7 +119,7 @@ func TestContinuousCampaign(t *testing.T) {
 		}
 		var spec batchSpec
 		b, err := os.ReadFile(filepath.Join(d, "finite"+flags[0], "manifest.json"))
-		if err != nil || json.Unmarshal(b, &spec) != nil || spec.Continuous {
+		if err != nil || json.Unmarshal(b, &spec) != nil || spec.Continuous || spec.Timeout != 0 {
 			t.Fatalf("%v %s", err, b)
 		}
 		if flags[0] == "-workers" {
@@ -124,5 +129,33 @@ func TestContinuousCampaign(t *testing.T) {
 		} else if spec.Workers != availableWorkers(1) || !spec.AutoCheckpoints {
 			t.Fatal(spec)
 		}
+	}
+}
+
+func TestStopWaitsForSlowRound(t *testing.T) {
+	dir := t.TempDir()
+	parent, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	o := campaignOptions{ctx: parent, continuous: true}
+	// Finish after the old two-second escalation timer would have fired.
+	// A successful shell exit stands in for the controller publishing work.
+	cmd, ctx, cancel := o.command(0, "/bin/sh", dir, "-c", `
+sleep 2.2
+test -f stop && echo finished > done
+`)
+	defer cancel()
+	if _, ok := ctx.Deadline(); ok || cmd.WaitDelay != 0 {
+		t.Fatal("unexpected deadline or forced stop timer")
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	interrupt()
+	err := cmd.Wait()
+	if cmd.ProcessState == nil || !cmd.ProcessState.Success() {
+		t.Fatalf("controller did not exit cleanly: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "done")); err != nil {
+		t.Fatal(err)
 	}
 }

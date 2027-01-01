@@ -66,6 +66,8 @@ func TestRejectResources(t *testing.T) {
 	}
 	reject(Limits{AddressSpace: 1})
 	reject(Limits{Processes: 1})
+	reject(Limits{Timeout: -time.Second})
+	reject(Limits{Timeout: time.Microsecond})
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +277,7 @@ func TestRetirementOrdering(t *testing.T) {
 	}
 	waitMessage := func() {
 		t.Helper()
-		if ok, e := waitReady(c.fd, -1, monotonic()+int64(2*time.Second)); !ok || e != 0 {
+		if ok, e := waitReady(c.fd, monotonic()+int64(2*time.Second)); !ok || e != 0 {
 			t.Fatalf("missing control message: %v", e)
 		}
 	}

@@ -164,7 +164,7 @@ func TestPendingBatch(t *testing.T) {
 
 func TestContinuousJournalRecovery(t *testing.T) {
 	d := t.TempDir()
-	o := campaignOptions{continuous: t.Context(), workers: 2, dbPath: filepath.Join(d, "db"), resume: filepath.Join(d, "journal")}
+	o := campaignOptions{continuous: true, ctx: t.Context(), workers: 2, dbPath: filepath.Join(d, "db"), resume: filepath.Join(d, "journal")}
 	s, err := bugs.Open(o.dbPath)
 	if err != nil {
 		t.Fatal(err)

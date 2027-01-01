@@ -23,7 +23,8 @@ import (
 )
 
 type campaignOptions struct {
-	continuous      context.Context // non-nil while running successive passes
+	ctx             context.Context
+	continuous      bool
 	autoWorkers     bool
 	jobs, workers   int
 	resume, inputs  string
@@ -71,8 +72,8 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 	if budget < 1 || budget > 100000 {
 		return errors.New("-trials must be between 1 and 100000")
 	}
-	if timeout <= 0 {
-		return errors.New("-timeout must be positive")
+	if timeout < 0 {
+		return errors.New("-timeout must be nonnegative")
 	}
 	if options.quantum < 0 || uint64(options.quantum) > 1<<32-1 {
 		return errors.New("-quantum must be between 0 and 4294967295")
@@ -107,8 +108,8 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 	if options.fanout < 0 || options.fanout > 100000 {
 		return errors.New("-fanout must be between 0 and 100000")
 	}
-	if options.checkpointKiB < 0 || options.wall < 0 || options.wall >= timeout {
-		return errors.New("checkpoint budget and wall duration must be nonnegative, with -wall below -timeout")
+	if options.checkpointKiB < 0 || options.wall < 0 || timeout > 0 && options.wall >= timeout {
+		return errors.New("checkpoint budget and wall duration must be nonnegative, with -wall below any positive -timeout")
 	}
 	if op != "campaign" && (options.fresh || options.fanout != 0 || options.report != "" || options.ids || options.wall != 0 || options.checkpointKiB != 0 || options.policy != "" && options.policy != "fifo") {
 		return errors.New("-fresh, -fanout, -policy, -checkpoint-kib, -wall, -report and -ids apply to campaigns only")
@@ -180,6 +181,45 @@ func (options campaignOptions) startTest(s *bugs.Store, op, binary, input string
 	if err := options.launch(s, op, binary, input, seed, budget, timeout, result, done); err != nil {
 		done <- completion{result, func() error { return err }}
 	}
+}
+
+// Isolate a continuous visit from terminal Ctrl-C, and a timed visit
+// from other tests so an explicit deadline can stop just that group.
+// Without either option finite commands inherit normal shell job control.
+func (o campaignOptions) command(timeout time.Duration, binary, dir string, args ...string) (*exec.Cmd, context.Context, context.CancelFunc) {
+	parent := o.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(parent, timeout)
+	} else {
+		ctx, cancel = context.WithCancel(parent)
+	}
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Dir = dir
+	if o.continuous || timeout > 0 {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+				return err
+			}
+			group := cmd.Process.Pid
+			if ctx.Err() == context.DeadlineExceeded {
+				return syscall.Kill(-group, syscall.SIGKILL)
+			}
+			if !o.continuous || dir == "" {
+				return syscall.Kill(-group, syscall.SIGINT)
+			}
+			// Leave the current round intact, however long it takes.
+			// The user can explicitly signal this group if necessary.
+			fmt.Fprintf(os.Stderr, "Waiting for process group %d to finish its round. To stop it manually, run kill -TERM -- -%d\n", group, group)
+			return os.WriteFile(dir+"/stop", nil, 0600)
+		}
+	}
+	return cmd, ctx, cancel
 }
 
 func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, seed uint64, budget int, timeout time.Duration, result *testResult, done chan<- completion) error {
@@ -269,23 +309,9 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 	if filter == "" {
 		filter = "^" + regexp.QuoteMeta(test) + "$"
 	}
-	ctx, cancel := context.WithTimeout(options.context(), timeout)
-	cmd := exec.CommandContext(ctx, binary, "-test.run="+filter, "-test.timeout="+timeout.String())
-	cmd.Dir = dir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	if options.continuous != nil {
-		// Only dst should receive the terminal interrupt. Let a cooperative
-		// controller finish its round and publish its findings and learning.
-		// A stuck workload or an older controller still has a firm deadline.
-		cmd.SysProcAttr.Setpgid = true
-		cmd.Cancel = func() error {
-			if ctx.Err() == context.Canceled {
-				return os.WriteFile(dir+"/stop", nil, 0600)
-			}
-			return cmd.Process.Kill()
-		}
-		cmd.WaitDelay = 2 * time.Second
-	}
+	// The runner owns any requested deadline. Disable the test harness
+	// alarm so it cannot race the runner or turn a timeout into a panic.
+	cmd, ctx, cancel := options.command(timeout, binary, dir, "-test.run="+filter, "-test.timeout=0")
 	wall := ""
 	if options.wall > 0 {
 		wall = options.wall.String()
@@ -294,7 +320,7 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 		options.checkpointKiB = checkpointBudget(options.jobs, os.ReadFile)
 	}
 	cmd.Env = append(os.Environ(),
-		"PONT_CONTINUOUS="+strconv.FormatBool(options.continuous != nil),
+		"PONT_CONTINUOUS="+strconv.FormatBool(options.continuous),
 		"PONT_TRACE_CHUNKS=1", "PONT_WORKERS="+strconv.Itoa(options.workers),
 		"PONT_MAX_SQUEEZE="+strconv.Itoa(options.maxSqueeze), "PONT_ROTATION="+options.rotation,
 		"PONT_LEARNING_BUILD="+options.build,
@@ -306,7 +332,7 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 	cmd.Stderr = os.Stderr
 	cmd.Stdout = os.Stderr
 	var diagnostic diagnosticTail
-	if options.continuous != nil {
+	if options.continuous {
 		cmd.Stderr, cmd.Stdout = &diagnostic, &diagnostic
 	}
 	if err := cmd.Start(); err != nil {
@@ -320,12 +346,12 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 	started = true
 	go func() {
 		runErr := cmd.Wait()
-		if ctx.Err() == context.Canceled {
+		if options.continuous && ctx.Err() == context.Canceled {
 			// CommandContext reports cancellation even for a clean stop.
 			// A forced stop can still leave published findings to import.
 			if cmd.ProcessState != nil && cmd.ProcessState.Success() {
 				runErr = nil
-			} else if exit, ok := runErr.(*exec.ExitError); ok && exit.Sys().(syscall.WaitStatus).Signal() == syscall.SIGKILL {
+			} else if cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled() {
 				runErr = context.Canceled
 			}
 		} else if runErr != nil {
@@ -334,7 +360,7 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 		cancel()
 		done <- completion{result, func() error {
 			err := options.collect(s, op, dir, input, parent, scope, seed, result, runErr)
-			if err == nil || options.continuous != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			if err == nil || options.continuous && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				os.RemoveAll(dir)
 			} else {
 				if len(diagnostic) > 0 {
@@ -449,9 +475,8 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 var validTest = regexp.MustCompile(`^Test[\p{L}\p{Nd}_]*$`)
 
 func (options *campaignOptions) listTests(binary, pattern string, seed uint64, timeout time.Duration) ([]string, error) {
-	ctx, cancel := context.WithTimeout(options.context(), timeout)
+	cmd, ctx, cancel := options.command(timeout, binary, "", "-test.list=^Test", "-test.run="+pattern, "-test.timeout=0")
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binary, "-test.list=^Test", "-test.run="+pattern)
 	cmd.Env = append(os.Environ(), "PONT_LIST_TESTS=1", "PONT_CONTROL_DIR=", "GO_DSIM_SEED="+strconv.FormatUint(seed, 10))
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
@@ -509,7 +534,7 @@ func (options campaignOptions) runSuite(s *bugs.Store, op, binary, input string,
 		defer j.close()
 		options.journal = j
 	}
-	if options.continuous != nil {
+	if options.continuous {
 		return options.runContinuously(s, binary, seed, budget, timeout, names, pattern)
 	}
 	return options.runPass(s, op, binary, input, seed, budget, timeout, names, pattern, nil)
@@ -573,6 +598,9 @@ func (options campaignOptions) runPass(s *bugs.Store, op, binary, input string, 
 			}
 			failures = append(failures, err)
 		}
+	}
+	if progress == nil && options.stopping() {
+		return errors.Join(options.ctx.Err(), errors.Join(failures...))
 	}
 	ids := []string{}
 	for _, r := range results {

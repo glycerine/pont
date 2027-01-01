@@ -71,12 +71,16 @@ A test with no more branches gives way to the next test. After the last
 test, the runner starts a new pass. The default policy carries learning
 between passes through YogaDB. Finding a failure does not end the search.
 
-Each visit gets up to 4,096 trials. To keep the suite moving, the search
-also checks a soft time limit between rounds, half the per-test timeout
-(30 seconds by default). The one-minute timeout covers the full visit,
-including setup and cleanup. Neither limit ends a continuous campaign.
-A timed-out test is reported and can run again on the next pass. A
-harness error such as divergent checkpoint replay still fails the run.
+Each visit gets up to 4,096 trials. After 30 seconds the controller
+finishes the current round and moves on. It checks the time between
+rounds and before checkpoint probes. A slow trial can keep the whole
+round running for longer. **There is no automatic kill timer.**
+
+If you set a positive `-timeout`, the runner stops the test process
+group when that deadline expires, including time spent in setup and
+cleanup. Continuous search then uses half that duration as the soft
+limit and can revisit the timed-out test on the next pass. A harness
+error such as divergent checkpoint replay still fails the run.
 
 For a finite run, give the command a trial count or a time budget.
 
@@ -98,19 +102,27 @@ single-threaded process. The runner automatically sizes a memory budget
 for up to eight reusable checkpoints per test. Active workers also need
 memory. No tuning is required to [reuse rare events](#keep-progress-across-rare-events).
 
-Stop with Ctrl-C or send `SIGTERM`. The runner stops starting tests,
-gives controllers up to two seconds to finish a round and imports
-published findings before it closes YogaDB. A forced kill of the runner
-(`SIGKILL`) prevents this final collection. For multi-day runs, allow
-disk space for findings from different seeds. To restart at the current
-pass after a stop, use [a journal](#run-a-large-suite-and-resume-it).
+Stop continuous search with Ctrl-C or send `SIGTERM` to `dst`. The runner
+stops starting tests, waits for active rounds to finish and imports
+published findings before closing YogaDB. It prints the process group
+of each visit still running. A stuck worker can hold the round open
+indefinitely. To abandon that round, use the command printed by `dst`
+from another terminal. For example, for group 12345, run
+`kill -TERM -- -12345`. The minus sign targets the whole group.
+
+Killing `dst` itself with `SIGKILL` skips final collection and can leave
+children running. Use `ps -eo pid,ppid,pgid,stat,etime,args` to identify
+the test group before signaling it. A forced stop can lose unfinished
+work. For multi-day runs, allow disk space for findings from different
+seeds. To restart at the current pass, use
+[a journal](#run-a-large-suite-and-resume-it).
 
 Omit `-policy` to let `dst` try several search strategies. Use [the policy guide](#6-choose-and-evaluate-a-learning-policy)
 to see which ones ran or force one. For CPU-bound code, add
 `-quanta auto` and allow enough trials to explore the six baselines.
 
 Omit `-run` to explore every top-level test compiled into the binary.
-Each test gets its own process, checkpoint, learning history, deadline
+Each test gets its own process, checkpoint, learning history
 and trial budget. The unmodified run counts as a trial. A test with no
 alternative decisions can finish in one trial. Benchmarks, examples and fuzz targets are excluded.
 
@@ -129,7 +141,7 @@ The old `-test` flag has been removed.
 Ordinary tests need no explorer imports. The harness takes a snapshot
 before the test body and runs the normal Go test lifecycle in each
 worker, including parallel barriers and cleanup. Failures reported with
-`t.Error` or `t.Fatal`, panics and worker timeouts can generate findings.
+`t.Error` or `t.Fatal` and panics can generate findings.
 Top-level skips count in `Skipped`. You can add `Sometimes`, `Cover` or
 `Always` to guide the search. The [explicit checkpoint API](#3-add-a-workload)
 lets you move the snapshot past expensive setup.
@@ -959,7 +971,8 @@ To delay the first eligible queue head for one contest, call
 `c.Run(explore.Action{Start: 0, Duration: 1})`. Compare with
 `c.RunPlan(nil)` before using `SearchTree` or the campaign runner.
 Long assembly routines, runtime internals and functions that cannot
-safely yield can run past a budget. Keep the worker timeout enabled.
+safely yield can run past a budget. The quantum controls scheduling
+opportunities and imposes no wall-clock limit.
 
 ### Learn the quantum and the schedule
 
@@ -1300,8 +1313,8 @@ include examples where good hints helped and misleading hints hurt.
 | `-workers` | Available CPUs shared across jobs | Concurrent trials per test, 1–64 |
 | `-resume` | Off | Directory for a new or interrupted campaign journal |
 | `-resume-key` | Empty | External input identity to check with `-resume` |
-| `-wall` | Half of `-timeout` in continuous mode | Positive values select one pass with a soft time limit per test. Must be below `-timeout` |
-| `-timeout` | 1m | Hard deadline per test in each pass, including setup and cleanup |
+| `-wall` | 30s in continuous mode, or half a positive `-timeout` | Positive values select one pass with a soft time limit per test. Must be below any positive `-timeout` |
+| `-timeout` | Off | Optional hard deadline per test in each pass, including setup and cleanup. Zero disables it |
 | `-checkpoint-kib` | automatic | Total private dirty KiB for retained checkpoints per test. Zero disables promotion |
 | `-report` | `dst.out.json` | Latest pass report, including its finding IDs |
 | `-ids` | Off | Print a JSON array of finding IDs per pass on stdout and status on stderr |
@@ -1316,8 +1329,11 @@ c, err := explore.FreezeWith(explore.Limits{
 }, CacheRefresh)
 ```
 
-Import `time` for this example. The default worker deadline is ten real
-seconds. The allowed range is 1 ms to 24 hours. The process count covers
+Import `time` for this example. By default a worker can run indefinitely.
+A positive `Timeout` from 1 ms to 24 hours lets the supervisor kill a
+worker and record a timeout finding. This also bounds a run to a new
+checkpoint. The controller waits for the supervisor to finish reaping
+the workers regardless of how long cleanup takes. The process count covers
 checkpoint descendants of the controller. Two allows an initial checkpoint
 and one worker. The serial default of three also permits one promotion.
 For a cooperative search, leave `Processes` at zero to size it automatically.

@@ -224,6 +224,9 @@ func TestCooperativeLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	if c.box.limits.Timeout != 0 || c.box.limits.deadline() != 0 {
+		t.Fatal("default worker has a deadline")
+	}
 	s, err := c.campaign(42, 10, nil)
 	if err != nil || s.Trials != 1 || !s.WallLimitReached {
 		t.Fatal(s, err)
@@ -233,6 +236,8 @@ func TestCooperativeLimits(t *testing.T) {
 	}
 	if _, err := c.RunPlan(nil); err == nil || c.box != nil {
 		t.Fatal("accepted dead supervisor")
+	} else if !strings.Contains(err.Error(), fmt.Sprintf("supervisor pid %d terminated by signal 9", c.pid)) {
+		t.Fatalf("lost supervisor status: %v", err)
 	}
 	if _, err := syscall.Wait4(c.pid, nil, syscall.WNOHANG, nil); !errors.Is(err, syscall.ECHILD) {
 		t.Fatal(err)

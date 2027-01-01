@@ -20,8 +20,9 @@ subject to 64 workers per test and 256 overall. The default is one job.
 Each pass gives every selected test a fresh checkpoint and a shared
 seed. The seed starts at 42 and advances after each pass. A visit ends
 when the queue empties, it reaches 4,096 trials, or it reaches the soft
-time limit between rounds. The soft limit is half the test timeout,
-normally 30 seconds. This bounds the queue and lets other tests run.
+time limit between rounds. The soft limit is 30 seconds by default,
+or half of an explicitly requested test timeout. The controller checks
+it before discovery probes too. It always lets active work finish.
 The 4,096-trial limit accommodates the three-gate example in one visit.
 The next pass reuses saved policy learning. Live checkpoints and queues
 expire at the end of a visit.
@@ -33,8 +34,9 @@ record, replay and reduction commands stay finite and serial.
 
 During continuous search the runner keeps workload process groups
 separate from the terminal. On interruption it stops dispatching and
-requests a stop between rounds. Controllers get two seconds to finish
-and publish. The runner imports complete findings, including those from
+requests a stop between rounds. Controllers can finish and publish
+without a grace timer. The runner prints the active process group IDs
+for manual intervention if needed. It imports complete findings, including those from
 an interrupted workload, before closing YogaDB. Only successfully
 published training is eligible for reuse. The latest pass replaces
 `dst.out.json` atomically. The corpus retains findings across passes.
@@ -162,8 +164,9 @@ For a finite campaign the command prints a summary and lists incomplete tests. I
 the full report with finding IDs in `dst.out.json` in the current directory.
 Use `-report FILE` to change the path. Scripts that read finding IDs from
 stdout should pass `-ids`, which sends the summary to stderr. The `-wall` flag
-limits elapsed search time between trials or cooperative rounds. The `-timeout` flag covers the
-whole workload process. Metrics include trials, promotions, actual reuses, evictions,
+limits elapsed search time between trials or cooperative rounds. A positive
+`-timeout` sets a hard deadline for the whole workload process group.
+The default is zero, with no deadline. Metrics include trials, promotions, actual reuses, evictions,
 peak retained private dirty KiB, worker minor faults, peak worker RSS,
 distinct failure signatures, first-failure trial and elapsed time, and
 distinct observed compiler blocks plus named coverage points.
@@ -838,12 +841,12 @@ client through two successive leader crashes, elections and restarts.
 It checks the commit index, convergence and every acknowledged key
 after each of three writes, and reports the leader transitions.
 The two-failover worker has a 30-second deadline to allow for ARM64
-system emulation. The default worker deadline remains ten seconds.
+system emulation. Other workers have no deadline unless their workload sets one.
 
 PONT2 archives bind the executable SHA-256, Ogilvie version, runtime settings,
 seed and setup digest. Replay checks the interleaved decisions while the
 worker runs and reports the first mismatch. Linux pidfd supervision enforces
-a wall-clock deadline and records timeouts, wait status, panic location,
+an optional wall-clock deadline and records timeouts, wait status, panic location,
 minor faults and peak worker RSS. Limits cover descendant count and virtual
 address space. Tests kill a promoted checkpoint, time out noncooperative
 workers, reuse the root, count descriptors and check reaping. The runtime
@@ -1269,7 +1272,9 @@ to recompute.
 Use trusted, pure Go, in-memory workloads only. No real I/O, shared
 mappings, signal handling, profiling, tracing, watchdogs or foreign
 threads. Guards reject several unsafe states but cannot check all these
-conditions. Inherited descriptors share kernel state. The supervisor enforces a ten-second default worker deadline. Abnormal exits retain wait status
+conditions. Inherited descriptors share kernel state. The supervisor enforces
+worker deadlines only when `FreezeWith` sets a positive `Limits.Timeout`.
+Abnormal exits retain wait status
 and completed trace records, but may lose events. The mailbox holds
 1,048,576 scheduler words and 256 KiB of JSON in addition to the choice
 buffer. These demand-paged arrays accommodate longer traces from whole
@@ -1294,7 +1299,7 @@ the explorer experimental.
 | Original milestone | What is in the tree | Evidence |
 | --- | --- | --- |
 | 1. Replay | Versioned archives bind the workload, setup and seed. Replay checks each decision and reports divergence. | [Archive](src/testing/explore/archive_linux.go), [divergence and identity tests](src/testing/explore/supervise_linux_test.go), [independent RPC replays](#runtime-compatibility) |
-| 2. Fork and cleanup | The runtime checks fork state, restores the worker poller and tracks parent death. The supervisor limits workers, reaps them and recovers from lost promotions. | [Runtime](src/runtime/explore_linux.go), [resource checks](src/testing/explore/supervise_linux.go), [controller death](src/testing/explore/orphan_linux_test.go), [stress test](src/testing/explore/soak_linux_test.go) |
+| 2. Fork and cleanup | The runtime checks fork state and restores the worker poller. The supervisor limits workers, reaps them and recovers from lost promotions. | [Runtime](src/runtime/explore_linux.go), [resource checks](src/testing/explore/supervise_linux.go), [controller death](src/testing/explore/orphan_linux_test.go), [stress test](src/testing/explore/soak_linux_test.go) |
 | 3. Interventions and reduction | Campaigns combine squeezes, selects, timers and named faults. Large findings share trace chunks. Reduction verifies the failure by replay. | [Candidate generation](src/testing/explore/controller_linux.go), [trace storage](src/testing/explore/spool_linux.go), [corpus round trip](misc/dst/runner_test.go) |
 | 4. Checkpoint budget | The runner sizes a shared allowance for up to eight retained prefixes per test. [Parallel workers](#parallel-checkpoint-promotion) can resume several branches in a round. | [Retention tests](src/testing/explore/retained_linux_test.go), [budget tests](misc/dst/memory_linux_test.go), [time and memory measurements](#whole-campaign-measurements) |
 | 5. Policy evaluation | Automatic selection, LinUCB, discounted credit, adaptive quantum allocation, developer guidance and bounded training history are implemented. | [Held-out comparisons](#held-out-policy-evaluation), [guidance](#developer-guidance-experiments), [training transfer](#learning-across-campaigns) |
@@ -1698,10 +1703,16 @@ waits for one acknowledgment. The root uses Linux `MADV_DONTFORK`
 to exclude the array from inheritance,
 temporarily enabling only the assigned slot for each fork. A child closes
 supervision descriptors before entering the simulation. The root uses
-pidfds, real deadlines and `wait4`, refilling each vacancy from the common
+pidfds and `wait4`, refilling each vacancy from the common
 batch. There are no private backlogs to steal from. Failure of supervision
 invalidates the batch. A worker crash or deadline is a trial result.
-The existing parent-death chain extends to every child.
+The controller waits for a reply or socket closure. Estimating a batch
+deadline from the worker count and per-trial limit used to misclassify
+slow cleanup as a lost checkpoint. Supervisors now exit on socket closure
+and wait for active children. A surviving root adopts and reaps workers
+of a lost promotion before retrying the batch. Parent exit sends no
+automatic kill signal. A user can stop an entire visit by signaling
+its process group.
 
 A single seeded allocator uses the existing canonical expansion per
 quantum. It reserves each branch by removing it from the queue exactly
@@ -1715,7 +1726,7 @@ Completion order cannot choose a plan or assign novelty. Width can
 change the search and belongs in the resume identity. Each finding still
 contains a complete root-relative plan and replays with a single worker.
 
-Wall time is checked between rounds. The outer deadline and trial budget
+Wall time is checked between rounds. The optional outer deadline and trial budget
 cover all workers in one test visit.
 
 #### Parallel checkpoint promotion
@@ -1875,7 +1886,8 @@ inherited slot in `/proc/self/maps`, and block the first of two workers
 until the third plan runs. They also check timeout, crash, reuse,
 duplicate plans, process caps, loss of the supervisor and reversed
 completion order. The [death test](src/testing/explore/orphan_linux_test.go)
-kills a controller with two live children of its root. The [runner
+kills a controller, checks that its workers survive and explicitly stops
+the remaining process group. The [runner
 test](misc/dst/learning_test.go) combines ordinary and explicit tests,
 warm learning, `-jobs`, `-workers`, YogaDB and serial replay. The
 cooperative tests, a two-job, two-worker batch, resume and serial

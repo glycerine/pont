@@ -23,6 +23,8 @@ import (
 // per retained checkpoint (up to eight). AddressSpace is an absolute
 // Linux RLIMIT_AS in bytes, including inherited virtual mappings.
 type Limits struct {
+	// Timeout is an optional wall-clock limit on one worker execution,
+	// including a run to a checkpoint. Zero waits for completion.
 	Timeout      time.Duration
 	Processes    int
 	AddressSpace uint64
@@ -42,13 +44,10 @@ func pidfd(pid int) (int, syscall.Errno) {
 }
 
 func (l *Limits) check(growth uint64, workers int) error {
-	if l.Timeout == 0 {
-		l.Timeout = 10 * time.Second
-	}
 	if l.Processes == 0 {
 		l.Processes = max(3, workers+1)
 	}
-	if l.Timeout < time.Millisecond || l.Timeout > 24*time.Hour || l.Processes < 2 || l.Processes > MaxWorkers+1+maxRetained {
+	if l.Timeout != 0 && (l.Timeout < time.Millisecond || l.Timeout > 24*time.Hour) || l.Processes < 2 || l.Processes > MaxWorkers+1+maxRetained {
 		return errors.New("explore: invalid checkpoint limits")
 	}
 	if l.Processes < workers+1 {
@@ -87,10 +86,16 @@ type pollFD struct {
 	events, revents int16
 }
 
+func (l Limits) deadline() int64 {
+	if l.Timeout == 0 {
+		return 0
+	}
+	return monotonic() + int64(l.Timeout)
+}
+
 // Do not call time.Now or schedule a goroutine here. The controller may
 // itself be running inside a virtual clock. EINTR never resets a deadline.
-func waitReady(fd, control int, deadline int64) (bool, syscall.Errno) {
-	f := [2]pollFD{{int32(fd), 1, 0}, {int32(control), 0, 0}}
+func poll(f []pollFD, deadline int64) syscall.Errno {
 	for {
 		// ppoll is available on both architectures. Its raw syscall
 		// can overwrite the timeout, so rebuild it after each signal.
@@ -100,18 +105,19 @@ func waitReady(fd, control int, deadline int64) (bool, syscall.Errno) {
 			ts = syscall.NsecToTimespec(max(0, deadline-monotonic()))
 			timeout = &ts
 		}
-		_, _, e := syscall.RawSyscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&f)), 2, uintptr(unsafe.Pointer(timeout)), 0, 0, 0)
-		if e == syscall.EINTR {
-			continue
+		_, _, e := syscall.RawSyscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&f[0])), uintptr(len(f)), uintptr(unsafe.Pointer(timeout)), 0, 0, 0)
+		if e != syscall.EINTR {
+			return e
 		}
-		if e != 0 {
-			return false, e
-		}
-		if f[1].revents != 0 {
-			return false, syscall.EPIPE
-		}
-		return f[0].revents != 0, 0
 	}
+}
+
+func waitReady(fd int, deadline int64) (bool, syscall.Errno) {
+	f := [1]pollFD{{fd: int32(fd), events: 1}}
+	if e := poll(f[:], deadline); e != 0 {
+		return false, e
+	}
+	return f[0].revents != 0, 0
 }
 
 func reap(pid int, status *int32, usage *syscall.Rusage) syscall.Errno {
@@ -125,27 +131,22 @@ func reap(pid int, status *int32, usage *syscall.Rusage) syscall.Errno {
 
 // Called only by the process owning the unreaped child. Its PID cannot
 // be recycled until wait4. A parked worker supervises its own children.
-func supervise(pid, control int, b *mailbox) syscall.Errno {
-	fd, e := pidfd(pid)
-	deadline := monotonic() + int64(b.limits.Timeout)
-	if e == 0 {
-		for {
-			ready, err := waitReady(fd, control, deadline)
-			e = err
-			if ready || e != 0 {
-				break
+func supervise(pid int, b *mailbox) syscall.Errno {
+	var e syscall.Errno
+	if deadline := b.limits.deadline(); deadline != 0 {
+		var fd int
+		fd, e = pidfd(pid)
+		if e == 0 {
+			var ready bool
+			ready, e = waitReady(fd, deadline)
+			closeRaw(fd)
+			// A worker that reached its boundary is now a parked
+			// supervisor. The worker timeout no longer applies to it.
+			if !ready && e == 0 && b.server != pid {
+				b.timeout = true
+				syscall.RawSyscall(syscall.SYS_KILL, uintptr(pid), uintptr(syscall.SIGKILL), 0)
 			}
-			if b.server == pid {
-				deadline = 0
-				continue
-			}
-			b.timeout = true
-			break
 		}
-		syscall.RawSyscall(syscall.SYS_CLOSE, uintptr(fd), 0, 0)
-	}
-	if e != 0 || b.timeout && b.server != pid {
-		syscall.RawSyscall(syscall.SYS_KILL, uintptr(pid), uintptr(syscall.SIGKILL), 0)
 	}
 	var status int32
 	var usage syscall.Rusage
@@ -166,8 +167,8 @@ func supervise(pid, control int, b *mailbox) syscall.Errno {
 // imposed by the host. Descendants inherit it.
 func limitChild(maxBytes uint64) syscall.Errno {
 	// Only the dedicated root adopts descendants. If a promotion dies
-	// during a trial its worker gets SIGKILL from PR_SET_PDEATHSIG, but
-	// may still be running until the root waits for it.
+	// during a trial its worker can keep writing until it exits. Wait
+	// for adopted workers before handing their mailboxes back.
 	const prSetChildSubreaper = 36
 	if _, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0, 0, 0, 0); e != 0 {
 		return e

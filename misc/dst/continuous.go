@@ -4,7 +4,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,20 +24,12 @@ func availableWorkers(jobs int) int {
 	return max(1, min(explore.MaxWorkers, min(256, set.Count())/jobs))
 }
 
-func (o campaignOptions) context() context.Context {
-	if o.continuous != nil {
-		return o.continuous
-	}
-	return context.Background()
-}
-
 func (o campaignOptions) stopping() bool {
-	return o.continuous != nil && o.continuous.Err() != nil
+	return o.ctx != nil && o.ctx.Err() != nil
 }
 
-// A pass bounds the time spent on one test and the size of the learner's
-// queue. Only model updates, findings and an optional journal survive a
-// pass. Never accumulate unbounded slices of IDs or reports in the runner.
+// A pass bounds the queue and checks a soft time budget between rounds.
+// Only model updates, findings and an optional journal survive a pass.
 func (o campaignOptions) runContinuously(s *bugs.Store, binary string, seed uint64, budget int, timeout time.Duration, names []string, pattern string) error {
 	if o.report == "" {
 		o.report = defaultReport

@@ -46,7 +46,7 @@ func run() (err error) {
 	runPattern := flag.String("run", "", "go test -run regexp (default all for campaign and record, archived test for replay and reduce)")
 	seed := flag.Uint64("seed", 42, "workload seed")
 	budget := flag.Int("trials", 0, "stop after one pass with up to N attempts per test (default continuous, 64 for reduce)")
-	timeout := flag.Duration("timeout", time.Minute, "deadline per test per pass")
+	timeout := flag.Duration("timeout", 0, "hard deadline per test per pass (zero disables it)")
 	var options campaignOptions
 	flag.StringVar(&options.inputs, "resume-key", "", "identity of external workload inputs for -resume")
 	flag.IntVar(&options.workers, "workers", 0, "concurrent trials per test (default available CPUs shared across jobs, up to 64)")
@@ -97,11 +97,17 @@ func run() (err error) {
 			*budget = 100000
 		} else if !set["trials"] && options.wall == 0 {
 			*budget = 4096
-			options.wall = *timeout / 2
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-			options.continuous = ctx
+			options.wall = 30 * time.Second
+			if *timeout > 0 {
+				options.wall = *timeout / 2
+			}
+			options.continuous = true
 		}
+	}
+	if options.continuous || *timeout > 0 {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		options.ctx = ctx
 	}
 	s, err := bugs.Open(*db)
 	if err != nil {

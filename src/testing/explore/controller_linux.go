@@ -297,21 +297,31 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 	if os.Getenv("PONT_CONTINUOUS") == "true" && os.Getenv("PONT_CONTROL_DIR") != "" {
 		stopPath = os.Getenv("PONT_CONTROL_DIR") + "/stop"
 	}
-	for stats.Trials < budget {
-		first := stats.Trials
-		// Only the controller checks for a graceful stop. Processes
-		// executing the simulation never poll host state or take signals.
-		if first > 0 && stopPath != "" {
+	// A soft limit only stops new work. Check it before starting a
+	// discovery replay as well as before reserving the next round.
+	stopping := func() (bool, error) {
+		if stopPath != "" {
 			if _, err := os.Stat(stopPath); err == nil {
 				stats.Stopped = true
-				break
+				return true, nil
 			} else if !errors.Is(err, os.ErrNotExist) {
-				return stats, err
+				return false, err
 			}
 		}
-		if first > 0 && wall > 0 && monotonic()-startNS >= int64(wall) {
+		if wall > 0 && monotonic()-startNS >= int64(wall) {
 			stats.WallLimitReached = true
-			break
+			return true, nil
+		}
+		return false, nil
+	}
+	for stats.Trials < budget {
+		first := stats.Trials
+		if first > 0 {
+			if stop, err := stopping(); err != nil {
+				return stats, err
+			} else if stop {
+				break
+			}
 		}
 		usingProbe := first == 0 && c.automatic
 		width := min(slots, budget-first)
@@ -334,7 +344,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 			// Already complete. Do not reset its timing and RSS samples.
 		case c.pooled():
 			if err := group.dispatchRound(c, round); err != nil {
-				return costStats{}, err
+				return costStats{}, fmt.Errorf("explore: dispatching %d plans after %d completed trials: %w", len(round), first, err)
 			}
 		default:
 			s := round[0].search
@@ -452,7 +462,7 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 			}
 		}
 		if stats.Trials < budget {
-			if err := group.locate(c, searches, limit, len(round)); err != nil {
+			if err := group.locate(c, searches, limit, len(round), stopping); err != nil {
 				return stats, err
 			}
 		}

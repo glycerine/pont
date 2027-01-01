@@ -243,7 +243,7 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 		parent.restore(b)
 		request = poolAdvance
 	}
-	if err := c.poolCommand(request, int64(b.limits.Timeout)); err != nil {
+	if err := c.poolCommand(request); err != nil {
 		if advance && err == errLost {
 			// The initial supervisor has reaped the entire lost subtree.
 			g.live[parent.slot-1] = nil

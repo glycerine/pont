@@ -104,14 +104,7 @@ func (c *Checkpoint) runBatch(n int) error {
 	if c.box == nil || !c.pooled() || n < 1 || n > 2*c.workers {
 		return errors.New("explore: invalid cooperative batch")
 	}
-	return c.poolCommand(byte(n), c.batchTimeout(n)+1000000000)
-}
-
-func (c *Checkpoint) batchTimeout(n int) int64 {
-	if n == 0 {
-		return 0
-	}
-	return int64(c.box.limits.Timeout)*int64((n+c.workers-1)/c.workers) + 1000000000
+	return c.poolCommand(byte(n))
 }
 
 type childSlot struct {
@@ -159,7 +152,7 @@ func (c *Checkpoint) awaitBatch(control int) (*mailbox, int) {
 				}
 				c.box.errno = uintptr(e)
 			case poolAdvance:
-				if a.pid == 0 || !sendByte(a.fd, poolAdvance) || !a.ready(control, int64(c.box.limits.Timeout)) {
+				if a.pid == 0 || !sendByte(a.fd, poolAdvance) || !a.ready(c.box.limits.deadline()) {
 					if a.retire() != 0 {
 						syscall.Exit(1)
 					}
@@ -176,14 +169,13 @@ func (c *Checkpoint) awaitBatch(control int) (*mailbox, int) {
 			if count < 1 || count > 2*c.workers {
 				syscall.Exit(1)
 			}
-			b, e := parked.batch(c, control, &pool, count)
+			b, e := parked.batch(c, &pool, count)
 			if b != nil {
 				parked.closeInherited()
 				return b, -1
 			}
 			if e != 0 {
 				for _, s := range pool.slots[:pool.active] {
-					syscall.RawSyscall(syscall.SYS_KILL, uintptr(s.pid), uintptr(syscall.SIGKILL), 0)
 					reap(s.pid, nil, nil)
 				}
 				parked.drain()
@@ -206,7 +198,7 @@ func (c *Checkpoint) awaitBatch(control int) (*mailbox, int) {
 // in at most two waves. Each supervisor launches only its portion of the
 // wave, so all prefixes can run concurrently under one worker limit.
 // Root slots precede the increasing, contiguous parked ranges.
-func (set *parkedSet) batch(c *Checkpoint, control int, pool *supervisor, count int) (*mailbox, syscall.Errno) {
+func (set *parkedSet) batch(c *Checkpoint, pool *supervisor, count int) (*mailbox, syscall.Errno) {
 	width := c.workers
 	if c.box.poolIndex == c.slot(count-1).poolIndex {
 		width = count
@@ -238,7 +230,7 @@ func (set *parkedSet) batch(c *Checkpoint, control int, pool *supervisor, count 
 			return b, e
 		}
 		for i, active := range sent {
-			if active && !set[i].ready(control, c.batchTimeout(end-first)) {
+			if active && !set[i].ready(0) {
 				return nil, syscall.ESRCH
 			}
 		}
@@ -285,8 +277,8 @@ func (p *supervisor) dispatch(c *Checkpoint, next, count int) (*mailbox, syscall
 				return nil, syscall.Errno(errno)
 			}
 			// Register the child before any operation that can fail so the
-			// error path also kills and reaps a child without a pidfd.
-			p.slots[p.active] = childSlot{pid, next, monotonic() + int64(b.limits.Timeout)}
+			// error path also reaps a child without a pidfd.
+			p.slots[p.active] = childSlot{pid, next, b.limits.deadline()}
 			p.active++
 			if !p.promoted {
 				if e := inherit(b, c.stride, syscall.MADV_DONTFORK); e != 0 {
@@ -308,16 +300,13 @@ func (p *supervisor) dispatch(c *Checkpoint, next, count int) (*mailbox, syscall
 }
 
 func (p *supervisor) wait(c *Checkpoint) syscall.Errno {
-	deadline := p.slots[0].deadline
-	for _, s := range p.slots[1:p.active] {
-		deadline = min(deadline, s.deadline)
+	var deadline int64
+	for _, s := range p.slots[:p.active] {
+		if s.deadline != 0 && (deadline == 0 || s.deadline < deadline) {
+			deadline = s.deadline
+		}
 	}
-	ts := syscall.NsecToTimespec(max(0, deadline-monotonic()))
-	_, _, e := syscall.RawSyscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&p.poll[0])), uintptr(p.active+1), uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
-	if e == syscall.EINTR {
-		return 0
-	} // dispatch recomputes the timeout
-	if e != 0 {
+	if e := poll(p.poll[:p.active+1], deadline); e != 0 {
 		return e
 	}
 	if p.poll[0].revents != 0 {
@@ -327,7 +316,7 @@ func (p *supervisor) wait(c *Checkpoint) syscall.Errno {
 	// Compact from the end so each ready pidfd is consumed once.
 	for i := p.active - 1; i >= 0; i-- {
 		s := p.slots[i]
-		if p.poll[i+1].revents == 0 && now < s.deadline {
+		if p.poll[i+1].revents == 0 && (s.deadline == 0 || now < s.deadline) {
 			continue
 		}
 		b, e := p.mailbox(c, s.index)
@@ -335,8 +324,12 @@ func (p *supervisor) wait(c *Checkpoint) syscall.Errno {
 			return e
 		}
 		if p.poll[i+1].revents == 0 {
+			// Only an explicit worker limit can expire. Keep polling
+			// until exit so cleanup never blocks the other workers.
 			b.timeout = true
 			syscall.RawSyscall(syscall.SYS_KILL, uintptr(s.pid), uintptr(syscall.SIGKILL), 0)
+			p.slots[i].deadline = 0
+			continue
 		}
 		closeRaw(int(p.poll[i+1].fd))
 		p.active--
