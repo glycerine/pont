@@ -7,6 +7,7 @@ import platform
 from collections import defaultdict
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 
 from experiments import batch, digest, publish
@@ -80,8 +81,8 @@ def main():
         log = output / f"{test}-{seed}-{mode}.log"
         report = log.with_suffix(".json")
         start = time.monotonic_ns()
-        with log.open("w") as stream:
-            run = subprocess.run(command + ["-fresh", "-policy", mode, "-trials", "24",
+        with TemporaryDirectory(dir=output) as journal, log.open("w") as stream:
+            run = subprocess.run(command + ["-resume", journal, "-fresh", "-policy", mode, "-trials", "24",
                                             "-workers", "1", "-checkpoint-kib", "0",
                                             "-fanout", str(fanout), "-report", report, "-ids", "campaign"],
                                  cwd=output, env=env, stderr=stream,

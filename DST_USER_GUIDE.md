@@ -36,7 +36,10 @@ dst -bin tube.test campaign
 
 This searches all tests until you press **Ctrl-C**. The runner uses
 available CPUs, tries alternative schedules, learns from completed
-searches and saves failures in `og-bugs`. Use `dst list` in another terminal to
+searches and saves failures in `og-bugs`. It records progress in
+`og-journal` in the current directory. Repeat the same command there after
+Ctrl-C to resume. For a different campaign in the same directory, pass
+`-resume DIR` with a new journal path. Use `dst list` in another terminal to
 [see the most frequent failures first](#2-replay-reduce-and-retrieve-the-evidence).
 To open an existing corpus, pass its path, for example `dst -db pont-bugs list`.
 Run `dst -h` for the short version or `dst help` for every option.
@@ -116,8 +119,8 @@ Killing `dst` itself with `SIGKILL` skips final collection and can leave
 children running. Use `ps -eo pid,ppid,pgid,stat,etime,args` to identify
 the test group before signaling it. A forced stop can lose unfinished
 work. For multi-day runs, allow disk space for findings from different
-seeds. To restart at the current pass, use
-[a journal](#run-a-large-suite-and-resume-it).
+seeds. The [campaign journal](#run-a-large-suite-and-resume-it) tracks the
+current pass.
 
 Omit `-policy` to let `dst` try several search strategies. Use [the policy guide](#6-choose-and-evaluate-a-learning-policy)
 to see which ones ran or force one. For CPU-bound code, add
@@ -281,7 +284,7 @@ work=$(mktemp -d)
 go build -o "$work/dst" .
 go test -c -tags=pontfixture -o "$work/gates.test" ./test_vectors/unmarked
 "$work/dst" -bin "$work/gates.test" -db "$work/bugs" \
-  -run '^TestRareChoices$' -trials 3001 -report "$work/stages.json" campaign
+  -run '^TestRareChoices$' -trials 3001 -resume "$work/journals/stages" -report "$work/stages.json" campaign
 id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["IDs"][0])' "$work/stages.json")
 "$work/dst" -bin "$work/gates.test" -db "$work/bugs" replay "$id"
 ```
@@ -428,10 +431,11 @@ dst -bin tube.test -db bugs -trials 10 -jobs 4 -timeout 3m \
   -resume tube-run-42 -resume-key fixture-v1 -report tube-42.json campaign
 ```
 
-This is a finite batch. To journal a continuous search instead, run
+This finite batch uses a custom journal directory. A continuous search
+with the default `og-journal` directory needs only
 
 ```bash
-dst -bin tube.test -db bugs -resume continuous-run campaign
+dst -bin tube.test -db bugs campaign
 ```
 
 If interrupted, repeat the same command. A continuous journal records
@@ -491,7 +495,7 @@ db="$work/bugs"
 cache=(-db "$db" -bin "$work/cache.test" -run TestCacheRefresh)
 
 "$p" "${cache[@]}" -seed 42 -trials 64 \
-  -report "$work/stats.json" -ids campaign > "$work/ids.json"
+  -resume "$work/journals/stats" -report "$work/stats.json" -ids campaign > "$work/ids.json"
 cat "$work/ids.json"
 python3 -m json.tool "$work/stats.json"
 ```
@@ -889,7 +893,7 @@ With the binary built in section 1, run
 
 ```bash
 "$p" -db "$db" -bin "$work/cache.test" -run '^TestLostReply$' \
-  -trials 8 -report "$work/retry.json" campaign
+  -trials 8 -resume "$work/journals/retry" -report "$work/retry.json" campaign
 ```
 
 Expect two trials. The baseline passes. The second trial loses the reply
@@ -933,7 +937,7 @@ timer outcome.
 
 ```bash
 "$p" -db "$db" -bin "$work/cache.test" -run TestOrdering \
-  -seed 42 -policy fifo -trials 128 -report "$work/ordering.json" campaign
+  -seed 42 -policy fifo -trials 128 -resume "$work/journals/ordering" -report "$work/ordering.json" campaign
 cat "$work/ordering.json"
 ```
 
@@ -944,7 +948,7 @@ To let the search extend a delay, try
 ```bash
 "$p" -db "$db" -bin "$work/cache.test" -run TestOrdering \
   -seed 42 -fresh -max-squeeze 4 -fanout 6 -trials 128 \
-  -report "$work/longer.json" campaign
+  -resume "$work/journals/longer" -report "$work/longer.json" campaign
 ```
 
 If the same goroutine still leads the next contest, the search can
@@ -989,7 +993,7 @@ is atomic, yet a reader can still observe a partial batch. The invariant allows 
 batch=(-db "$db" -bin "$work/cache.test" -run TestBrokenBatch -seed 42)
 for q in 0 1024 512 1; do
   "$p" "${batch[@]}" -fresh -quantum "$q" -trials 12 \
-    -report "$work/batch-$q.json" -ids campaign > "$work/batch-$q.ids"
+    -resume "$work/journals/batch-$q" -report "$work/batch-$q.json" -ids campaign > "$work/batch-$q.ids"
   cat "$work/batch-$q.json" "$work/batch-$q.ids"
 done
 batch_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0])' "$work/batch-1024.ids")
@@ -1012,7 +1016,7 @@ to check the fix. Replay belongs to the original workload and binary.
 
 ```bash
 "$p" -db "$db" -bin "$work/cache.test" -run TestBatch -seed 42 \
-  -quantum 1024 -trials 12 -report "$work/fixed.json" campaign
+  -quantum 1024 -trials 12 -resume "$work/journals/fixed" -report "$work/fixed.json" campaign
 cat "$work/fixed.json"
 ```
 
@@ -1043,7 +1047,7 @@ commands. Try the same partial-publication bug without specifying 1,024.
 
 ```bash
 "$p" -db "$db" -bin "$work/cache.test" -run TestBrokenBatch -seed 42 \
-  -fresh -quanta auto -trials 12 -report "$work/learn.json" -ids campaign > "$work/learn.ids"
+  -fresh -quanta auto -trials 12 -resume "$work/journals/learn" -report "$work/learn.json" -ids campaign > "$work/learn.ids"
 python3 - "$work/learn.json" <<'PY'
 import json, sys
 for q in json.load(open(sys.argv[1]))["Quanta"]:
@@ -1174,7 +1178,7 @@ and a fresh history for each arm.
 for rotation in full short; do
   "$p" -db "$db" -bin "$work/cache.test" -run TestBrokenBatch \
     -quanta auto -rotation "$rotation" -trials 16 -seed 42 -fresh \
-    -report "$work/$rotation.json" campaign
+    -resume "$work/journals/$rotation" -report "$work/$rotation.json" campaign
 done
 ```
 
@@ -1196,7 +1200,7 @@ cold and leave the saved history alone.
 
 ```bash
 # Continue the quick start with a different seed.
-"$p" "${cache[@]}" -seed 43 -trials 64 -report "$work/warm.json" campaign
+"$p" "${cache[@]}" -seed 43 -trials 64 -resume "$work/journals/warm" -report "$work/warm.json" campaign
 python3 - "$work/warm.json" <<'PYTHON'
 import json, sys
 with open(sys.argv[1]) as f:
@@ -1205,7 +1209,7 @@ print("prior rows", r.get("TrainingLoaded", 0), "saved rows", r.get("TrainingSav
 PYTHON
 
 # Repeat a search from scratch without replacing the learned history.
-"$p" "${cache[@]}" -fresh -seed 42 -trials 64 -report "$work/cold.json" campaign
+"$p" "${cache[@]}" -fresh -seed 42 -trials 64 -resume "$work/journals/cold" -report "$work/cold.json" campaign
 ```
 
 These counts describe observations, including any older rows retained
@@ -1335,7 +1339,7 @@ for policy in auto fifo uniform coverage hints ucb mixed linucb; do
   for seed in 42 43 44; do
     name="$work/$policy-$seed"
     "$p" "${cache[@]}" -fresh -seed "$seed" -policy "$policy" -fanout 6 \
-      -trials 64 -wall 10s -timeout 30s -report "$name.json" \
+      -trials 64 -wall 10s -timeout 30s -resume "$name.journal" -report "$name.json" \
       -ids campaign > "$name.ids"
   done
 done
@@ -1372,7 +1376,7 @@ include examples where good hints helped and misleading hints hurt.
 | `-fresh` | Off | Ignore saved training and leave it unchanged |
 | `-jobs` | 1 | Concurrent top-level test campaigns, 1–256 |
 | `-workers` | Available CPUs shared across jobs | Concurrent trials per test, 1–64 |
-| `-resume` | Off | Directory for a new or interrupted campaign journal |
+| `-resume` | `og-journal` | Campaign journal directory, relative to the working directory unless absolute |
 | `-resume-key` | Empty | External input identity to check with `-resume` |
 | `-wall` | 30s in continuous mode, or half a positive `-timeout` | Positive values select one pass with a soft time limit per test. Must be below any positive `-timeout` |
 | `-timeout` | Off | Optional hard deadline per test in each pass, including setup and cleanup. Zero disables it |
@@ -1489,7 +1493,7 @@ on a nonempty finding list after preserving the evidence.
 ```bash
 set -euo pipefail
 "$p" "${cache[@]}" -seed 42 -policy mixed -fanout 6 -trials 64 \
-  -wall 15s -timeout 30s -report "$work/ci.json" -ids campaign > "$work/ci.ids"
+  -wall 15s -timeout 30s -resume "$work/journals/ci" -report "$work/ci.json" -ids campaign > "$work/ci.ids"
 first=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0])' "$work/ci.ids")
 "$p" "${cache[@]}" replay "$first"
 "$p" -db "$db" export "$first" "$work/$first.greenpack"
@@ -1511,7 +1515,7 @@ go test -c -o "$work/fixed.test" \
   "$work/fixed/cache.go" "$work/fixed/workload_test.go"
 "$p" -db "$db" -bin "$work/fixed.test" -run TestCacheRefresh \
   -seed 42 -policy mixed -fanout 6 -trials 64 -wall 15s -timeout 30s \
-  -report "$work/fixed.json" -ids campaign > "$work/fixed.ids"
+  -resume "$work/journals/fixed-cache" -report "$work/fixed.json" -ids campaign > "$work/fixed.ids"
 python3 - "$work/fixed.ids" "$work/fixed.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as ids, open(sys.argv[2]) as report:
@@ -1701,7 +1705,7 @@ write a separate report so you can compare the two runs.
 names=$(jq -r '[.[] | select(.TimedOut) | .Test] | join("|")' dst.out.json)
 if [[ -n "$names" ]]; then
   dst -bin tube.test -db og-bugs -run "^($names)$" \
-    -seed 0 -policy fifo -trials 64 -timeout 10m -report retry.json campaign
+    -seed 0 -policy fifo -trials 64 -timeout 10m -resume timeout-retry -report retry.json campaign
 fi
 ```
 

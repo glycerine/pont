@@ -42,7 +42,7 @@ func TestContinuousCampaign(t *testing.T) {
 	for i, jobs := range []int{2, 1} {
 		report := "pass" + strconv.Itoa(i)
 		var log bytes.Buffer
-		cmd := run("-bin", bin, "-jobs", strconv.Itoa(jobs), "-resume", "journal", "-report", report, "-ids", "campaign")
+		cmd := run("-bin", bin, "-jobs", strconv.Itoa(jobs), "-report", report, "-ids", "campaign")
 		cmd.Stderr = &log
 		out, err := cmd.StdoutPipe()
 		if err != nil {
@@ -101,12 +101,12 @@ func TestContinuousCampaign(t *testing.T) {
 			t.Fatal(paths)
 		}
 	}
-	entries, err := os.ReadDir(filepath.Join(d, "journal"))
+	entries, err := os.ReadDir(filepath.Join(d, "og-journal"))
 	if err != nil || len(entries) != 4 {
 		t.Fatalf("expected manifest, pass and two results: %v %v", entries, err)
 	}
 	var spec batchSpec
-	b, err := os.ReadFile(filepath.Join(d, "journal", "manifest.json"))
+	b, err := os.ReadFile(filepath.Join(d, "og-journal", "manifest.json"))
 	if err != nil || json.Unmarshal(b, &spec) != nil || !spec.Continuous || spec.Timeout != 0 || spec.Wall != 30*time.Second {
 		t.Fatalf("continuous visit limits: %v %s", err, b)
 	}

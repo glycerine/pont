@@ -1632,7 +1632,9 @@ quantum searches retain their original selection rules.
 
 ### Restartable batches
 
-[`-resume DIR`](misc/dst/batch.go) locks a journal and checks executable
+Every campaign uses [a journal](misc/dst/batch.go) in `./og-journal` by
+default. `-resume DIR` selects another directory. The runner locks the
+journal and checks executable
 digests, database path, test discovery, runtime settings and campaign
 inputs. Use `-resume-key` to bind application-specific inputs. After
 syncing findings the coordinator writes a checksummed pending result,

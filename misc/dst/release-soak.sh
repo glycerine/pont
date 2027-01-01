@@ -129,7 +129,7 @@ while (( SECONDS-start < seconds )); do
  policies=(auto linucb uniform coverage hints ucb mixed fifo)
  mode=${policies[iteration % ${#policies[@]}]}
  ./explore -test.shuffle="$seed" -test.timeout=90s
- ./runner -db corpus -bin ./demo -run TestOrdering -workers 4 -seed 42 -trials 128 -report ordering.json -ids campaign > ids.json
+ ./runner -db corpus -bin ./demo -run TestOrdering -workers 4 -seed 42 -trials 128 -resume "journals/$iteration/ordering" -report ordering.json -ids campaign > ids.json
  python3 - "$iteration" <<'PYTHON'
 import json, sys
 with open("ordering.json") as stream:
@@ -142,14 +142,14 @@ with open("ordering.json") as stream:
 PYTHON
  id=$(python3 -c 'import json; print(json.load(open("ids.json"))[0])')
  ./runner -db corpus -bin ./demo -run TestOrdering replay "$id"
- ./runner -db corpus -bin ./demo -run TestBrokenBatch -workers 4 -seed 42 -quanta auto -policy "$mode" -trials 12 -ids campaign > batch-ids.json
+ ./runner -db corpus -bin ./demo -run TestBrokenBatch -workers 4 -seed 42 -quanta auto -policy "$mode" -trials 12 -resume "journals/$iteration/batch-ids" -ids campaign > batch-ids.json
  batch_id=$(python3 -c 'import json; print(json.load(open("batch-ids.json"))[0])')
  ./runner -db corpus -bin ./demo -run TestBrokenBatch replay "$batch_id"
- ./runner -db corpus -bin ./demo -run TestBatch -workers 4 -seed 42 -quanta auto -policy "$mode" -trials 12 -ids campaign > fixed-batch-ids.json
+ ./runner -db corpus -bin ./demo -run TestBatch -workers 4 -seed 42 -quanta auto -policy "$mode" -trials 12 -resume "journals/$iteration/fixed-batch-ids" -ids campaign > fixed-batch-ids.json
  python3 -c 'import json, sys; sys.exit(json.load(open("fixed-batch-ids.json")) != [])'
  ./runner -db corpus export "$id" result.greenpack
  echo "$id  result.greenpack" | sha256sum --check
- ./runner -db corpus -bin ./rpc -run TestForkRPC -seed "$seed" -policy "$mode" -checkpoint-kib 65536 -trials 48 -fanout 6 -report rpc-stats.json -ids campaign > rpc-ids.json
+ ./runner -db corpus -bin ./rpc -run TestForkRPC -seed "$seed" -policy "$mode" -checkpoint-kib 65536 -trials 48 -fanout 6 -resume "journals/$iteration/rpc-stats" -report rpc-stats.json -ids campaign > rpc-ids.json
  python3 - "$seed" "$mode" <<'PYTHON'
 import json, sys
 with open("rpc-stats.json") as report, open("rpc-ids.json") as ids:
@@ -164,7 +164,7 @@ PYTHON
  record_replay_probe ./rpc TestForkRPC "$seed" rpc.pont
  if [[ -f tube ]]; then
  if (( iteration % 8 == 0 )); then
- ./runner -db corpus -bin ./tube -run '^TestFailovers$' -seed "$seed" -timeout 90s -trials 2 -report failovers.json -ids campaign > failovers.ids
+ ./runner -db corpus -bin ./tube -run '^TestFailovers$' -seed "$seed" -timeout 90s -trials 2 -resume "journals/$iteration/failovers" -report failovers.json -ids campaign > failovers.ids
  python3 - <<'PYTHON'
 import json
 with open("failovers.json") as stream:

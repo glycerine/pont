@@ -28,8 +28,9 @@ func main() {
 }
 
 const defaultDB = "og-bugs"
+const defaultJournal = "og-journal"
 
-const usage = `Explore all tests until Ctrl-C
+const usage = `Explore all tests until Ctrl-C, then repeat the command to resume from ` + defaultJournal + `
   dst -bin package.test campaign
 
 Select tests or run a finite search
@@ -57,7 +58,7 @@ func run() (err error) {
 	flag.StringVar(&options.inputs, "resume-key", "", "identity of external workload inputs for -resume")
 	flag.IntVar(&options.workers, "workers", 0, "concurrent trials per test (default available CPUs shared across jobs, up to 64)")
 	flag.IntVar(&options.jobs, "jobs", 1, "concurrent test processes for campaign (1 to 256)")
-	flag.StringVar(&options.resume, "resume", "", "campaign journal directory to create or resume")
+	flag.StringVar(&options.resume, "resume", defaultJournal, "campaign journal directory to create or resume")
 	flag.BoolVar(&options.fresh, "fresh", false, "run a campaign without reading or updating saved learning")
 	flag.IntVar(&options.quantum, "quantum", 0, "compiler polls per worker dispatch for record or campaign (zero uses workload default)")
 	flag.StringVar(&options.quanta, "quanta", "", "campaign dispatch budgets: auto or 2 to 16 comma-separated poll counts")
@@ -99,7 +100,13 @@ func run() (err error) {
 	if !set["trials"] {
 		*budget = 64 // reduction budget, also required by the control protocol
 	}
+	if args[0] != "campaign" && !set["resume"] {
+		options.resume = ""
+	}
 	if args[0] == "campaign" {
+		if options.resume == "" {
+			return errors.New("-resume requires a journal directory")
+		}
 		options.autoWorkers = !set["workers"]
 		options.autoCheckpoints = !set["checkpoint-kib"]
 		if !set["trials"] && options.wall > 0 {

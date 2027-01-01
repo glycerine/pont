@@ -86,7 +86,7 @@ case "$PONT_TEST" in
     TestError) exit 2 ;;
     TestSlow) exec sleep 30 ;;
 esac
-echo '{"Seed":18446744073709551615,"Trials":1}' > stats
+printf '{"Seed":%s,"Policy":"%s","Trials":1}\n' "$GO_DSIM_SEED" "$PONT_POLICY" > stats
 : > done
 `
 	if err := os.WriteFile(workload, []byte(script), 0700); err != nil {
@@ -94,7 +94,7 @@ echo '{"Seed":18446744073709551615,"Trials":1}' > stats
 	}
 	run := func(flags ...string) (string, string, error) {
 		// This legacy fixture has no pool protocol. Exercise a finite pass.
-		args := append([]string{"-bin", workload, "-timeout", "1s", "-trials", "64", "-workers", "1"}, flags...)
+		args := append([]string{"-bin", workload, "-seed", "18446744073709551615", "-resume", t.TempDir(), "-timeout", "1s", "-trials", "64", "-workers", "1"}, flags...)
 		cmd := exec.Command(dst, append(args, "campaign")...)
 		cmd.Dir = d
 		cmd.Env = append(os.Environ(), "TMPDIR="+d)

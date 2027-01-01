@@ -188,7 +188,7 @@ func (j *batchJournal) init(data []byte) error {
 		return err
 	}
 	if !bytes.Equal(old, data) {
-		return errors.New("batch manifest mismatch (runner, workload, database, inputs or campaign settings changed)")
+		return errors.New("batch manifest mismatch (runner, workload, database, inputs or campaign settings changed); use -resume DIR with a new directory for a different campaign")
 	}
 	return nil
 }
