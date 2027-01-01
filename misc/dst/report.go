@@ -69,6 +69,14 @@ func (options campaignOptions) reportCampaign(results []testResult, ids []string
 	return errors.Join(err, printErr)
 }
 
+func formatCount(value uint64) string {
+	n := strconv.FormatUint(value, 10)
+	for i := len(n) - 3; i > 0; i -= 3 {
+		n = n[:i] + "," + n[i:]
+	}
+	return n
+}
+
 func campaignSummary(results []testResult) (string, error) {
 	var completed, skipped, timeouts, findings int
 	var trials, yields, combined, failures uint64
@@ -156,11 +164,7 @@ func campaignSummary(results []testResult) (string, error) {
 	fmt.Fprintf(&b, "\n%-34s %15s\n", "Metric", "Result")
 	fmt.Fprintln(&b, strings.Repeat("-", 50))
 	row := func(name string, value uint64) {
-		n := strconv.FormatUint(value, 10)
-		for i := len(n) - 3; i > 0; i -= 3 {
-			n = n[:i] + "," + n[i:]
-		}
-		fmt.Fprintf(&b, "%-34s %15s\n", name, n)
+		fmt.Fprintf(&b, "%-34s %15s\n", name, formatCount(value))
 	}
 	row("Tests selected", uint64(len(results)))
 	row("Tests completed", uint64(completed))

@@ -6,6 +6,8 @@ finding. The [implementation plan](#implementation-plan) tracks the
 six original milestones and [follow-up experiments](#follow-up-experiments).
 See [cooperative exploration](#cooperative-exploration-of-one-test) for
 the process design and single-test scaling measurements.
+The [solver-guided exploration proposal](#solver-guided-exploration)
+includes a runnable G3 experiment and a Lean proof about a past Tube bug.
 The experiment results and original design discussion provide background.
 
 ## Continuous exploration
@@ -832,6 +834,12 @@ executable digest, failure signature and optional original finding ID.
 Export returns the bytes stored in YogaDB. Archive extraction preserves
 the original compressed bytes too. Keep the workload executable for replay.
 
+`dst list` groups findings by signature, setup and executable digest,
+largest group first. Each group shows one example ID. The scan checks
+the Greenpack records without decompressing the replay archives.
+`dst list ID` returns every ID in that group as JSON. Scripts can use
+`dst -ids list` for the full JSON array across all groups.
+
 From the Ogilvie root, the following runs the planted three-decision failure.
 
 ```sh
@@ -843,7 +851,8 @@ go test -c -o /tmp/ordering.test ./demo
 p=/tmp/dst
 "$p" -db ./bugs.db -bin /tmp/ordering.test -run TestOrdering -trials 128 campaign
 "$p" -db ./bugs.db list
-# Set id to an ID in the JSON output.
+# Set id to the example ID printed for the group of interest.
+"$p" -db ./bugs.db list "$id"
 "$p" -db ./bugs.db -bin /tmp/ordering.test -run TestOrdering replay "$id"
 "$p" -db ./bugs.db -bin /tmp/ordering.test -run TestOrdering reduce "$id"
 "$p" -db ./bugs.db inspect "$id"
@@ -1339,6 +1348,10 @@ simulations on Linux/amd64 and Linux/arm64, with simulated resources
 and a single controller. See [limits](#evaluation-and-limits) for what
 the runtime can check. The [user guide](DST_USER_GUIDE.md) still labels
 the explorer experimental.
+
+The proposed next experiment is to [derive search goals from component
+contracts](#solver-guided-exploration) and measure how often Ogilvie
+can realize them in a running cluster.
 
 | Original milestone | What is in the tree | Evidence |
 | --- | --- | --- |
@@ -2081,6 +2094,211 @@ PONT_HELD_OUT=1 CGO_ENABLED=0 ./bin/go test -count=1 -v \
    label. Consider parallel Linux controllers afterwards.
 
 </details>
+
+## Solver-guided exploration
+
+**Research plan, 2026-12-31.** The G3 and Lean examples below run
+offline. The bridge to `dst` is proposed. Campaigns still have no solver
+dependency.
+
+Ask **what small difference in history could change a result that must
+agree?** A useful test has three parts. Reach a real prefix, introduce
+the difference, then give both histories the same follow-up operation
+that makes the difference observable. Coverage may be identical on both
+sides. A good solver result tells us where to fork, what to vary and
+what to check afterwards.
+
+### A worked example from Tube
+
+Consider the fixed session renewal bug in `rpc_hybrid/tube`. The relevant
+references at revision `4e49c322` are `TestLocalReadRetryRenewsSessionOnEveryReplica`
+in `client_test.go`, `appliedSessionDuplicate` in `tube.go` and the legacy
+control in `modelcheck/tube/checks/SessionProjection.tla`.
+
+1. A leader serves a read under its lease. Only that leader caches the
+   reply. Isolate it long enough to elect a successor, keeping it alive.
+2. Retry the **same session and serial** through the new leader in the
+   second half of the session. The read goes through the log. Compare
+   replicas after connectivity returns and they apply the same entry.
+3. The old rule could mistake the local reply for an applied duplicate
+   and skip renewal on one replica. The read can still return the right
+   value. An unrelated write advances the replicated expiry clock and
+   can make the session disappear on just that replica.
+
+The interesting composition is **local cache × replicated apply ×
+expiry**. The cache may differ. The replicated deadline must agree at
+the same applied prefix. In this example the two replicas supply the
+pair inside one execution. We can also fork the simulation before the
+unrelated write and try different times for that write.
+
+Run these from the Ogilvie tree with G3 and Lean 4.36.0 installed.
+
+```sh
+g3 -smt2 misc/dsim/SessionRenewal.smt2
+lean +leanprover/lean4:v4.36.0 misc/dsim/SessionRenewal.lean
+```
+
+The [G3 query](misc/dsim/SessionRenewal.smt2) starts the session at
+tick 0 with duration 8. Both replicas apply the first logged read with
+log timestamp `r` between 4 and 7 inclusive. A later entry advances both replicated
+clocks to `p`. We assume no intervening renewal or expiry.
+
+| Question | Result from G3 |
+|---|---|
+| When can two adjacent choices of `p` first change agreement to disagreement under the old rule? | The local reply survived, the serial matched and `p = 8`. |
+| Can the corrected rule separate these replicas? | Unsatisfiable in this model. |
+| Can one planned write work for **every** allowed retry time, even if it lands one tick early or late? | Yes. G3 chose tick 10. Tick 9 also works. |
+| Can it tolerate two ticks in either direction? | No. The common interval is only four ticks wide. |
+
+The [Lean proof](misc/dsim/SessionRenewal.lean) characterizes the whole
+interval. With duration `d`, a retained matching local reply and the old
+rule, disagreement occurs exactly when `d ≤ p < r + d`. With the retry
+time unknown, the earliest possible retry gives the tightest upper
+bound. Here the common interval is `[8, 12)`. Aim inside it first,
+then fork around the endpoints to test equality. **A range
+that survives many schedules can be more useful than a shortest trace.**
+The proof covers the arithmetic. It assumes a successful handoff, a
+logged retry and aligned clocks. It establishes neither reachability
+in Tube nor a new defect.
+
+Generalize this to other components by separating **what the test can
+choose** from **what the scheduler might do**. Have G3 propose a stimulus.
+Then ask G3 to find a legal delay or reordering that defeats it. Include
+each such counterexample in the next query until a stimulus works across
+the modeled range or we run out of budget. Require a feasible execution
+and count a blocked attempt as a miss. When no single stimulus works,
+look for an observation that lets the next decision depend on the prefix.
+
+### Learn where to branch from a failed plan
+
+The final G3 query tries a history in which the first read cannot start
+until tick 4. We split the constraints at the handoff from the client to
+the read path and again at the cache. G3's Craig interpolants give two
+facts using just the variables shared at those boundaries.
+
+* `now >= 4` means the client has already missed the local-read window.
+* `!retained` means there is no local reply for this retry to encounter.
+
+Each fact follows from the preceding constraints and rules out the
+desired suffix. Changing the final write time cannot rescue this attempt.
+Try a sibling **before the client waited**, then reward observing the
+local reply survive handoff. Record which constraint came from which
+observed event so the planner can find that earlier checkpoint. An
+interpolant may have several explanations. Test changing one premise
+at a time and check whether it actually helps.
+
+### Derive targets from existing specifications
+
+* **Test the premises of a proof.** In GoIvy, choose an action and a
+  guard supporting an invariant. Compare the specified update with a
+  hypothetical update that drops one guard. Ask for a legal history
+  where their observable effects differ. Keep the real implementation
+  unchanged. Use GoIvy's bounded checker (`BMCCheckIsolate`) on a small
+  isolate to seek a trace from initialization. A failing induction step
+  alone may start in an unreachable state.
+* **Test the composition.** Summarize a producer by the histories it
+  can emit and a consumer by the histories it assumes. Ask whether the
+  producer can violate an assumption. For an allowed but unusual history,
+  run the consumer cheaply against a scripted peer, then ask the full
+  cluster to reproduce it. Preserve message identity, term, incarnation,
+  serial, causal order and clock bounds as relevant. Combining individually
+  plausible events can produce an impossible conversation.
+* **Find missing observations.** Ask G3 for two legal histories with
+  equal recorded state and a common continuation that requires different
+  behavior. For instance, a cached reply marked committed can still be a
+  lease read. Its origin matters at apply. Try adding that one observation
+  and rerun the query. This helps choose what to expose to the learner.
+  Keep the concrete checkpoints distinct even when observations match.
+* **Prove reusable rules.** Use Lean and Veil for transition invariants,
+  trace examples and explicit assumptions about progress. Prove when a
+  compact target or a pair of endpoint checks suffices, as above. For
+  liveness, search for a repeated state with outstanding work and check
+  the model's fairness assumptions. A slow trial alone says nothing
+  about liveness.
+
+Start with one small interface per experiment. Reuse existing Ivy actions,
+Veil traces or Specular scenarios as sources of predicates. No general
+translation between formalisms is required.
+
+For **ordinary tests without a model**, try extracting a single pure
+branch condition from Go SSA. Record which comparisons were evaluated
+and the operands at a near miss. Ask G3 for the smallest change to an
+exposed test input that flips the guard while preserving the preceding
+conditions. Respect Go integer widths, overflow and short-circuiting.
+Skip unknown effects. If only scheduling is controllable, use the missing
+comparison as a goal for siblings and measure which schedules change it.
+Current block coverage alone cannot recover these values.
+
+### A second target from recorded executions
+
+Across the twelve Tube trace fixtures in
+`modelcheck/tube/trace/fixtures/44d0b71d`, only **one of 1,592**
+`HandleAppendEntriesAck` events had `msg.rejected` set. In
+`compaction_snapshot.ndjson.gz` line 197 the common index was 1, the
+leader's compacted index was 8 and it sent a snapshot. This count
+describes a hand-selected suite. Production frequency is unknown.
+
+Tube's `modelcheck/tube.ivy` models the verified common prefix in
+`receive_append_entries` and `receive_ack`. The Go handler also checks
+`NeedSnapshotGap` and `SuppliedLeaderLastTerm`. Neither field appears in
+that archived ACK. Add them to a fresh observation and look for a
+rejection where the follower can catch up by appending, then vary the
+ordering of compaction, disconnection and reconnection to cross the
+snapshot boundary. Check the evidence used to advance `MatchIndex`
+and the resulting committed prefix. Never infer those missing fields
+from a rejection bit. Recreate the scenario in a fresh in-memory
+simulation. The fixture contains observations only.
+
+### Connect formal targets to Ogilvie
+
+1. **Generate a small set of goals offline first.** Work backwards
+   from an observable difference to intermediate predicates. For the
+   session example, track the local reply, its survival across the
+   election, the matching logged retry and the clock interval. Compile
+   these into `State` for reply origin, `Sometimes` for the matching
+   retry and `Maximize` for the number of consecutive stages achieved
+   for one session and serial. Reserve `Always` for actual obligations at a
+   consistent applied prefix. Existing [automatic promotion](#automatic-checkpoint-placement)
+   can act on milestones without hand-placed `Boundary` calls.
+2. **Plan short continuations only where needed.** An optional G3 process
+   outside the fork tree gets immutable observations and available
+   choices. Solve from a concrete prefix with incremental constraints,
+   preferring few interventions and wide timing margins. Cache suggestions
+   by model version, observed state and available controls. Keep workers
+   exploring while a query runs. The [live prefix](src/testing/explore/live_linux.go)
+   currently publishes a bounded early window. Acting on later semantic
+   milestones during a long trial would need additional publication points.
+3. **Try the next action and observe it.** Squeeze a runnable goroutine,
+   change a ready select or tied timer, or use an existing
+   [fault choice](src/testing/explore/choices_linux.go). Scheduling cannot
+   invent a retry, partition or arbitrary clock advance. Expose those
+   operations in the workload when needed. Fork only from a real,
+   replay-checked ancestor. If the requested event fails to occur, try
+   another implementation of the action or revise the model.
+4. **Learn from executions.** Rank checkpoint and action pairs by
+   observed progress per CPU-second including solver and replay costs.
+   Preserve capacity for unguided exploration. A satisfiable formula is
+   a proposal. An unsatisfiable bounded query rules out only that model
+   and bound. Unknown results or missing controls fall back to ordinary
+   search. Confirm failures by concrete replay without needing the solver.
+
+### Decide whether this pays for itself
+
+Start with Tube's old and fixed session rules as positive and negative
+controls. Use the existing regression to check the oracle, then vary
+handoff, retry and write timing in a workload that does not prescribe
+the solution. Compare ordinary `auto`, generated predicates alone,
+predicates plus solver plans, and plans with interpolation on failed
+attempts. Give each the same controls, held-out seeds, cores and total
+CPU budget. Count solver work, including offline generation, separately
+so its amortization is visible.
+
+Measure how often a proposed next event actually occurs, time to each
+milestone, unique replayable failures, time to first failure including
+runs that exhaust the budget, and replay divergence. Hold the ACK case
+out of tuning. If predicates alone do as well, ship those first. If the
+main loss is unrealizable actions, improve the adapter before expanding
+the model. Keep ordinary tests usable with no model, flags or solver.
 
 ---
 

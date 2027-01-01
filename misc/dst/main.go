@@ -34,7 +34,10 @@ Select tests or run a finite search
   dst -bin package.test -trials 100 campaign
 
 Findings are saved in pont-bugs
-  dst list
+  dst list          Group by failure signature, setup and executable
+  dst list ID       Print the IDs in one group as JSON
+  dst -ids list     Print all IDs as JSON
+  dst inspect ID
   dst -bin package.test replay ID`
 
 func run() (err error) {
@@ -62,7 +65,7 @@ func run() (err error) {
 	flag.Int64Var(&options.checkpointKiB, "checkpoint-kib", 0, "total retained checkpoint budget per test in KiB (default automatic, zero disables retention)")
 	flag.DurationVar(&options.wall, "wall", 0, "run one pass with a soft time limit per test, checked between rounds")
 	flag.StringVar(&options.report, "report", "", "campaign JSON report path (default "+defaultReport+")")
-	flag.BoolVar(&options.ids, "ids", false, "print one JSON array of finding IDs per pass on stdout, status on stderr")
+	flag.BoolVar(&options.ids, "ids", false, "print finding IDs as JSON (list or each campaign pass), status on stderr")
 	flag.Parse()
 	set := make(map[string]bool)
 	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
@@ -80,12 +83,15 @@ func run() (err error) {
 	if len(args) == 1 && args[0] == "help" {
 		flag.CommandLine.SetOutput(os.Stdout)
 		fmt.Println(usage)
-		fmt.Println("\nCommands\n  campaign | record FILE | replay ID_OR_FILE | reduce ID_OR_FILE\n  list | save FILE | inspect ID | export ID FILE | archive ID FILE\n\nOptional settings")
+		fmt.Println("\nCommands\n  campaign | record FILE | replay ID_OR_FILE | reduce ID_OR_FILE\n  list [ID] | save FILE | inspect ID | export ID FILE | archive ID FILE\n\nOptional settings")
 		flag.PrintDefaults()
 		return nil
 	}
 	if len(args) == 0 {
 		return errors.New("usage: dst -bin package.test campaign (use dst help for all commands)")
+	}
+	if options.ids && args[0] != "campaign" && args[0] != "list" {
+		return errors.New("-ids requires campaign or list")
 	}
 	if !set["trials"] {
 		*budget = 64 // reduction budget, also required by the control protocol
@@ -111,6 +117,9 @@ func run() (err error) {
 	}
 	s, err := bugs.Open(*db)
 	if err != nil {
+		if errors.Is(err, syscall.EAGAIN) {
+			return fmt.Errorf("cannot open %q (another process may hold the YogaDB lock): %w", *db, err)
+		}
 		return err
 	}
 	defer func() { err = errors.Join(err, s.Close()) }()
@@ -120,11 +129,15 @@ func run() (err error) {
 	case (args[0] == "record" || args[0] == "replay" || args[0] == "reduce") && len(args) == 2:
 		return options.runWorkload(s, args[0], *binary, *runPattern, args[1], *seed, *budget, *timeout)
 	case args[0] == "list" && len(args) == 1:
-		ids, err := s.IDs()
-		if err != nil {
-			return err
+		if options.ids {
+			return listIDs(os.Stdout, s, "")
 		}
-		return json.NewEncoder(os.Stdout).Encode(ids)
+		return listFindings(os.Stdout, s)
+	case args[0] == "list" && len(args) == 2:
+		if args[1] == "" {
+			return errors.New("supply a finding ID to list its group")
+		}
+		return listIDs(os.Stdout, s, args[1])
 	case args[0] == "save" && len(args) == 2:
 		b, err := explore.ReadFinding(args[1])
 		if err != nil {

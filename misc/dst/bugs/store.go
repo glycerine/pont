@@ -104,15 +104,49 @@ func (s *Store) Get(id string) (Record, error) {
 	if err != nil {
 		return r, err
 	}
+	err = r.decode(b)
+	return r, err
+}
+
+func (r *Record) decode(b []byte) error {
 	tail, err := r.UnmarshalMsg(b)
 	if err != nil {
-		return r, err
+		return err
 	}
 	if len(tail) != 0 || r.Schema != 1 {
-		return r, errors.New("bugs: invalid Greenpack schema")
+		return errors.New("bugs: invalid Greenpack schema")
 	}
-	return r, nil
+	return nil
 }
+
+// WalkMetadata visits verified records in ID order without expanding replay
+// traces. The visitor receives a copy with Archive omitted. Reuse one archive
+// buffer even when the corpus contains thousands of large findings.
+func (s *Store) WalkMetadata(visit func(id string, r Record)) error {
+	return s.s.View(func(tx *yogadb.ReadOnlyTx) error {
+		it := tx.NewIter()
+		defer it.Close()
+		var scratch []byte
+		for it.Seek(prefix); it.Valid() && strings.HasPrefix(it.Key(), prefix); it.Next() {
+			id := strings.Clone(it.Key()[len(prefix):])
+			data, _, _, err := it.FetchV()
+			if err != nil {
+				return fmt.Errorf("bugs: read %s: %w", id, err)
+			}
+			if idOf(data) != id {
+				return fmt.Errorf("bugs: corrupt Greenpack record %s", id)
+			}
+			r := Record{Archive: scratch}
+			if err := r.decode(data); err != nil {
+				return fmt.Errorf("bugs: decode %s: %w", id, err)
+			}
+			scratch, r.Archive = r.Archive[:0], nil
+			visit(id, r)
+		}
+		return nil
+	})
+}
+
 func (s *Store) IDs() ([]string, error) {
 	ids := []string{}
 	err := s.s.View(func(tx *yogadb.ReadOnlyTx) error {

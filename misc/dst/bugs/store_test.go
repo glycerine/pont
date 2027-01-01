@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"math/rand"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"testing/explore"
 )
@@ -107,6 +109,24 @@ func TestReopen(t *testing.T) {
 	}
 	if _, err := s.Save(artifact[:len(artifact)-1], ""); err == nil {
 		t.Fatal("accepted truncated archive")
+	}
+	var seen []string
+	err = s.WalkMetadata(func(key string, r Record) {
+		seen = append(seen, key)
+		if r.Archive != nil || r.Seed != a.Seed || r.Setup != a.Setup || r.Signature != a.Result.Signature() ||
+			r.Executable != got.Executable || (key == child && r.Parent != id) || (key == id && r.Parent != "") {
+			t.Errorf("wrong metadata for %s", key)
+		}
+	})
+	if err != nil || !slices.Equal(seen, ids) {
+		t.Fatalf("metadata scan returned %v, want %v, error %v", seen, ids, err)
+	}
+	after[len(after)-1] ^= 1
+	if _, err := s.s.Put(prefix+id, after, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WalkMetadata(func(string, Record) {}); err == nil || !strings.Contains(err.Error(), id) {
+		t.Fatalf("expected corruption error identifying %s, got %v", id, err)
 	}
 	t.Logf("retrieved %d unchanged Greenpack bytes, ID %s", len(after), id)
 }

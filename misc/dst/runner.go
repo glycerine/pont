@@ -111,8 +111,8 @@ func (options campaignOptions) runWorkload(s *bugs.Store, op, binary, pattern, i
 	if options.checkpointKiB < 0 || options.wall < 0 || timeout > 0 && options.wall >= timeout {
 		return errors.New("checkpoint budget and wall duration must be nonnegative, with -wall below any positive -timeout")
 	}
-	if op != "campaign" && (options.fresh || options.fanout != 0 || options.report != "" || options.ids || options.wall != 0 || options.checkpointKiB != 0 || options.policy != "" && options.policy != "fifo") {
-		return errors.New("-fresh, -fanout, -policy, -checkpoint-kib, -wall, -report and -ids apply to campaigns only")
+	if op != "campaign" && (options.fresh || options.fanout != 0 || options.report != "" || options.wall != 0 || options.checkpointKiB != 0 || options.policy != "" && options.policy != "fifo") {
+		return errors.New("-fresh, -fanout, -policy, -checkpoint-kib, -wall and -report apply to campaigns only")
 	}
 	// Send an explicit default. Older test executables would otherwise
 	// silently select FIFO or mixed when given an empty policy.

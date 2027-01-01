@@ -36,7 +36,8 @@ dst -bin tube.test campaign
 
 This searches all tests until you press **Ctrl-C**. The runner uses
 available CPUs, tries alternative schedules, learns from completed
-searches and saves failures in `pont-bugs`. Use `dst list` after stopping.
+searches and saves failures in `pont-bugs`. After stopping, use `dst list` to
+[see the most frequent failures first](#2-replay-reduce-and-retrieve-the-evidence).
 Run `dst -h` for the short version or `dst help` for every option.
 
 **You can start with an ordinary Go test.** Ogilvie's `go test -c` adds
@@ -527,12 +528,27 @@ hint because it creates a stale refresh that could still be discarded.
 
 ## 2. Replay, reduce and retrieve the evidence
 
-Use the same shell as above. Pick one ID, inspect its metadata, then run
-the exact workload again.
+Run `dst list` after the campaign releases the YogaDB lock. It groups
+saved findings by failure signature, test or explicit setup identifier,
+and exact executable. The largest group comes first. Each group shows
+its count and one example ID from the lowest seed in the group.
+You can inspect the example without the test executable.
+
+**A group is a starting point for diagnosis.** For an assertion failure,
+the signature lists the failed names in order, including repetitions.
+For a crash such as `exit:512@50b97`, `512` is the raw Linux wait status
+(exit code 2) and `50b97` is the hexadecimal panic site offset in that
+build. A shared panic helper can hide several causes under one signature.
+One bug can also fail at several sites. Replay an example to see the
+failure and stack trace.
+
+Use the same shell as above. This example picks an ID from the campaign,
+lists all IDs in its group, then inspects and replays that finding.
 
 ```bash
 "$p" -db "$db" list
 id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[-1])' "$work/ids.json")
+"$p" -db "$db" list "$id" > "$work/group.json"
 "$p" -db "$db" inspect "$id"
 "$p" "${cache[@]}" replay "$id"
 "$p" "${cache[@]}" -trials 64 reduce "$id" > "$work/reduced.json"
@@ -540,6 +556,11 @@ small=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0])' "$w
 "$p" -db "$db" inspect "$small"
 "$p" "${cache[@]}" replay "$small"
 ```
+
+`dst list ID` accepts any member of a group and returns a JSON array
+including that ID. For scripts that need every ID in the database,
+use `dst -ids list` to get the original flat JSON array. Grouping only
+changes the display. Each stored record remains available for export.
 
 A successful replay of a bug means the failure **recurred as recorded**.
 The runner can print `PASS` and `[]` because replay verified the finding
@@ -1335,7 +1356,7 @@ include examples where good hints helped and misleading hints hurt.
 | `-timeout` | Off | Optional hard deadline per test in each pass, including setup and cleanup. Zero disables it |
 | `-checkpoint-kib` | automatic | Total private dirty KiB for retained checkpoints per test. Zero disables promotion |
 | `-report` | `dst.out.json` | Latest pass report, including its finding IDs |
-| `-ids` | Off | Print a JSON array of finding IDs per pass on stdout and status on stderr |
+| `-ids` | Off | With `campaign`, print one JSON array of finding IDs per pass on stdout and status on stderr. With `list`, print all saved IDs as a JSON array. |
 | `-db` | `pont-bugs` | Local YogaDB corpus directory |
 
 Inside the test, use `FreezeWith` to set worker limits.
@@ -1629,7 +1650,8 @@ unique failure signatures within each completed test, then adds those
 counts across tests. Three schedules that violate the same assertion in
 one test can produce three findings and one distinct failure. A test that
 times out can still leave saved findings even if it never published its
-statistics. [Replay a finding](#2-replay-reduce-and-retrieve-the-evidence)
+statistics. Use `dst list` to group findings across the entire database,
+then [replay a finding](#2-replay-reduce-and-retrieve-the-evidence)
 with the original test executable to verify it.
 
 ### How much did the search cover?
