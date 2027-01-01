@@ -26,7 +26,15 @@ hunt for bugs that depend on rare goroutine schedules.
 
 The [bug-finding guide](DST_USER_GUIDE.md) shows how to use `dst` 
 for schedule exploration, learning policies and replay on
-Linux/amd64 and Linux/arm64.
+Linux/amd64 and Linux/arm64. Test binaries built with ogilvie automatically
+have coverage information. Hence something like this suffices:
+
+~~~
+go test -c -tags=synctest
+dst -bin tube.test campaign
+~~~
+
+By default campaigns run on all cpus until they are ctrl-c killed.
 
 See [fork exploration](DST.md) for the design and tactics used to 
 get reproducbility. The garbage collection strategy in particular needed
