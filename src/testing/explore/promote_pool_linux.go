@@ -50,7 +50,7 @@ func mapBank(size int, retain bool) ([]byte, int, error) {
 			return nil, -1, err
 		}
 	}
-	mem, err := syscall.Mmap(fd, 0, size, syscall.PROT_READ|syscall.PROT_WRITE, flags)
+	mem, err := syscall.Mmap(fd, 0, size, syscall.PROT_READ|syscall.PROT_WRITE, flags|syscall.MAP_NORESERVE)
 	if err != nil && fd >= 0 {
 		syscall.Close(fd)
 		fd = -1
@@ -67,7 +67,7 @@ func (p *supervisor) mailbox(c *Checkpoint, index int) (*mailbox, syscall.Errno)
 		return c.slot(index), 0
 	}
 	_, _, e := syscall.RawSyscall6(syscall.SYS_MMAP, uintptr(unsafe.Pointer(c.box)), uintptr(c.stride),
-		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_FIXED|syscall.MAP_SHARED, uintptr(c.bank), uintptr(index*c.stride))
+		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_FIXED|syscall.MAP_SHARED|syscall.MAP_NORESERVE, uintptr(c.bank), uintptr(index*c.stride))
 	return c.box, e
 }
 

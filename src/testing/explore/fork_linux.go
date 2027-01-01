@@ -89,8 +89,20 @@ type mailbox struct {
 	status                 int32
 	errno                  uintptr
 	used, size             int
-	trace                  [branch.TraceWords]uint64
 	data                   [256 << 10]byte
+}
+
+// Each Linux mapping slot ends with a sparse trace reservation. Derive
+// its address from the current mailbox so MAP_FIXED promotion, fork
+// inheritance and unmapping always cover both regions together. Never
+// store controller addresses in a shared slot.
+func (b *mailbox) trace() []uint64 {
+	return unsafe.Slice((*uint64)(unsafe.Add(unsafe.Pointer(b), unsafe.Sizeof(*b))), branch.TraceWords)
+}
+
+func slotStride() int {
+	mask := os.Getpagesize() - 1
+	return (int(unsafe.Sizeof(mailbox{})) + branch.TraceWords*8 + mask) &^ mask
 }
 
 // Checkpoint is a frozen process. Use serially and always call Close.
@@ -145,8 +157,7 @@ func freeze(l Limits, growth uint64, fn func()) (*Checkpoint, error) {
 	if err := checkResources(); err != nil {
 		return nil, err
 	}
-	mask := os.Getpagesize() - 1
-	stride := (int(unsafe.Sizeof(mailbox{})) + mask) &^ mask
+	stride := slotStride()
 	size := stride
 	if workers > 1 {
 		size *= 2 * workers
@@ -312,7 +323,7 @@ func execute(fd int, b *mailbox, fn func()) {
 	// Register once outside park. A recursive reference there would add
 	// a compiler poll to resumed executions and shift the worker quantum.
 	branch.Reached = reached
-	schedule(b.trace[:], &b.used, b.plan[:b.n], 0, &b.choices)
+	schedule(b.trace(), &b.used, b.plan[:b.n], 0, &b.choices)
 	armWatch(b)
 	fn()
 	branch.Watch = nil
@@ -372,7 +383,7 @@ func park(b *mailbox) {
 	} else if !sendByte(worker.fd, acknowledged) || !awaitWorker(worker.fd, b) {
 		syscall.Exit(0)
 	}
-	schedule(b.trace[:], &b.used, b.plan[:b.n], b.position, &b.choices)
+	schedule(b.trace(), &b.used, b.plan[:b.n], b.position, &b.choices)
 	armWatch(b)
 }
 
@@ -488,15 +499,8 @@ func (c *Checkpoint) prepareRun(b *mailbox, plan []Action, overrides []Override,
 		}
 		b.used, b.position = p.words, p.position
 		x.Used, x.Count = p.choiceWords, p.contests
-		if rp.Enabled {
-			prefix, err := encodeStream(Result{Trace: b.trace[:p.words], Choices: decodeChoices(x)}, nil)
-			if err != nil {
-				return err
-			}
-			if rp.Size < len(prefix) || !slices.Equal(prefix, rp.Words[:len(prefix)]) {
-				return errors.New("explore: replay differs before promoted boundary")
-			}
-			rp.Index, rp.Offset = p.position+p.contests, len(prefix)
+		if rp.Enabled && b.checkRecorded() != nil {
+			return errors.New("explore: replay differs before promoted boundary")
 		}
 		suffix = plan[len(p.plan):]
 	}
@@ -516,9 +520,9 @@ func (b *mailbox) result(plan []Action, overrides []Override, promote int) (Resu
 	}
 	switch {
 	case b.used < 0:
-		return r, errors.New("explore: scheduler trace buffer exhausted")
+		return r, fmt.Errorf("explore: scheduler trace buffer exhausted at word %d of %d", ^b.used, branch.TraceWords)
 	case x.Used < 0:
-		return r, errors.New("explore: choice buffer exhausted")
+		return r, fmt.Errorf("explore: choice buffer exhausted after %d choices at word %d of %d", x.Count, ^x.Used, branch.ChoiceWords)
 	case b.size < 0:
 		return r, errors.New("explore: worker report buffer exhausted")
 	}
@@ -549,7 +553,7 @@ func (b *mailbox) result(plan []Action, overrides []Override, promote int) (Resu
 	r.Status = syscall.WaitStatus(b.status)
 	r.TimedOut = b.timeout
 	r.MinorFaults, r.PeakKiB = b.faults, b.rss
-	r.Trace = slices.Clone(b.trace[:b.used])
+	r.Trace = slices.Clone(b.trace()[:b.used])
 	return r, nil
 }
 

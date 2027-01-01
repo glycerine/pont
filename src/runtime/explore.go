@@ -213,7 +213,7 @@ func exploreRunq(pp *p, h, t uint32) {
 		return
 	}
 	if len(e.log)-*e.used < n+2 {
-		*e.used = -1
+		*e.used = ^*e.used // preserve the offset of the first record that did not fit
 		return
 	}
 	record := e.log[*e.used : *e.used+n+2]

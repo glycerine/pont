@@ -44,12 +44,22 @@ record_replay_probe() {
  # Reproducing a crash or a truncated timeout is valid replay, but it
  # cannot qualify a probe that should run through its final assertions.
  python3 - "$archive" "$test_name" "$seed" <<'PYTHON'
-import gzip, json, sys
+import gzip, json, struct, sys
 path, name, seed = sys.argv[1:]
 with open(path, "rb") as f:
-    if f.readline() != b"PONT2\n":
+    header = f.readline()
+    if header not in (b"PONT2\n", b"PONT3\n"):
         raise SystemExit(f"unexpected archive format in {path}")
-    archive = json.loads(gzip.decompress(f.read()))
+    with gzip.GzipFile(fileobj=f) as data:
+        if header == b"PONT3\n":
+            words, choices = struct.unpack("<QQ", data.read(16))
+            data.seek(words * 8, 1)
+            for _ in range(choices):
+                count = struct.unpack("<6Q", data.read(48))[-1]
+                data.seek(count * 8, 1)
+        archive = json.load(data)
+        if header == b"PONT3\n":
+            archive["Result"]["Trace"] = words
 r = archive["Result"]
 failures = [e["Name"] for e in r["Events"] or [] if e["Kind"] == "failure"]
 if (archive["Test"] != name or archive["Seed"] != int(seed) or

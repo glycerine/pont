@@ -42,7 +42,7 @@ func (b *mailbox) markPrefix() {
 	if len(events) != 0 {
 		schedule(nil, nil, nil, 0, nil)
 		f.size = prefixObservations(f.observations[:], events)
-		schedule(b.trace[:], &b.used, nil, b.watch.site.Position, &b.choices)
+		schedule(b.trace(), &b.used, nil, b.watch.site.Position, &b.choices)
 	}
 	f.next.Decisions = b.watch.site.Position + b.choices.Count + 256
 	f.next.Yields = b.choices.ComputeYields + 128
@@ -141,7 +141,7 @@ func (c *Checkpoint) finishLead() error {
 // The prefix includes complete records only and will never be overwritten.
 func (b *mailbox) earlyPlans(g *stages, s *quantumSearch, capacity int, stream bool) []campaignTrial {
 	f, w := &b.front, &b.watch
-	r := Result{Trace: b.trace[:f.words:f.words], Choices: unpackChoices(b.choices.Words[:f.choiceWords:f.choiceWords])}
+	r := Result{Trace: b.trace()[:f.words:f.words], Choices: unpackChoices(b.choices.Words[:f.choiceWords:f.choiceWords])}
 	p := pricedBoundary{-1, w.site.Position, w.sample.contests, w.sample.ns}
 	q := campaignTrial{parent: -1}
 	plans := q.extendAfter(nil, 0, r, capacity, g.stats.Fanout, g.stats.MaxSqueeze, &p)

@@ -279,7 +279,7 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 	}
 	if !b.parked || p.auto != nil && !p.auto.matches(b.watch) || b.used != len(p.trace) || x.Used != len(p.choices) || x.Invalid || x.Applied != x.N ||
 		x.Count != p.contests || !slices.Equal(expected, b.data[:b.size]) ||
-		!slices.Equal(p.trace, b.trace[:b.used]) || !slices.Equal(p.choices, x.Words[:x.Used]) {
+		!slices.Equal(p.trace, b.trace()[:b.used]) || !slices.Equal(p.choices, x.Words[:x.Used]) {
 		return errors.New("explore: cooperative promotion prefix diverged")
 	}
 	for i, want := range p.costs {
@@ -334,7 +334,7 @@ func (p *stage) restore(b *mailbox) {
 	b.poolIndex = p.slot
 	b.prefixNS = p.ns
 	b.position = p.position
-	b.used = copy(b.trace[:], p.trace)
+	b.used = copy(b.trace(), p.trace)
 	b.choices.Used = copy(b.choices.Words[:], p.choices)
 	b.choices.Count, b.choices.Applied = p.contests, len(p.trial.overrides)
 	b.n = copy(b.plan[:], b.plan[len(p.trial.plan):b.n])

@@ -50,7 +50,7 @@ type spoolEntry struct {
 
 func (s *traceSpool) append(a Archive) ([]byte, error) {
 	// Small findings need no extra file or second compression pass.
-	if len(a.Result.Trace)+len(a.Result.Choices)*8+len(a.Result.Blocks) < 512 {
+	if a.Result.large() || len(a.Result.Trace)+len(a.Result.Choices)*8+len(a.Result.Blocks) < 512 {
 		return a.MarshalBinary()
 	}
 	if err := a.prepare(); err != nil {
@@ -69,7 +69,7 @@ func (s *traceSpool) append(a Archive) ([]byte, error) {
 	}
 	// Leave room for the extra framing and for restoring absolute IDs.
 	if len(raw)+len(r.Blocks)*20+1024 > archiveLimit {
-		return a.compress()
+		return a.compress(false)
 	}
 	if s.index == nil {
 		s.index = make(map[[32]byte]chunkRef)
@@ -170,5 +170,6 @@ func ReadFinding(path string) ([]byte, error) {
 	for i := 1; i < len(r.Blocks); i++ {
 		r.Blocks[i] += r.Blocks[i-1]
 	}
-	return entry.Meta.compress()
+	// PONT-SPOOL1 always reconstructs the original PONT2 bytes.
+	return entry.Meta.compress(false)
 }

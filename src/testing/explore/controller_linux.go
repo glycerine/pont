@@ -368,6 +368,8 @@ func (c *Checkpoint) runCampaign(seed uint64, budget int, write func(string, Res
 		if err != nil {
 			return err
 		}
+		stats.PeakTraceWords = max(stats.PeakTraceWords, len(r.Trace))
+		stats.PeakChoiceWords = max(stats.PeakChoiceWords, c.slot(item.slot).choices.Used)
 		stats.recordSqueezes(q.plan, r.Trace, &current.stats)
 		depth := len(q.plan) + len(q.overrides)
 		if depth > 1 {

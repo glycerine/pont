@@ -867,13 +867,14 @@ The campaign combines squeezes, immediate select alternatives, timer
 ties and simulated faults. Squeezes default to one contested decision.
 Use [`-max-squeeze`](#measuring-squeezes) for longer delays. Completed findings go into
 individual spool files as they occur. Small findings are complete
-archives. Large findings can share 32 KiB chunks of a common prefix
+archives. Medium-size findings can share 32 KiB chunks of a common prefix
 in the append-only `trace.chunks` file. Each chunk is compressed
 independently. Coverage uses differences between sparse block IDs.
 The writer indexes up to 65,536 chunks and publishes a manifest by
 rename after closing the chunks. The reader verifies the reassembled
 digest and restores the standalone PONT2 archive before Greenpack
-encoding. The runner imports completed files when the workload exits,
+encoding. Above 524,288 total trace and choice words the writer emits a
+standalone PONT3 recording. The runner imports completed files when the workload exits,
 including on failure, and retains the spool on error. Preserve the
 directory together for `dst save FILE` recovery.
 Use `record FILE` and `replay FILE` for successful branches as well.
@@ -1027,17 +1028,21 @@ Stopped and pending-modification entries are excluded.
 
 Replay compares contest kind, site, actor, schedule position, ordered
 candidates and pick as well as the existing trace and observations.
-The worker has a separate 1,048,576-word choice buffer. A promoted prefix
-keeps its choice records. SearchTree currently mutates squeezes only.
+Each worker has a demand-paged Linux mapping with 512 MiB for scheduling decisions,
+64 MiB for choices and 704 MiB for replay. The controller reserves one or two slots
+per worker depending on the batch protocol. A simulation inherits one slot.
+A promoted prefix keeps its choice records. SearchTree currently mutates squeezes only.
 Minimize tries removing overrides and reducing squeezes while preserving
 the failure signature.
 
 `explore.Archive{Seed: seed, Setup: fixtureID, Result: r}.MarshalBinary()`
-writes versioned, compressed JSON. Load it with `UnmarshalBinary`,
+writes a versioned archive. Load it with `UnmarshalBinary`,
 check the setup ID, seed the same executable and reconstruct the root
-before calling Replay. The decoder limits uncompressed data to 16 MiB.
-Save only trusted local artifacts. The format does not bind an executable
-or contain a memory image. For the 64-round fixture, 8,450 bytes of JSON
+before calling Replay. Small recordings use gzip-compressed JSON (PONT2).
+Long recordings use PONT3, with binary scheduling decisions and choices followed
+by JSON metadata inside gzip. The decoder bounds the binary sections by worker
+capacity and the JSON payload by 16 MiB.
+Save only trusted local artifacts. The archive records the executable digest. For the 64-round fixture, 8,450 bytes of JSON
 compressed to about 920 bytes. The live campaign still holds full traces.
 
 Inside the checkpoint bubble, actors use bubble creation order with a
@@ -1329,9 +1334,9 @@ conditions. Inherited descriptors share kernel state. The supervisor enforces
 worker deadlines only when `FreezeWith` sets a positive `Limits.Timeout`.
 Abnormal exits retain wait status
 and completed trace records, but may lose events. The mailbox holds
-1,048,576 scheduler words and 256 KiB of JSON in addition to the choice
-buffer. These demand-paged arrays accommodate longer traces from whole
-tests. Two Tube partition baselines used 184,521 and 126,858 scheduler
+67,108,864 scheduler words, 8,388,608 choice words and 256 KiB of JSON.
+A four-worker run of Tube Test102 at seed 85 reached 2,018,583 scheduler
+words and resumed three trials from one promoted checkpoint. Two Tube partition baselines used 184,521 and 126,858 scheduler
 words and both replayed. Overflow identifies the exhausted buffer.
 Automatic workers get up to 16 GiB of virtual address growth because
 setup may open several 1 GiB read-only file mappings. Explicit checkpoints

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -221,9 +222,9 @@ func TestOverflowRecovery(t *testing.T) {
 				}
 				switch kind {
 				case "trace":
-					for range len(worker.box.trace)/4 + 1 {
-						reordered()
-					}
+					// Force the next contest across the end without dirtying 512 MiB.
+					worker.box.used = len(worker.box.trace()) - 1
+					reordered()
 				case "choices":
 					a, b := make(chan int, 1), make(chan int, 1)
 					for range len(worker.box.choices.Words)/8 + 1 {
@@ -243,7 +244,7 @@ func TestOverflowRecovery(t *testing.T) {
 			}
 			defer c.Close()
 			want := map[string]string{"trace": "scheduler trace", "choices": "choice", "events": "worker report"}
-			if _, err = c.Run(Action{0, 1}); err == nil || err.Error() != "explore: "+want[kind]+" buffer exhausted" {
+			if _, err = c.Run(Action{0, 1}); err == nil || !strings.HasPrefix(err.Error(), "explore: "+want[kind]+" buffer exhausted") {
 				t.Fatalf("overflow result: %v", err)
 			}
 			r, err := c.RunPlan(nil)

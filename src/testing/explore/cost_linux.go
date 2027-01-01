@@ -28,6 +28,7 @@ type campaignTrial struct {
 }
 
 type costStats struct {
+	PeakTraceWords, PeakChoiceWords                                         int
 	ParentsPreserved                                                        int
 	CheckpointBudgetKiB, PeakRetainedKiB                                    int64
 	PeakRetained, ProcessEvictions                                          int

@@ -7,11 +7,11 @@
 package branch
 
 const (
-	// Long whole-test simulations can include minutes of virtual time.
-	// These arrays live in a demand-paged shared mapping. Each scheduler
-	// record has at least four words and needs one extra replay tag.
-	TraceWords  = 1 << 20
-	ChoiceWords = 1 << 20
+	// Linux reserves these ranges outside the Go heap. Pages become
+	// resident on access. Each scheduler record needs at least four
+	// words and one additional tag during replay.
+	TraceWords  = 1 << 26 // 512 MiB
+	ChoiceWords = 1 << 23 // 64 MiB
 	ReplayWords = TraceWords + TraceWords/4 + ChoiceWords
 
 	DefaultQuantum = 65536 // compiler polls per scheduler dispatch
@@ -41,8 +41,11 @@ type Buffer struct {
 
 // Reserve scratch space without publishing an incomplete record on exit.
 func (b *Buffer) Reserve(n int) []uint64 {
-	if b.Used < 0 || len(b.Words)-b.Used < Header+n {
-		b.Used = -1
+	if b.Used < 0 {
+		return nil
+	}
+	if len(b.Words)-b.Used < Header+n {
+		b.Used = ^b.Used
 		return nil
 	}
 	return b.Words[b.Used+Header : b.Used+Header+n]

@@ -66,7 +66,8 @@ func (l *Limits) check(growth uint64, workers int) error {
 	if err != nil {
 		return err
 	}
-	used := pages * uint64(os.Getpagesize())
+	// Each simulation inherits one slot. Reserve it in addition to heap growth.
+	used := pages * uint64(os.Getpagesize()) + uint64(slotStride())
 	if l.AddressSpace == 0 {
 		l.AddressSpace = used + growth
 	}

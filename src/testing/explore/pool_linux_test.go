@@ -47,9 +47,8 @@ func checkWorkerSlot() {
 	if err != nil {
 		syscall.Exit(92)
 	}
-	mask := uintptr(os.Getpagesize() - 1)
 	start := uintptr(unsafe.Pointer(worker.box))
-	end := start + ((unsafe.Sizeof(mailbox{}) + mask) &^ mask)
+	end := start + uintptr(slotStride())
 	if strings.Count(string(data), " rw-s ") != 1 || !strings.Contains(string(data), fmt.Sprintf("%x-%x rw-s ", start, end)) {
 		syscall.Exit(93)
 	}

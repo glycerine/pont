@@ -10,12 +10,15 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"internal/runtime/branch"
 	"io"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 )
 
@@ -33,6 +36,7 @@ type Archive struct {
 }
 
 const archiveHeader = "PONT2\n"
+const longHeader = "PONT3\n"
 const archiveLimit = 16 << 20
 
 // MarshalBinary compresses repeated candidate lists and observations.
@@ -40,7 +44,7 @@ func (a Archive) MarshalBinary() ([]byte, error) {
 	if err := a.prepare(); err != nil {
 		return nil, err
 	}
-	return a.compress()
+	return a.compress(a.Result.large())
 }
 
 func (a *Archive) prepare() error {
@@ -57,7 +61,25 @@ func (a *Archive) prepare() error {
 	return a.Validate(a.Seed, a.Setup)
 }
 
-func (a Archive) compress() ([]byte, error) {
+// Keep the original format for short recordings. Switch before converting
+// a potentially huge trace to decimal JSON. Include candidate widths.
+func (r *Result) large() bool {
+	n := len(r.Trace)
+	for _, c := range r.Choices {
+		n += branch.Header + len(c.Candidates)
+	}
+	return n > 1<<19
+}
+
+func (a Archive) compress(long bool) ([]byte, error) {
+	header := archiveHeader
+	var trace []uint64
+	var choices []Choice
+	if long {
+		header = longHeader
+		trace, choices = a.Result.Trace, a.Result.Choices
+		a.Result.Trace, a.Result.Choices = trace[:0], choices[:0]
+	}
 	data, err := json.Marshal(a)
 	if err != nil {
 		return nil, err
@@ -66,8 +88,13 @@ func (a Archive) compress() ([]byte, error) {
 		return nil, errors.New("explore: oversized archive")
 	}
 	var b bytes.Buffer
-	b.WriteString(archiveHeader)
+	b.WriteString(header)
 	z := gzip.NewWriter(&b)
+	if header == longHeader {
+		if err := writeDecisions(z, trace, choices); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := z.Write(data); err != nil {
 		return nil, err
 	}
@@ -93,15 +120,27 @@ func (a *Archive) UnmarshalBinary(b []byte) error {
 // Inspect decodes an artifact from another executable for offline indexing.
 // It never authorizes replay. Validate against the workload before execution.
 func (a *Archive) Inspect(b []byte) error {
-	data, ok := bytes.CutPrefix(b, []byte(archiveHeader))
-	if !ok {
-		return errors.New("explore: unknown archive version")
+	data, long := bytes.CutPrefix(b, []byte(longHeader))
+	if !long {
+		var ok bool
+		data, ok = bytes.CutPrefix(b, []byte(archiveHeader))
+		if !ok {
+			return errors.New("explore: unknown archive version")
+		}
 	}
 	z, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
 	defer z.Close()
+	var trace []uint64
+	var choices []Choice
+	if long {
+		trace, choices, err = readDecisions(z)
+		if err != nil {
+			return err
+		}
+	}
 	raw, err := io.ReadAll(io.LimitReader(z, archiveLimit+1))
 	if err != nil {
 		return err
@@ -112,6 +151,17 @@ func (a *Archive) Inspect(b []byte) error {
 	var decoded Archive
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return err
+	}
+	if long {
+		if len(decoded.Result.Trace) != 0 || len(decoded.Result.Choices) != 0 {
+			return errors.New("explore: duplicate archive decisions")
+		}
+		if len(trace) > 0 {
+			decoded.Result.Trace = trace
+		}
+		if len(choices) > 0 {
+			decoded.Result.Choices = choices
+		}
 	}
 	if decoded.Version != 2 || decoded.Executable == "" || decoded.Setup == "" || decoded.digest() != decoded.SetupHash {
 		return errors.New("explore: malformed archive metadata")
@@ -182,4 +232,67 @@ func (a Archive) Validate(seed uint64, setup string) error {
 	}
 	_, err = encodeStream(a.Result, nil)
 	return err
+}
+
+// PONT3 carries counts, trace words and choice records in little-endian
+// order inside the gzip stream, followed by the ordinary PONT2 metadata.
+// Bound binary.Read/Write scratch space even for very long schedules.
+func writeDecisions(w io.Writer, trace []uint64, choices []Choice) error {
+	order := binary.LittleEndian
+	if err := binary.Write(w, order, []uint64{uint64(len(trace)), uint64(len(choices))}); err != nil {
+		return err
+	}
+	for part := range slices.Chunk(trace, 4096) {
+		if err := binary.Write(w, order, part); err != nil {
+			return err
+		}
+	}
+	for _, c := range choices {
+		h := []uint64{uint64(c.Kind), uint64(c.Position), c.Site, c.Actor, uint64(c.Pick), uint64(len(c.Candidates))}
+		if err := binary.Write(w, order, h); err != nil {
+			return err
+		}
+		for part := range slices.Chunk(c.Candidates, 4096) {
+			if err := binary.Write(w, order, part); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func readDecisions(r io.Reader) ([]uint64, []Choice, error) {
+	order := binary.LittleEndian
+	var h [branch.Header]uint64
+	if err := binary.Read(r, order, h[:2]); err != nil {
+		return nil, nil, err
+	}
+	if h[0] > branch.TraceWords || h[1] > branch.ChoiceWords/(branch.Header+2) {
+		return nil, nil, errors.New("explore: oversized archive decisions")
+	}
+	trace := make([]uint64, int(h[0]))
+	for part := range slices.Chunk(trace, 4096) {
+		if err := binary.Read(r, order, part); err != nil {
+			return nil, nil, err
+		}
+	}
+	choices := make([]Choice, int(h[1]))
+	left := uint64(branch.ChoiceWords)
+	for i := range choices {
+		if err := binary.Read(r, order, h[:]); err != nil {
+			return nil, nil, err
+		}
+		if left < branch.Header || h[5] < 2 || h[5] > left-branch.Header {
+			return nil, nil, errors.New("explore: invalid archive choice length")
+		}
+		left -= branch.Header + h[5]
+		ids := make([]uint64, int(h[5]))
+		for part := range slices.Chunk(ids, 4096) {
+			if err := binary.Read(r, order, part); err != nil {
+				return nil, nil, err
+			}
+		}
+		choices[i] = Choice{int(h[0]), int(h[1]), h[2], h[3], int(h[4]), ids}
+	}
+	return trace, choices, nil
 }

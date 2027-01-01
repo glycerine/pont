@@ -586,6 +586,14 @@ archive in a separate corpus, run `"$p" -db "$work/second-db" save "$work/bug.po
 Use the original Greenpack file to retain all metadata including parentage.
 [Greenpack schema](misc/dst/bugs/record.go)
 
+Long recordings use PONT3. Use the current `dst` for both formats and rebuild
+your test executable with Ogilvie to capture longer traces. Each worker can
+record 512 MiB of scheduler decisions and 64 MiB of choices. Linux backs
+these reservations as pages are touched. The campaign JSON reports the
+largest completed trace and choice buffers in `PeakTraceWords` and
+`PeakChoiceWords`. Multiply by eight for bytes. Long recordings are saved
+as standalone compressed archives. Keep the matching executable for replay.
+
 For a quick look inside a trusted PONT2 archive, print just the scheduling
 changes, choice overrides and events.
 
@@ -1590,12 +1598,12 @@ PY
 | More IDs than signatures | Different paths can violate the same property. Reduce and compare signatures and events |
 | Replay rejected before execution | Restore the exact test executable, seed, setup, Ogilvie version, `GODEBUG`, `GOGC`, `GOMEMLIMIT`, `GOMAXPROCS` and other deterministic inputs |
 | Replay divergence | Inspect the first differing decision or report element. Check map inputs, external I/O, changing configuration and uncontrolled randomness |
-| Buffer exhausted | Shorten the branch, narrow compiler coverage or reduce repeated events. The mailbox permits 1,048,576 scheduler words, 1,048,576 choice words and a 256 KiB worker report |
+| Buffer exhausted | Shorten the branch, narrow compiler coverage or reduce repeated events. The mailbox permits 67,108,864 scheduler words, 8,388,608 choice words and a 256 KiB worker report |
 | Worker timeout or crash | Check the raw status, timeout marker and panic location. A crash can lose buffered events. Replay before classifying the finding |
 | Runner exits with an error | Read stderr and preserve the entire retained spool directory, including `trace.chunks` if present. Ignore incomplete `.tmp` files |
 
 To recover a completed finding, run `dst -db bugs save /path/to/bug-000001`
-with the actual file name. Large findings refer to chunks next to the
+with the actual file name. Findings that use a manifest refer to chunks next to the
 file. Keep those files together until you have verified the imported ID
 with `dst -db bugs inspect ID`. Each saved Greenpack record is self-contained.
 `TraceChunks` and `ReusedChunks` count newly written and reused chunks in
