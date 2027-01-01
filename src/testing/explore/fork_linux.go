@@ -73,6 +73,7 @@ type mailbox struct {
 	prefixNS          int64 // work already done before a cooperative resume
 	boundaryCost      [256]boundarySample
 	watch             checkpointWatch
+	front             livePrefix
 
 	limits                 Limits
 	controllerPID, rootPID int
@@ -98,6 +99,7 @@ type Checkpoint struct {
 	bank            int // private to the supervisors, -1 without cooperative promotion
 	retain          bool
 	automatic       bool
+	leading         bool // last pooled slot belongs to an active baseline
 	quantum         uint32
 	pid, fd         int
 	mem             []byte
@@ -473,6 +475,7 @@ func (c *Checkpoint) prepareRun(b *mailbox, plan []Action, overrides []Override,
 	b.poolIndex = 0
 	b.prefixNS = 0
 	b.watch = checkpointWatch{}
+	b.front.reset()
 	b.timeout = false
 	b.concurrentKiB = 0
 	suffix := plan

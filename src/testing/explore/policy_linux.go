@@ -134,7 +134,11 @@ func (a *allocator) selectStrategy(step int) {
 }
 
 func (a *allocator) observe(r Result, q campaignTrial, search *quantumSearch) {
-	v, progress := a.guide.observe(r.Events, len(a.arms)+1)
+	trial := len(a.arms) + 1
+	if q.live {
+		trial = 1
+	}
+	v, progress := a.guide.observe(r.Events, trial)
 	goal := v.hints
 	if progress {
 		v.hints = 0.5
@@ -196,7 +200,15 @@ func (a *allocator) observe(r Result, q campaignTrial, search *quantumSearch) {
 			a.propagate(q.parent, v)
 		}
 	}
-	a.arms = append(a.arms, child)
+	if q.live {
+		// The baseline returned after its children. Replace its placeholder
+		// without losing observations already credited to the same arm.
+		child.visits += a.arms[0].visits - 1
+		child.adjust(a.arms[0].rewards)
+		a.arms[0] = child
+	} else {
+		a.arms = append(a.arms, child)
+	}
 }
 
 // Improve the existing estimate for each earlier action on this path.

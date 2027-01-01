@@ -61,8 +61,12 @@ type Override = branch.Override
 var errChoice = errors.New("explore: missing contest, wrong kind or invalid candidate")
 
 func decodeChoices(b *branch.Buffer) []Choice {
+	return unpackChoices(b.Words[:b.Used])
+}
+
+func unpackChoices(words []uint64) []Choice {
 	var out []Choice
-	for w := b.Words[:b.Used]; len(w) > 0; {
+	for w := words; len(w) > 0; {
 		end := branch.Header + int(w[5])
 		out = append(out, Choice{int(w[0]), int(w[1]), w[2], w[3], int(w[4]), slices.Clone(w[branch.Header:end])})
 		w = w[end:]

@@ -22,6 +22,9 @@ const (
 	poolRelease
 	poolAdvance
 	poolMiss
+	poolLead
+	poolJoin
+	poolStream
 )
 
 // Use a RAM-backed file only for campaigns that can retain a checkpoint.
@@ -185,6 +188,20 @@ func (c *Checkpoint) serveSuffix(fd int) bool {
 			syscall.Exit(0)
 		}
 		count := receiveByte(fd)
+		if count == poolStream {
+			n := receiveByte(fd)
+			if n < 1 || n >= c.workers {
+				syscall.Exit(1)
+			}
+			b, e := p.stream(c, n)
+			if b != nil {
+				return false
+			}
+			if e != 0 {
+				syscall.Exit(1)
+			}
+			continue
+		}
 		if count == poolAdvance {
 			if _, e := p.mailbox(c, 0); e != 0 {
 				syscall.Exit(1)

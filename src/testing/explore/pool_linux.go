@@ -128,6 +128,7 @@ func closeRaw(fd int) {
 func (c *Checkpoint) awaitBatch(control int) (*mailbox, int) {
 	var parked parkedSet
 	var pool supervisor
+	var lead int
 	pool.poll[0] = pollFD{fd: int32(control), events: 1}
 	for {
 		count := receiveByte(control)
@@ -136,7 +137,43 @@ func (c *Checkpoint) awaitBatch(control int) (*mailbox, int) {
 			syscall.Exit(0)
 		}
 		reply := byte(acknowledged)
-		if count >= poolAdmit {
+		if count == poolLead {
+			if lead != 0 || c.workers < 2 {
+				syscall.Exit(1)
+			}
+			b, pid, e := c.launchLead(control)
+			if b != nil {
+				return b, -1
+			}
+			lead = pid
+			c.box.errno = uintptr(e)
+		} else if count == poolJoin {
+			if lead == 0 {
+				syscall.Exit(1)
+			}
+			c.box.errno = 0
+			if lead > 0 {
+				c.box.errno = uintptr(c.joinLead(lead))
+			}
+			lead = 0
+		} else if count == poolStream {
+			n, slot := c.box.position, c.box.poolIndex
+			if lead <= 0 || n < 1 || n >= c.workers || slot < 0 || slot > len(parked) {
+				syscall.Exit(1)
+			}
+			if slot == 0 {
+				b, e := pool.stream(c, n)
+				if b != nil {
+					parked.closeInherited()
+					return b, -1
+				}
+				if e != 0 {
+					syscall.Exit(1)
+				}
+			} else if !parked[slot-1].relay(control, n) {
+				syscall.Exit(1)
+			}
+		} else if count >= poolAdmit {
 			index := c.box.poolIndex - 1
 			if index < 0 || index >= len(parked) || index >= c.box.limits.Processes-c.workers-1 {
 				syscall.Exit(1)
@@ -166,7 +203,7 @@ func (c *Checkpoint) awaitBatch(control int) (*mailbox, int) {
 				syscall.Exit(1)
 			}
 		} else {
-			if count < 1 || count > 2*c.workers {
+			if count < 1 || count > 2*c.workers || lead != 0 && count >= c.workers {
 				syscall.Exit(1)
 			}
 			b, e := parked.batch(c, &pool, count)
@@ -177,6 +214,14 @@ func (c *Checkpoint) awaitBatch(control int) (*mailbox, int) {
 			if e != 0 {
 				for _, s := range pool.slots[:pool.active] {
 					reap(s.pid, nil, nil)
+				}
+				// drain uses wait4(-1) to recover adopted children. Save
+				// the baseline's real status before it can be consumed.
+				if lead > 0 {
+					if c.joinLead(lead) != 0 {
+						syscall.Exit(1)
+					}
+					lead = -1
 				}
 				parked.drain()
 				if e != syscall.ESRCH {
@@ -239,18 +284,26 @@ func (set *parkedSet) batch(c *Checkpoint, pool *supervisor, count int) (*mailbo
 }
 
 type supervisor struct {
-	promoted bool
-	slots    [MaxWorkers]childSlot
-	poll     [MaxWorkers + 1]pollFD // controller followed by active pidfds
-	active   int
+	promoted  bool
+	streaming bool
+	refill    int // one-based mailbox that has just been returned to us
+	slots     [MaxWorkers]childSlot
+	poll      [MaxWorkers + 1]pollFD // controller followed by active pidfds
+	active    int
 }
 
 func (p *supervisor) dispatch(c *Checkpoint, next, count int) (*mailbox, syscall.Errno) {
-	for next < count || p.active > 0 {
-		// Claim another plan whenever a child finishes. No worker owns a
-		// private queue, and completion order cannot change the plan list.
-		for next < count && p.active < c.workers {
-			b, e := p.mailbox(c, next)
+	for next < count || p.active > 0 || p.refill != 0 {
+		// A batch has a fixed plan list. A continuous stream can also
+		// return a new plan in the slot of a worker we just reaped.
+		for (next < count || p.refill != 0) && p.active < c.workers {
+			index := next
+			if p.refill != 0 {
+				index, p.refill = p.refill, 0
+			} else {
+				next++
+			}
+			b, e := p.mailbox(c, index)
 			if e != 0 {
 				return nil, e
 			}
@@ -278,7 +331,7 @@ func (p *supervisor) dispatch(c *Checkpoint, next, count int) (*mailbox, syscall
 			}
 			// Register the child before any operation that can fail so the
 			// error path also reaps a child without a pidfd.
-			p.slots[p.active] = childSlot{pid, next, b.limits.deadline()}
+			p.slots[p.active] = childSlot{pid, index, b.limits.deadline()}
 			p.active++
 			if !p.promoted {
 				if e := inherit(b, c.stride, syscall.MADV_DONTFORK); e != 0 {
@@ -290,7 +343,6 @@ func (p *supervisor) dispatch(c *Checkpoint, next, count int) (*mailbox, syscall
 				return nil, e
 			}
 			p.poll[p.active] = pollFD{fd: int32(fd), events: 1}
-			next++
 		}
 		if e := p.wait(c); e != 0 {
 			return nil, e
@@ -340,6 +392,22 @@ func (p *supervisor) wait(c *Checkpoint) syscall.Errno {
 		}
 		b.faults, b.rss = usage.Minflt, usage.Maxrss
 		b.overheadNS = max(1, monotonic()-b.overheadNS-(b.finishNS-b.startNS))
+		if p.streaming {
+			// wait4 transferred exclusive ownership to the controller.
+			// It either returns a new plan in this slot or retires it.
+			fd := int(p.poll[0].fd)
+			if !sendByte(fd, byte(MaxWorkers+s.index)) {
+				return syscall.EPIPE
+			}
+			switch receiveByte(fd) {
+			case acknowledged:
+				p.refill = s.index
+			case retired:
+			default:
+				return syscall.EPIPE
+			}
+			return 0
+		}
 	}
 	return 0
 }

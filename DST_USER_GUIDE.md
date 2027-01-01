@@ -72,9 +72,10 @@ test, the runner starts a new pass. The default policy carries learning
 between passes through YogaDB. Finding a failure does not end the search.
 
 Each visit gets up to 4,096 trials. After 30 seconds the controller
-finishes the current round and moves on. It checks the time between
-rounds and before checkpoint probes. A slow trial can keep the whole
-round running for longer. **There is no automatic kill timer.**
+stops assigning new work and waits for active trials. It checks this
+soft limit before refilling a live worker slot, before starting a round
+and before checkpoint probes. A slow trial can keep the visit running
+for longer. **There is no automatic kill timer.**
 
 If you set a positive `-timeout`, the runner stops the test process
 group when that deadline expires, including time spent in setup and
@@ -102,13 +103,12 @@ single-threaded process. The runner automatically sizes a memory budget
 for up to eight reusable checkpoints per test. Active workers also need
 memory. No tuning is required to [reuse rare events](#keep-progress-across-rare-events).
 
-Stop continuous search with Ctrl-C or send `SIGTERM` to `dst`. The runner
-stops starting tests, waits for active rounds to finish and imports
-published findings before closing YogaDB. It prints the process group
-of each visit still running. A stuck worker can hold the round open
-indefinitely. To abandon that round, use the command printed by `dst`
-from another terminal. For example, for group 12345, run
-`kill -TERM -- -12345`. The minus sign targets the whole group.
+**Ctrl-C stops active work immediately.** Sending `SIGTERM` to `dst`
+has the same effect during continuous search. The runner signals every
+active test process group, imports findings already published by the
+controllers and closes YogaDB. It does not wait for trials to finish.
+An interrupted visit loses unfinished work and uncommitted training.
+Final collection and cleanup can take a little time.
 
 Killing `dst` itself with `SIGKILL` skips final collection and can leave
 children running. Use `ps -eo pid,ppid,pgid,stat,etime,args` to identify
@@ -215,18 +215,25 @@ the same initial snapshot. Learning happens in a separate process whose
 heap never becomes the starting state of a trial.
 Only the outer `dst` process writes findings and training to YogaDB.
 
-The coordinator commits results in plan order after each round. All
-workers benefit from the same coverage, assertion history, strategy
-scores and model on the next round. Rounds hold up to twice the worker
-count. After the baselines, all policies except FIFO also cap a round
-at one quarter of the non-baseline trial budget, rounded down with a
-minimum of two slots. This leaves time for deeper branches to appear.
-Try four workers first. For more feedback rounds, increase `-trials`
-or reduce `-workers`. A low `-fanout` can leave cores idle until the
-search has enough branches.
+For a long ordinary test with one scheduling quantum, the baseline
+can share its first scheduling decisions while it is still running.
+The other workers try alternatives from that prefix. In a continuous
+campaign the controller uses completed branches to choose replacements
+as slots open. A slow baseline can therefore run alongside many
+generations of siblings. The order in which workers finish can affect
+the next plan selected. A saved finding still replays independently.
 
-Check `Workers` for the configured limit, `PeakInFlight` for the largest
-number of trials under supervision at once and `Rounds` for the number
+Finite runs use a fixed first set of branches and commit results in plan
+order. Later rounds hold up to twice the worker count. After the
+baselines, all policies except FIFO also cap a round at one quarter of
+the non-baseline trial budget, rounded down with a minimum of two slots.
+Increase `-trials` or reduce `-workers` for more feedback rounds. A low
+`-fanout` or a test with few eligible choices can leave cores idle.
+
+`Workers` is the configured limit. `PeakInFlight` is the widest dispatch
+during the visit. Neither measures CPU utilization. Use `top` or `htop`
+to check the individual test processes. `EarlyBranches` counts branches
+assigned from a live baseline and its descendants. `Rounds` is the number
 of feedback rounds, including baselines. A test with no alternatives
 can stop after a single baseline. Check `SchedulerSwaps` to see how much
 squeezing actually happened. For performance comparisons use `-fresh`
@@ -289,13 +296,23 @@ choices. There, compiler coverage reveals the first two successes.
 
 ### How automatic checkpoints work
 
-The first trial establishes baseline coverage. During subsequent trials
-the default policy looks for newly executed compiler blocks, new named
+With several workers and the default single quantum, a long baseline
+marks a safe point, then publishes a snapshot of the decisions seen
+through a later safe point. Computation can trigger publication even
+when few new scheduling decisions occur. The controller can replay just
+the prefix to the first point, verify it and keep that process as a
+checkpoint. It can then explore different suffixes before the original
+trial ends. If the checkpoint cannot be retained, the initial snapshot
+can still run the alternative plans. Short tests can finish before this
+mechanism is needed.
+
+Compiler coverage and assertion guidance use complete trial reports.
+The default policy looks for newly executed compiler blocks, new named
 coverage and paths that expose more decisions. It can also use a newly
 reached `Sometimes` goal or a new high from `Maximize`. It compares
 observations within this test visit. Learning can persist across visits.
 
-The controller learns what was new only after the trial returns. It
+For a discovery in a completed report, the controller
 replays a promising path from the frozen test and checks the decision
 stream and result. For compiler coverage, it watches the counters for
 the newly reached blocks during that replay. It looks for the first
@@ -322,6 +339,7 @@ isolate other external effects or protect an explicit `Boundary()`.
 |---|---|
 | `CheckpointProbes` | Checked replays to locate an automatic checkpoint |
 | `DiscoveriesQueued`, `PeakBacklog` | Discoveries queued for replay and the largest number waiting at once |
+| `EarlyBranches` | Branches assigned during live baseline exploration |
 | `DiscoveriesDeferred`, `DiscoveryFallbacks` | Discoveries checked in a later round and those expanded normally because the queue was full |
 | `AutomaticPromotions` | Snapshots retained at automatically selected locations |
 | `CoveragePromotions` | Automatic promotions triggered by compiler blocks |

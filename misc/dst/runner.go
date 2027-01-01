@@ -206,17 +206,10 @@ func (o campaignOptions) command(timeout time.Duration, binary, dir string, args
 			if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
 				return err
 			}
-			group := cmd.Process.Pid
-			if ctx.Err() == context.DeadlineExceeded {
-				return syscall.Kill(-group, syscall.SIGKILL)
-			}
-			if !o.continuous || dir == "" {
-				return syscall.Kill(-group, syscall.SIGINT)
-			}
-			// Leave the current round intact, however long it takes.
-			// The user can explicitly signal this group if necessary.
-			fmt.Fprintf(os.Stderr, "Waiting for process group %d to finish its round. To stop it manually, run kill -TERM -- -%d\n", group, group)
-			return os.WriteFile(dir+"/stop", nil, 0600)
+			// A terminal interrupt is an explicit request to abandon the
+			// visit, even if a worker is blocked or stopped. Signal the
+			// entire private group so descendants cannot keep pipes open.
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
 	}
 	return cmd, ctx, cancel
@@ -351,7 +344,7 @@ func (options campaignOptions) launch(s *bugs.Store, op, binary, input string, s
 			// A forced stop can still leave published findings to import.
 			if cmd.ProcessState != nil && cmd.ProcessState.Success() {
 				runErr = nil
-			} else if cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled() {
+			} else if cmd.ProcessState != nil && cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() == syscall.SIGKILL {
 				runErr = context.Canceled
 			}
 		} else if runErr != nil {
@@ -394,6 +387,15 @@ func (options campaignOptions) collect(s *bugs.Store, op, dir, input, parent, sc
 		result.IDs = append(result.IDs, id)
 	}
 	if runErr != nil {
+		// A long-running baseline may still have completed siblings.
+		// Their count is for progress only, never a successful visit.
+		if options.continuous && errors.Is(runErr, context.Canceled) {
+			if raw, err := os.ReadFile(dir + "/completed"); err == nil {
+				if n, err := strconv.Atoi(string(raw)); err == nil && n > 0 && n <= 100000 {
+					result.trials = n
+				}
+			}
+		}
 		return runErr
 	}
 	if _, err = os.Stat(dir + "/done"); err != nil {

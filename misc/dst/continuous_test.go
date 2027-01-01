@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +19,7 @@ import (
 )
 
 // Use the actual CLI. A process-group interrupt models terminal Ctrl-C,
-// including the risk of signaling workload descendants before they flush.
+// including collection of complete findings from an interrupted pass.
 func TestContinuousCampaign(t *testing.T) {
 	d := t.TempDir()
 	dst := filepath.Join(d, "dst")
@@ -132,30 +133,47 @@ func TestContinuousCampaign(t *testing.T) {
 	}
 }
 
-func TestStopWaitsForSlowRound(t *testing.T) {
+func TestInterruptStopsWholeVisit(t *testing.T) {
 	dir := t.TempDir()
 	parent, interrupt := context.WithCancel(t.Context())
 	defer interrupt()
 	o := campaignOptions{ctx: parent, continuous: true}
-	// Finish after the old two-second escalation timer would have fired.
-	// A successful shell exit stands in for the controller publishing work.
+	// The shell and its child share a pipe to the runner. Killing just
+	// the shell would leave Wait blocked on the descendant's copy.
 	cmd, ctx, cancel := o.command(0, "/bin/sh", dir, "-c", `
-sleep 2.2
-test -f stop && echo finished > done
+sleep 60 &
+echo ready
+wait
 `)
 	defer cancel()
 	if _, ok := ctx.Deadline(); ok || cmd.WaitDelay != 0 {
 		t.Fatal("unexpected deadline or forced stop timer")
 	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = new(bytes.Buffer)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	interrupt()
-	err := cmd.Wait()
-	if cmd.ProcessState == nil || !cmd.ProcessState.Success() {
-		t.Fatalf("controller did not exit cleanly: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "done")); err != nil {
+	var ready [6]byte
+	if _, err := io.ReadFull(out, ready[:]); err != nil {
+		interrupt()
+		cmd.Wait()
 		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	interrupt()
+	select {
+	case err := <-done:
+		if cmd.ProcessState == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			t.Fatalf("interrupted controller: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+		t.Fatal("interrupt left the visit running")
 	}
 }

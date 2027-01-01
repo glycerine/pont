@@ -109,16 +109,20 @@ func (r *Replay) Check(kind int, record []uint64) bool {
 	return true
 }
 
-// A Target is installed only for an automatic checkpoint probe or
-// admission. All interventions must be complete. Blocks are binary-local
+// A Target is installed for live prefix publication, an automatic
+// checkpoint probe or admission. Blocks are binary-local
 // counter offsets from a completed trial, any one of which must be hit
 // when Count is positive.
 type Target struct {
 	Position, Choices int
-	Events            int
-	External          bool // observed host I/O before this checkpoint
-	Blocks            [64]uint64
-	Count             int
+	// A live baseline can publish an immutable prefix after enough
+	// contests, or earlier if it has entered a long computation.
+	Decisions int
+	Yields    uint64
+	Events    int
+	External  bool // observed host I/O before this checkpoint
+	Blocks    [64]uint64
+	Count     int
 }
 
 // Site identifies a safe point within a deterministic decision prefix.

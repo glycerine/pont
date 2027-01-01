@@ -115,7 +115,7 @@ func exploreSchedule(log []uint64, used *int, plan [][2]int, position int, choic
 	exploration.target = 0
 }
 
-// Only a locating replay or its admission run arms this hook. Call from
+// A live baseline, locating replay or admission run arms this hook. Call from
 // the user's stack before taking locks, never from a scheduler decision,
 // a timer callback or the interior of a channel operation.
 func explorePoint(kind int) {
@@ -123,6 +123,8 @@ func explorePoint(kind int) {
 	e := &exploration
 	w := branch.Watch
 	if w == nil || e.choices == nil || e.position < w.Position || e.choices.Count < w.Choices ||
+		(w.Decisions > 0 && e.position+e.choices.Count < w.Decisions &&
+			(e.position+e.choices.Count == 0 || e.choices.ComputeYields < w.Yields)) ||
 		gp != gp.m.curg || gp.m.p == 0 || !canPreemptM(gp.m) || gcphase != _GCoff ||
 		gp.m.incgo || gp.asyncSafePoint || gp.parkingOnChan.Load() || netpollAnyWaiters() || isSystemGoroutine(gp, true) {
 		return

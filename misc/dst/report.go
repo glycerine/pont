@@ -73,7 +73,7 @@ func campaignSummary(results []testResult) (string, error) {
 	var completed, skipped, timeouts, findings int
 	var trials, yields, combined, failures uint64
 	var calls, injected, fires uint64
-	var squeezed, swaps, workers, peak uint64
+	var squeezed, swaps, workers, peak, early uint64
 	var promotions, resumes, guided, advances, preserved, evicted uint64
 	var probes, automatic, coverage, external uint64
 	var maxBudget, maxUsed, retained, shared, delayed, fallback, replaced uint64
@@ -96,7 +96,7 @@ func campaignSummary(results []testResult) (string, error) {
 			CheckpointProbes, AutomaticPromotions, CoveragePromotions, ExternalSkips    uint64
 			CheckpointBudgetKiB, PeakRetainedKiB, PeakRetained, MultiCheckpointRounds   uint64
 			ParentsPreserved, DiscoveriesDeferred, DiscoveryFallbacks, ProcessEvictions uint64
-			Workers, PeakInFlight                                                       uint64
+			Workers, PeakInFlight, EarlyBranches                                        uint64
 			Trials, Skipped, ComputeYields, CombinedTrials, DistinctFailures            uint64
 			SqueezedTrials                                                              uint64
 			SchedulerSwaps                                                              *uint64
@@ -132,6 +132,7 @@ func campaignSummary(results []testResult) (string, error) {
 		evicted += s.BudgetEvictions
 		workers = max(workers, s.Workers)
 		peak = max(peak, s.PeakInFlight)
+		early += s.EarlyBranches
 		trials += s.Trials
 		yields += s.ComputeYields
 		combined += s.CombinedTrials
@@ -167,7 +168,10 @@ func campaignSummary(results []testResult) (string, error) {
 	row("Completed trials", trials)
 	if workers > 1 {
 		row("Worker limit per test", workers)
-		row("Peak in flight per test", peak)
+		row("Largest dispatch width per test", peak)
+		if early > 0 {
+			row("Branches from live baselines", early)
+		}
 	}
 	if maxBudget > 0 {
 		row("Peak checkpoint budget (KiB)", maxBudget)

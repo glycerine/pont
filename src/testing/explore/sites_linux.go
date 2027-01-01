@@ -37,6 +37,10 @@ func armWatch(b *mailbox) {
 // entering the supervisor. Its children inherit no live probe.
 func reached(site branch.Site) {
 	b := worker.box
+	if b.front.notify != 0 && b.front.marked {
+		b.publishPrefix()
+		return
+	}
 	w := &b.watch
 	if len(events) < w.target.Events || b.used < 0 || b.choices.Used < 0 {
 		return
@@ -48,6 +52,8 @@ func reached(site branch.Site) {
 		events: len(events), words: b.used, yields: b.choices.ComputeYields}
 	if b.promote == -1 {
 		park(b)
+	} else if b.front.notify != 0 {
+		b.markPrefix()
 	}
 }
 

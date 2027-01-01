@@ -22,7 +22,8 @@ seed. The seed starts at 42 and advances after each pass. A visit ends
 when the queue empties, it reaches 4,096 trials, or it reaches the soft
 time limit between rounds. The soft limit is 30 seconds by default,
 or half of an explicitly requested test timeout. The controller checks
-it before discovery probes too. It always lets active work finish.
+it before refilling a live slot and before discovery probes too. This
+limit lets active work finish. An explicit interrupt ends it immediately.
 The 4,096-trial limit accommodates the three-gate example in one visit.
 The next pass reuses saved policy learning. Live checkpoints and queues
 expire at the end of a visit.
@@ -32,14 +33,57 @@ test. An explicit positive `-wall` also selects one pass and uses
 100,000 attempts unless `-trials` sets a smaller limit. The existing
 record, replay and reduction commands stay finite and serial.
 
-During continuous search the runner keeps workload process groups
-separate from the terminal. On interruption it stops dispatching and
-requests a stop between rounds. Controllers can finish and publish
-without a grace timer. The runner prints the active process group IDs
-for manual intervention if needed. It imports complete findings, including those from
-an interrupted workload, before closing YogaDB. Only successfully
-published training is eligible for reuse. The latest pass replaces
-`dst.out.json` atomically. The corpus retains findings across passes.
+During continuous search the runner places each visit in its own
+Linux process group. Ctrl-C or SIGTERM asks `dst` to stop scheduling
+and immediately send SIGKILL to the active test groups. Only an explicit
+interrupt or a requested deadline stops a visit this way. The runner imports fully published
+findings before closing YogaDB. Only successfully published training
+is eligible for reuse. The latest pass replaces `dst.out.json` atomically.
+The corpus retains findings across passes.
+
+## Branching while the first trial runs
+
+The [live baseline protocol](src/testing/explore/live_linux.go) uses
+the last mailbox for the original worker. With several workers, a
+single quantum and no per-worker deadline, an ordinary test can publish
+a prefix before it completes. Explicit checkpoints can use the same
+protocol during continuous search. Direct record, replay and reduction
+keep their single complete execution. Multi-quantum search retains its
+separate baseline for each quantum.
+
+The worker marks an unlocked runtime site after 64 decisions and sends
+a single pipe notification after 256 additional decisions. Each step
+can also trigger after 128 compiler yields if there is a decision to
+branch on. The controller reads only the immutable, fully committed
+records through the published offsets. It never reads live trace
+counters. It can replay up to the mark in a different child of the
+original frozen process. Admission checks the site, actor, trace,
+choices, observations and yield count before forking suffixes. External
+effects and memory limits can prevent retention without discarding
+the alternatives. The controller heap never becomes a simulation.
+
+A finite campaign reserves one early group and processes the completed
+reports in order. A continuous visit refills slots as workers finish.
+The supervisor reaps each worker before returning its slot. The
+controller publishes any finding, updates the learner, then returns a
+replacement or retires that slot. Arrival order can affect continuous
+search. No partial trace earns a reward or counts as a finished trial.
+The original baseline keeps its own slot until join. The controller
+excludes previously reserved first moves when expanding the complete
+baseline. `EarlyBranches` counts dispatches during this phase.
+
+The [regression tests](src/testing/explore/live_linux_test.go) make a
+baseline wait for siblings, require more completions than available
+slots, replay their findings and check each alternative runs once.
+They also cover a compute loop, a short test and external effects.
+
+On Linux/amd64, Tube's `Test102_longer_userFuzz` at seed 45 previously
+spent over 11 minutes in the first trial with one worker. In a 21-second
+sample of the updated continuous search, all 48 workers accumulated CPU
+time concurrently by the two-second mark. No trial finished in that
+sample. In a separate seed 42 run, 47 sibling trials completed and their
+slots refilled before interruption. The runner exited in under a second
+after SIGINT in both tests. These are measurements on one host.
 
 ## Automatic checkpoint placement
 
@@ -51,8 +95,8 @@ choices can trigger a checkpoint. Ogilvie's `go test -c` enables
 block can trigger a checkpoint even at constant decision depth.
 See [the user guide](DST_USER_GUIDE.md#how-automatic-checkpoints-work).
 
-The [controller](src/testing/explore/sites_linux.go) compares results in
-reservation order. Each visit starts with fresh coverage sets. Baselines
+Outside the live window the [controller](src/testing/explore/sites_linux.go)
+compares results in reservation order. Each visit starts with fresh coverage sets. Baselines
 establish coverage and the longest decision stream for each quantum.
 An explicit goal marker can establish the site directly. Other
 discoveries enter a queue with their checked replay inputs. New goals
@@ -1716,13 +1760,14 @@ its process group.
 
 A single seeded allocator uses the existing canonical expansion per
 quantum. It reserves each branch by removing it from the queue exactly
-once. All baselines precede descendants. A round can reserve up to
+once. Outside live exploration, baselines precede descendants. A round can reserve up to
 twice the worker count so fast cores can take more work. Pending
 selections count as visits and earn no speculative rewards.
 The controller commits in reservation order, including unreachable
 alternatives. It updates coverage, guidance, the selecting strategy,
 parent credit and the shared model before selecting the next round.
-Completion order cannot choose a plan or assign novelty. Width can
+In these fixed rounds, completion order cannot choose a plan or assign
+novelty. Width can
 change the search and belongs in the resume identity. Each finding still
 contains a complete root-relative plan and replays with a single worker.
 

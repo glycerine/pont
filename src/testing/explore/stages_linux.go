@@ -25,6 +25,7 @@ type stage struct {
 	trace, choices   []uint64
 	costs            []boundarySample
 	events           []Event
+	encoded          []byte // early baseline observations, before the final JSON report
 	pid, slot        int
 	source, lastUsed int // learning arm and most recent trial using the prefix
 	dirtyKiB         int64
@@ -269,9 +270,15 @@ func (g *stages) admit(c *Checkpoint, p *stage) error {
 	if b.size < 0 || b.size > len(b.data) {
 		return errors.New("explore: promotion observation buffer exhausted")
 	}
-	expected := make([]byte, b.size)
+	expected := p.encoded
+	if expected == nil {
+		expected = make([]byte, b.size)
+		if prefixObservations(expected, p.events) != b.size {
+			return errors.New("explore: cooperative promotion observations diverged")
+		}
+	}
 	if !b.parked || p.auto != nil && !p.auto.matches(b.watch) || b.used != len(p.trace) || x.Used != len(p.choices) || x.Invalid || x.Applied != x.N ||
-		x.Count != p.contests || prefixObservations(expected, p.events) != b.size || !slices.Equal(expected, b.data[:b.size]) ||
+		x.Count != p.contests || !slices.Equal(expected, b.data[:b.size]) ||
 		!slices.Equal(p.trace, b.trace[:b.used]) || !slices.Equal(p.choices, x.Words[:x.Used]) {
 		return errors.New("explore: cooperative promotion prefix diverged")
 	}

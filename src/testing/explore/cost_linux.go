@@ -16,6 +16,8 @@ import (
 )
 
 type campaignTrial struct {
+	live      bool
+	early     map[firstMove]bool
 	parent    int
 	plan      []Action
 	overrides []Override
@@ -37,6 +39,7 @@ type costStats struct {
 	Stopped                                                      bool `json:",omitempty"`
 	CheckpointAdvances, GuidedPromotions, MaxPromotedBoundary    int
 	Workers, PeakInFlight, Rounds                                int
+	EarlyBranches                                                int `json:",omitempty"`
 	SqueezedTrials, SchedulerSwaps, MaxSwaps, MaxSqueezeDuration int
 	MaxSqueeze                                                   int
 	Rotation                                                     string `json:",omitempty"`
