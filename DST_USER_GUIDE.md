@@ -36,7 +36,7 @@ dst -bin tube.test campaign
 
 This searches all tests until you press **Ctrl-C**. The runner uses
 available CPUs, tries alternative schedules, learns from completed
-searches and saves failures in `og-bugs`. After stopping, use `dst list` to
+searches and saves failures in `og-bugs`. Use `dst list` in another terminal to
 [see the most frequent failures first](#2-replay-reduce-and-retrieve-the-evidence).
 To open an existing corpus, pass its path, for example `dst -db pont-bugs list`.
 Run `dst -h` for the short version or `dst help` for every option.
@@ -529,7 +529,20 @@ hint because it creates a stale refresh that could still be discarded.
 
 ## 2. Replay, reduce and retrieve the evidence
 
-Run `dst list` after the campaign releases the YogaDB lock. It groups
+Run `dst list` in the campaign directory, or pass the same `-db` path in
+another terminal. While the campaign owns the YogaDB lock, `list`,
+`list ID`, `-ids list` and `inspect ID` query the outer `dst` process
+over local rpc_hybrid RPC. You can see findings as soon as the runner
+imports them at the end of a test visit. The search continues.
+
+The listener prefers `127.0.0.1:5252`. If that port is in use, Linux
+chooses a free loopback port. The runner publishes the address and a
+per-campaign credential in the private `.dst-query.json` file inside
+the database directory. Each command discovers the endpoint automatically.
+An older running campaign needs to be restarted with the new runner
+to serve live queries.
+
+The listing groups
 saved findings by failure signature, test or explicit setup identifier,
 and exact executable. The largest group comes first. Each group shows
 its count and one example ID from the lowest seed in the group.

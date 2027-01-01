@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -120,6 +121,13 @@ func run() (err error) {
 	s, err := bugs.Open(*db)
 	if err != nil {
 		if errors.Is(err, syscall.EAGAIN) {
+			if args[0] == "list" || args[0] == "inspect" {
+				if e := remoteQuery(os.Stdout, *db, args, options.ids); e == nil {
+					return nil
+				} else {
+					return fmt.Errorf("YogaDB lock on %q; live query: %w", *db, e)
+				}
+			}
 			return fmt.Errorf("cannot open %q (another process may hold the YogaDB lock): %w", *db, err)
 		}
 		return err
@@ -127,19 +135,17 @@ func run() (err error) {
 	defer func() { err = errors.Join(err, s.Close()) }()
 	switch {
 	case args[0] == "campaign" && len(args) == 1:
+		stop, e := serveQueries(*db, s)
+		if e != nil {
+			fmt.Fprintf(os.Stderr, "live finding queries unavailable: %v\n", e)
+		} else {
+			defer stop()
+		}
 		return options.runWorkload(s, args[0], *binary, *runPattern, "", *seed, *budget, *timeout)
+	case args[0] == "list" || args[0] == "inspect":
+		return findingQuery(os.Stdout, s, args, options.ids)
 	case (args[0] == "record" || args[0] == "replay" || args[0] == "reduce") && len(args) == 2:
 		return options.runWorkload(s, args[0], *binary, *runPattern, args[1], *seed, *budget, *timeout)
-	case args[0] == "list" && len(args) == 1:
-		if options.ids {
-			return listIDs(os.Stdout, s, "")
-		}
-		return listFindings(os.Stdout, s)
-	case args[0] == "list" && len(args) == 2:
-		if args[1] == "" {
-			return errors.New("supply a finding ID to list its group")
-		}
-		return listIDs(os.Stdout, s, args[1])
 	case args[0] == "save" && len(args) == 2:
 		b, err := explore.ReadFinding(args[1])
 		if err != nil {
@@ -150,13 +156,6 @@ func run() (err error) {
 			fmt.Println(id)
 		}
 		return err
-	case args[0] == "inspect" && len(args) == 2:
-		r, err := s.Get(args[1])
-		if err != nil {
-			return err
-		}
-		r.Archive = nil
-		return json.NewEncoder(os.Stdout).Encode(r)
 	case (args[0] == "archive" || args[0] == "export") && len(args) == 3:
 		var b []byte
 		if args[0] == "export" {
@@ -172,4 +171,28 @@ func run() (err error) {
 		return writeOutput(args[2], b)
 	}
 	return errors.New("unknown command or wrong argument count")
+}
+
+// Both local reads and the live RPC use the same read-only command set.
+func findingQuery(w io.Writer, s *bugs.Store, args []string, ids bool) error {
+	switch {
+	case len(args) == 1 && args[0] == "list":
+		if ids {
+			return listIDs(w, s, "")
+		}
+		return listFindings(w, s)
+	case len(args) == 2 && args[0] == "list":
+		if args[1] == "" {
+			return errors.New("supply a finding ID to list its group")
+		}
+		return listIDs(w, s, args[1])
+	case len(args) == 2 && args[0] == "inspect":
+		r, err := s.Get(args[1])
+		if err != nil {
+			return err
+		}
+		r.Archive = nil
+		return json.NewEncoder(w).Encode(r)
+	}
+	return errors.New("expected list [ID] or inspect ID")
 }

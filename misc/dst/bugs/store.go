@@ -32,6 +32,15 @@ func Open(path string) (*Store, error) {
 	db.AllowReads()
 	return &Store{db, db.NewSessionPerGoro()}, nil
 }
+
+// WithReader gives the calling goroutine its own YogaDB session while a
+// campaign owns the database. The caller must finish before Store.Close.
+func (s *Store) WithReader(read func(*Store) error) (err error) {
+	session := s.db.NewSessionPerGoro()
+	defer func() { err = errors.Join(err, session.Close()) }()
+	return read(&Store{db: s.db, s: session})
+}
+
 func (s *Store) Close() error {
 	err := s.s.Close()
 	s.db.Close()

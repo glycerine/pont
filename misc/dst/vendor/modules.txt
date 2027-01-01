@@ -1,21 +1,55 @@
 # github.com/cespare/xxhash/v2 v2.3.0
 ## explicit; go 1.11
 github.com/cespare/xxhash/v2
+# github.com/cloudflare/circl v1.6.1
+## explicit; go 1.22.0
+github.com/cloudflare/circl/cipher/ascon
 # github.com/cristalhq/base64 v0.1.2
 ## explicit; go 1.16
 github.com/cristalhq/base64
+# github.com/glycerine/base58 v0.24.2
+## explicit; go 1.23.3
+github.com/glycerine/base58
+# github.com/glycerine/blake2b v0.0.0-20151022103502-3c8c640cd7be
+## explicit
+github.com/glycerine/blake2b
+# github.com/glycerine/blake3 v1.5.4
+## explicit; go 1.17
+github.com/glycerine/blake3
+github.com/glycerine/blake3/bao
+github.com/glycerine/blake3/guts
 # github.com/glycerine/fwd v1.1.4-beta.jea
 ## explicit; go 1.20
 github.com/glycerine/fwd
-# github.com/glycerine/greenpack v0.542.0
-## explicit; go 1.24.2
+# github.com/glycerine/greenpack v0.543.0
+## explicit; go 1.26.0
 github.com/glycerine/greenpack/msgp
-# github.com/glycerine/idem v0.20.7
+# github.com/glycerine/idem v0.21.0
 ## explicit; go 1.24.2
 github.com/glycerine/idem
+# github.com/glycerine/ipaddr v0.2.7
+## explicit; go 1.21
+github.com/glycerine/ipaddr
+# github.com/glycerine/liner v0.0.0-20160121172638-72909af234e0
+## explicit
+github.com/glycerine/liner
+# github.com/glycerine/loquet v0.0.19
+## explicit; go 1.23.3
+github.com/glycerine/loquet
 # github.com/glycerine/one_tree_rwmut v1.0.0
 ## explicit; go 1.23
 github.com/glycerine/one_tree_rwmut
+# github.com/glycerine/rate v0.0.1
+## explicit; go 1.23.0
+github.com/glycerine/rate
+# github.com/glycerine/rbtree v0.2.1
+## explicit; go 1.24
+github.com/glycerine/rbtree
+# github.com/glycerine/rpc_hybrid v1.67.2
+## explicit; go 1.27.3
+github.com/glycerine/rpc_hybrid
+github.com/glycerine/rpc_hybrid/hash
+github.com/glycerine/rpc_hybrid/selfcert
 # github.com/glycerine/vfs v0.4.2
 ## explicit; go 1.25.3
 github.com/glycerine/vfs
@@ -26,15 +60,22 @@ github.com/glycerine/vfs/invariants
 # github.com/glycerine/yogadb v0.27.5
 ## explicit; go 1.25.3
 github.com/glycerine/yogadb
+# github.com/glycerine/zygomys/v9 v9.6.4
+## explicit; go 1.24.2
+github.com/glycerine/zygomys/v9/zygo
 # github.com/klauspost/compress v1.20.5
 ## explicit; go 1.25
+github.com/klauspost/compress
 github.com/klauspost/compress/fse
 github.com/klauspost/compress/huff0
 github.com/klauspost/compress/internal/cpuinfo
 github.com/klauspost/compress/internal/le
 github.com/klauspost/compress/internal/race
 github.com/klauspost/compress/internal/regmask
+github.com/klauspost/compress/internal/snapref
 github.com/klauspost/compress/s2
+github.com/klauspost/compress/zstd
+github.com/klauspost/compress/zstd/internal/xxhash
 # github.com/klauspost/cpuid/v2 v2.4.2
 ## explicit; go 1.24.0
 github.com/klauspost/cpuid/v2
@@ -46,11 +87,81 @@ github.com/minio/minlz/internal/cpu
 github.com/minio/minlz/internal/pivco
 github.com/minio/minlz/internal/pivco/kernel
 github.com/minio/minlz/internal/race
+# github.com/philhofer/fwd v1.0.0
+## explicit
+github.com/philhofer/fwd
+# github.com/pierrec/lz4/v4 v4.1.22
+## explicit; go 1.14
+github.com/pierrec/lz4/v4
+github.com/pierrec/lz4/v4/internal/lz4block
+github.com/pierrec/lz4/v4/internal/lz4errors
+github.com/pierrec/lz4/v4/internal/lz4stream
+github.com/pierrec/lz4/v4/internal/xxh32
+# github.com/quic-go/quic-go v0.59.0
+## explicit; go 1.24
+github.com/quic-go/quic-go
+github.com/quic-go/quic-go/internal/ackhandler
+github.com/quic-go/quic-go/internal/congestion
+github.com/quic-go/quic-go/internal/flowcontrol
+github.com/quic-go/quic-go/internal/handshake
+github.com/quic-go/quic-go/internal/monotime
+github.com/quic-go/quic-go/internal/protocol
+github.com/quic-go/quic-go/internal/qerr
+github.com/quic-go/quic-go/internal/utils
+github.com/quic-go/quic-go/internal/utils/linkedlist
+github.com/quic-go/quic-go/internal/utils/ringbuffer
+github.com/quic-go/quic-go/internal/wire
+github.com/quic-go/quic-go/qlog
+github.com/quic-go/quic-go/qlogwriter
+github.com/quic-go/quic-go/qlogwriter/jsontext
+github.com/quic-go/quic-go/quicvarint
+# github.com/shurcooL/go v0.0.0-20200502201357-93f07166e636
+## explicit
+github.com/shurcooL/go/parserutil
+github.com/shurcooL/go/printerutil
+github.com/shurcooL/go/reflectfind
+github.com/shurcooL/go/reflectsource
+# github.com/shurcooL/go-goon v1.0.0
+## explicit; go 1.17
+github.com/shurcooL/go-goon
+# github.com/tinylib/msgp v1.1.2
+## explicit
+github.com/tinylib/msgp/msgp
+# github.com/ugorji/go/codec v1.2.12
+## explicit; go 1.11
+github.com/ugorji/go/codec
 # github.com/zeebo/xxh3 v1.1.1-0.20261202184556-c6fdb4dbc380
 ## explicit; go 1.22
 github.com/zeebo/xxh3
+# golang.org/x/crypto v0.59.0
+## explicit; go 1.26.0
+golang.org/x/crypto/argon2
+golang.org/x/crypto/blake2b
+golang.org/x/crypto/blowfish
+golang.org/x/crypto/chacha20
+golang.org/x/crypto/chacha20poly1305
+golang.org/x/crypto/cryptobyte
+golang.org/x/crypto/cryptobyte/asn1
+golang.org/x/crypto/curve25519
+golang.org/x/crypto/hkdf
+golang.org/x/crypto/internal/alias
+golang.org/x/crypto/internal/poly1305
+golang.org/x/crypto/ssh
+golang.org/x/crypto/ssh/internal/bcrypt_pbkdf
+# golang.org/x/net v0.63.0
+## explicit; go 1.26.0
+golang.org/x/net/bpf
+golang.org/x/net/internal/iana
+golang.org/x/net/internal/socket
+golang.org/x/net/ipv4
+golang.org/x/net/ipv6
+golang.org/x/net/netutil
 # golang.org/x/sys v0.50.1-0.20261120131340-d4690d67735d
 ## explicit; go 1.26.0
 golang.org/x/sys/cpu
+golang.org/x/sys/plan9
 golang.org/x/sys/unix
 golang.org/x/sys/windows
+# golang.org/x/term v0.48.0
+## explicit; go 1.26.0
+golang.org/x/term
