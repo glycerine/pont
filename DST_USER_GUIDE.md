@@ -36,8 +36,9 @@ dst -bin tube.test campaign
 
 This searches all tests until you press **Ctrl-C**. The runner uses
 available CPUs, tries alternative schedules, learns from completed
-searches and saves failures in `pont-bugs`. After stopping, use `dst list` to
+searches and saves failures in `og-bugs`. After stopping, use `dst list` to
 [see the most frequent failures first](#2-replay-reduce-and-retrieve-the-evidence).
+To open an existing corpus, pass its path, for example `dst -db pont-bugs list`.
 Run `dst -h` for the short version or `dst help` for every option.
 
 **You can start with an ordinary Go test.** Ogilvie's `go test -c` adds
@@ -1365,7 +1366,7 @@ include examples where good hints helped and misleading hints hurt.
 | `-checkpoint-kib` | automatic | Total private dirty KiB for retained checkpoints per test. Zero disables promotion |
 | `-report` | `dst.out.json` | Latest pass report, including its finding IDs |
 | `-ids` | Off | With `campaign`, print one JSON array of finding IDs per pass on stdout and status on stderr. With `list`, print all saved IDs as a JSON array. |
-| `-db` | `pont-bugs` | Local YogaDB corpus directory |
+| `-db` | `og-bugs` | Local YogaDB corpus directory |
 
 Inside the test, use `FreezeWith` to set worker limits.
 
@@ -1623,7 +1624,7 @@ six runner timeouts reproduced to show the current output format.
 
 ```bash
 cd ~/rpc_hybrid/tube
-dst -bin tube.test -db pont-bugs -seed 0 -policy fifo -trials 64 -workers 1 -checkpoint-kib 0 campaign
+dst -bin tube.test -db og-bugs -seed 0 -policy fifo -trials 64 -workers 1 -checkpoint-kib 0 campaign
 ```
 
 ```text
@@ -1686,7 +1687,7 @@ write a separate report so you can compare the two runs.
 ```bash
 names=$(jq -r '[.[] | select(.TimedOut) | .Test] | join("|")' dst.out.json)
 if [[ -n "$names" ]]; then
-  dst -bin tube.test -db pont-bugs -run "^($names)$" \
+  dst -bin tube.test -db og-bugs -run "^($names)$" \
     -seed 0 -policy fifo -trials 64 -timeout 10m -report retry.json campaign
 fi
 ```

@@ -26,6 +26,8 @@ func main() {
 	}
 }
 
+const defaultDB = "og-bugs"
+
 const usage = `Explore all tests until Ctrl-C
   dst -bin package.test campaign
 
@@ -33,7 +35,7 @@ Select tests or run a finite search
   dst -bin package.test -run 'TestElection' campaign
   dst -bin package.test -trials 100 campaign
 
-Findings are saved in pont-bugs
+Findings are saved in ` + defaultDB + `
   dst list          Group by failure signature, setup and executable
   dst list ID       Print the IDs in one group as JSON
   dst -ids list     Print all IDs as JSON
@@ -44,7 +46,7 @@ func run() (err error) {
 	flag.Usage = func() {
 		fmt.Fprintln(flag.CommandLine.Output(), usage+"\n\nRun dst help for all commands and optional settings.")
 	}
-	db := flag.String("db", "pont-bugs", "YogaDB corpus directory")
+	db := flag.String("db", defaultDB, "YogaDB corpus directory")
 	binary := flag.String("bin", "", "workload test executable")
 	runPattern := flag.String("run", "", "go test -run regexp (default all for campaign and record, archived test for replay and reduce)")
 	seed := flag.Uint64("seed", 42, "workload seed")
