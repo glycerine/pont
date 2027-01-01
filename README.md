@@ -16,7 +16,7 @@ and thus reproducible.
 Ogilvie does DST (determinstic simulation testing) on Go
 test programs. [Gosimnet](https://github.com/glycerine/gosimnet) or an equivalent synctest based network mock
 should be used to mock networking entirely in memory in a single process.
-Disk I/O should be simulated in memory. My RAFT implementation, [rpc_hybrid/tube, demonstrates how to write such tests](https://github.com/glycerine/rpc_hybrid/tree/master/tube).
+Disk I/O should be simulated [in memory](https://github.com/glycerine/vfs). My RAFT implementation, [rpc_hybrid/tube, demonstrates how to write such tests](https://github.com/glycerine/rpc_hybrid/tree/master/tube).
 
 Similar to the [RR](https://rr-project.org/) debugger's 
 [Chaos Mode](https://robert.ocallahan.org/2016/02/introducing-rr-chaos-mode.html)
