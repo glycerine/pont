@@ -1167,6 +1167,10 @@ For each application test binary, `go test -c` instruments the package
 under test, excluding `_test.go` files. Use `-coverpkg` to select other
 packages or `-cover=false` to opt out. This default leaves ordinary
 `go test`, toolchain builds and standard library tests unchanged.
+Ogilvie's own test binaries mark their subprocesses so that `go test -c`
+also leaves temporary modules built by compiler tests alone. Those tests
+inspect the original source names and inlining decisions. Explicit
+coverage flags still work in these subprocesses.
 
 Each forked worker has a private copy of the counters and a single
 execution thread. A store of 1 records everything the explorer needs

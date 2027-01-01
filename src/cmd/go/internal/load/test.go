@@ -314,6 +314,11 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 		if cover.Implicit {
 			// LinkerDeps adds this only for command-wide -cover.
 			deps = append(deps, "runtime/coverage")
+			// cmd/cover inserts the same import in package main, even
+			// when we compile the tested command as a library.
+			if ptest.Name == "main" && !slices.Contains(ptest.Imports, "runtime/coverage") {
+				EnsureImport(ld, ptest, "runtime/coverage")
+			}
 		}
 	}
 	ldDeps, err := LinkerDeps(ld, p)
@@ -905,6 +910,13 @@ func init() {
 }
 
 func main() {
+{{if .Package.Standard}}
+	// Toolchain tests compile fixtures in temporary modules. Keep the
+	// original source paths and inlining decisions in those builds too.
+	if _, ok := os.LookupEnv("TESTGO_OGILVIE_SELFTEST"); !ok {
+		os.Setenv("TESTGO_OGILVIE_SELFTEST", "1")
+	}
+{{end}}
 	m := testing.MainStart(testdeps.TestDeps{}, tests, benchmarks, fuzzTargets, examples)
 {{with .TestMain}}
 	{{.Package}}.{{.Name}}(m)

@@ -394,8 +394,8 @@ func testFlags(args []string) (packageNames, passToTest []string) {
 	})
 
 	// Respect -cover=false (including GOFLAGS) and flags that imply -cover.
-	// builderTest decides per package, since -c may also build toolchain tests.
-	testAutoCover = testC && !coverSet && !cfg.BuildCover
+	// Standard test binaries also mark their subprocesses in testmainTmpl.
+	testAutoCover = testC && !coverSet && !cfg.BuildCover && os.Getenv("TESTGO_OGILVIE_SELFTEST") != "1"
 
 	// 'go test' has a default timeout, but the test binary itself does not.
 	// If the timeout wasn't set (and forwarded) explicitly, add the default

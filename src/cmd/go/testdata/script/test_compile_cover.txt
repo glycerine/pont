@@ -1,5 +1,8 @@
 [compiler:gccgo] skip
 
+# The test driver itself is a standard test binary. Simulate a user build.
+env TESTGO_OGILVIE_SELFTEST=0
+
 # Ogilvie instruments only the application test binary, even in a mixed build.
 go test -c -o bin/ . strings ./lib
 stdout '\[no test files\]'
@@ -55,17 +58,18 @@ module example.com/app
 
 go 1.22
 -- app.go --
-package app
+package main
 
 import "example.com/app/lib"
 
+func main() { Call() }
 func Call() { lib.Work() }
 -- lib/lib.go --
 package lib
 
 func Work() int { return 1 }
 -- app_test.go --
-package app
+package main
 
 import (
 	"fmt"
